@@ -1,16 +1,16 @@
 {
-  "version": "1.2.3",
-  "notes": "桌面端：更新残留文件夹收敛为固定单目录，启动时自动清理旧版本备份与临时文件；清理仓库垃圾文件与冗余代码",
+  "version": "1.2.4",
+  "notes": "修复一键更新只保留主文件夹，更新后不再产生嵌套/暂存/备份目录",
   "windows": {
-    "file": "人生日历-1.2.3-x64.zip",
-    "url": "release/人生日历-1.2.3-x64.zip",
-    "size": 16744896,
-    "sha256": "e26a7be2c3d585e5f0ff476c85dc2249614167c7f2a6afd7acf5c805daf26848"
+    "file": "人生日历-1.2.4-x64.zip",
+    "url": "release/人生日历-1.2.4-x64.zip",
+    "size": 9742162,
+    "sha256": "cd64ecdfabfe3a7727c884e080692072fddca64ccda0e2e068a632e19c70a7f0"
   },
   "android": {
-    "file": "人生日历-1.2.3.apk",
-    "url": "release/人生日历-1.2.3.apk",
-    "size": 3390985,
-    "sha256": "ae1cd27009ecd1a13050da90dfaa39abb7ca2af7dc2eba308d081cf0b2196cad"
+    "file": "人生日历-1.2.4.apk",
+    "url": "release/人生日历-1.2.4.apk",
+    "size": 3390981,
+    "sha256": "1a11e5b1cb0bcdbd44a4ff1c91fe6181d9cba6447341d89bb30c131b8a3fcfc8"
   }
 }
