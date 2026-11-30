@@ -359,7 +359,6 @@ class Bridge:
 
         current_exe = Path(sys.executable).resolve()
         install_dir = current_exe.parent
-        parent_dir = install_dir.parent
         work_root = Path(tempfile.gettempdir()) / "LifeCalendar-update"
         shutil.rmtree(work_root, ignore_errors=True)
         work_root.mkdir(parents=True, exist_ok=True)
@@ -372,52 +371,29 @@ class Bridge:
             shutil.rmtree(work_root, ignore_errors=True)
             raise
 
-        # 解压到安装目录的同级目录：与安装目录同一磁盘，后续 rename 不会被跨卷拒绝。
-        # 固定目录名：每次更新前删旧重建、更新后删除，不会随更新次数累积垃圾文件夹。
-        staging = parent_dir / ".life-update"
-        try:
-            shutil.rmtree(staging, ignore_errors=True)
-            staging.mkdir(parents=True)
-        except OSError as exc:
-            shutil.rmtree(work_root, ignore_errors=True)
-            raise RuntimeError("安装目录不可写，无法更新（%s）" % exc) from exc
-
+        # 解压到系统临时目录：安装目录旁永远不产生暂存 / 备份 / 嵌套文件夹。
+        new_root = work_root / "new"
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(staging)
+                zf.extractall(new_root)
         except Exception:
-            shutil.rmtree(staging, ignore_errors=True)
             shutil.rmtree(work_root, ignore_errors=True)
             raise
 
         # 安装包顶层是「人生日历/」，也有用户改过目录名，统一按 exe 所在层定位。
-        new_app = staging / "人生日历"
+        new_app = new_root / "人生日历"
         if not (new_app / current_exe.name).is_file():
-            candidates = [p for p in staging.iterdir()
+            candidates = [p for p in new_root.iterdir()
                           if p.is_dir() and (p / current_exe.name).is_file()]
             if not candidates:
-                shutil.rmtree(staging, ignore_errors=True)
                 shutil.rmtree(work_root, ignore_errors=True)
                 raise RuntimeError("安装包内容不完整：找不到 " + current_exe.name)
             new_app = candidates[0]
 
-        backup = parent_dir / (install_dir.name + ".old")
         script = _updater_script(
-            os.getpid(), install_dir, new_app, current_exe.name,
-            staging, work_root, backup, CONFIG_DIR / "desktop.log")
-        # PowerShell 5.1 只在带 BOM 时按 UTF-8 解析脚本，中文路径必须写 BOM。
-        script_path = work_root / "update.ps1"
-        script_path.write_text(script, encoding="utf-8-sig")
-
-        creationflags = 0
-        if os.name == "nt":
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-NonInteractive",
-             "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            close_fds=True, creationflags=creationflags)
+            os.getpid(), install_dir, hoist_target(install_dir), new_app,
+            current_exe.name, work_root, CONFIG_DIR / "desktop.log")
+        run_updater_script(script, work_root)
 
         # 给前端留出显示「正在更新」的时间，随后退出，由更新脚本等待本进程结束后替换文件。
         threading.Timer(1.2, quit_app, args=(self.window_holder,)).start()
@@ -426,9 +402,56 @@ class Bridge:
                       version=latest)
 
 
-def _updater_script(pid: int, install_dir: Path, new_dir: Path, exe_name: str,
-                    staging: Path, work_root: Path, backup: Path, log_path: Path) -> str:
-    """生成替换脚本（以 -EncodedCommand 传入，避免中文字符在命令行/批处理中的编码问题）。"""
+def hoist_target(install_dir: Path) -> Path:
+    """更新落点：正处在旧版残留（嵌套 / 暂存 / 备份）目录里时，回到外层主文件夹。
+
+    旧版更新器会留下 `.life-update-*` 暂存目录、`<名>.old*` 备份目录，
+    或把新版本挪进旧目录形成 `人生日历/人生日历` 嵌套；更新时统一归位，
+    保证安装位置最终只剩一个主文件夹。
+    """
+    name = install_dir.name
+    dot_old = name.find(".old")
+    if dot_old > 0 and (name[dot_old:] == ".old" or name[dot_old:].startswith(".old-")):
+        name = name[:dot_old]
+        target = install_dir.parent / name
+    else:
+        target = install_dir
+    while True:
+        parent = target.parent
+        if parent == target:
+            break
+        if (parent.name.lower() == target.name.lower()
+                or parent.name.startswith(".life-update")
+                or parent.name.startswith(name + ".old")):
+            target = parent.parent / name
+            continue
+        break
+    return target
+
+
+def run_updater_script(script: str, work_root: Path) -> None:
+    """把替换脚本交给独立 PowerShell 进程执行（UTF-8 BOM 写盘，中文路径无编码问题）。"""
+    script_path = work_root / "update.ps1"
+    script_path.write_text(script, encoding="utf-8-sig")
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-NonInteractive",
+         "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        close_fds=True, creationflags=creationflags)
+
+
+def _updater_script(pid: int, install_dir: Path, target_dir: Path, new_dir: Path,
+                    exe_name: str, work_root: Path, log_path: Path) -> str:
+    """生成替换脚本（写成 UTF-8 BOM 文件由 PowerShell 执行，中文路径无编码问题）。
+
+    更新只维护安装目录这一个主文件夹：新版本在系统临时目录解压校验后，
+    原地镜像进主文件夹（覆盖旧文件、清掉新版本不再包含的旧文件），
+    不在安装目录旁产生暂存 / 备份 / 嵌套文件夹。
+    """
     def q(value) -> str:
         return "'" + str(value).replace("'", "''") + "'"
 
@@ -436,11 +459,10 @@ def _updater_script(pid: int, install_dir: Path, new_dir: Path, exe_name: str,
 $ErrorActionPreference = 'SilentlyContinue'
 $OldPid = @PID@
 $Install = @INSTALL@
+$Target = @TARGET@
 $NewDir = @NEW@
 $ExeName = @EXE@
-$Staging = @STAGING@
 $Work = @WORK@
-$Backup = @BACKUP@
 $Log = @LOG@
 
 function Log([string]$Message) {
@@ -448,6 +470,7 @@ function Log([string]$Message) {
 }
 
 function Remove-Dir([string]$Path) {
+    if (-not $Path) { return }
     for ($i = 0; $i -lt 8; $i++) {
         if (-not (Test-Path -LiteralPath $Path)) { return }
         Remove-Item -LiteralPath $Path -Recurse -Force
@@ -456,66 +479,89 @@ function Remove-Dir([string]$Path) {
     }
 }
 
+# 用户笔记 / 写盘中间文件（*.md、*.crswap、*.tmp）：删目录前并入主文件夹，绝不丢数据。
+function Protect-UserFiles([string]$From, [string]$To) {
+    if (-not $From -or -not $To -or -not (Test-Path -LiteralPath $From)) { return }
+    foreach ($f in @(Get-ChildItem -LiteralPath $From -File -Force)) {
+        $n = $f.Name
+        if ($n -notlike '*.md' -and $n -notlike '*.markdown' -and $n -notlike '*.crswap' -and $n -notlike '*.tmp') { continue }
+        $dest = Join-Path $To $n
+        if (Test-Path -LiteralPath $dest) { continue }
+        Move-Item -LiteralPath $f.FullName -Destination $dest -Force
+    }
+}
+
 Log ('updater start, waiting pid ' + $OldPid)
 try {
-    $target = Get-Process -Id $OldPid -ErrorAction SilentlyContinue
-    if ($target) { $target.WaitForExit(60000) | Out-Null }
+    $proc = Get-Process -Id $OldPid -ErrorAction SilentlyContinue
+    if ($proc) { $proc.WaitForExit(60000) | Out-Null }
 } catch {}
 Start-Sleep -Milliseconds 800
 try { Set-Location -LiteralPath $env:TEMP } catch {}
 
-$removed = $false
-for ($i = 0; $i -lt 12; $i++) {
-    if (-not (Test-Path -LiteralPath $Install)) { $removed = $true; break }
-    Remove-Item -LiteralPath $Install -Recurse -Force
-    if (-not (Test-Path -LiteralPath $Install)) { $removed = $true; break }
-    Start-Sleep -Milliseconds 500
-}
-if (-not $removed) {
-    # 固定备份目录名：rename 前先清掉上次残留的旧备份，避免垃圾文件夹累积。
-    Remove-Dir $Backup
-    for ($i = 0; $i -lt 12; $i++) {
-        Rename-Item -LiteralPath $Install -NewName (Split-Path -Leaf $Backup)
-        if (-not (Test-Path -LiteralPath $Install)) { break }
-        Start-Sleep -Milliseconds 500
-    }
-    Log 'old directory could not be deleted, renamed instead'
+# 主文件夹就位：只维护这一个文件夹，不新建、不改名任何同级目录。
+New-Item -ItemType Directory -Force -Path $Target | Out-Null
+
+# 旧运行目录里的用户笔记先并入主文件夹，镜像 / 清理都不会丢。
+if ($Install -ne $Target) { Protect-UserFiles $Install $Target }
+
+# 原地镜像新版本：覆盖旧文件、补齐新文件、清掉新版本不再包含的旧文件。
+# *.md / *.markdown / *.crswap / *.tmp 除外；旧进程句柄偶发未释放，最多重试 4 轮。
+for ($i = 0; $i -lt 4; $i++) {
+    & robocopy.exe $NewDir $Target /MIR /XF *.md *.markdown *.crswap *.tmp /R:2 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+    if ($LASTEXITCODE -lt 8) { break }
+    Start-Sleep -Seconds 2
 }
 
 $ok = $false
-for ($i = 0; $i -lt 12; $i++) {
-    if (Test-Path -LiteralPath $Install) { Start-Sleep -Milliseconds 400; continue }
-    Move-Item -LiteralPath $NewDir -Destination $Install -Force
-    if (Test-Path -LiteralPath (Join-Path $Install $ExeName)) { $ok = $true; break }
-    Start-Sleep -Milliseconds 500
-}
-
-if (-not $ok -and (-not (Test-Path -LiteralPath $Install))) {
-    & robocopy.exe $NewDir $Install /E /MOVE /R:3 /W:1 /NFL /NDL /NJH /NJS | Out-Null
-    if (Test-Path -LiteralPath (Join-Path $Install $ExeName)) { $ok = $true }
-}
+if (Test-Path -LiteralPath (Join-Path $Target $ExeName)) { $ok = $true }
 
 if ($ok) {
     Log 'new version in place, restarting'
-    Start-Process -FilePath (Join-Path $Install $ExeName) -WorkingDirectory $Install
-    Remove-Dir $Backup
-    Remove-Dir $Staging
+    Start-Process -FilePath (Join-Path $Target $ExeName) -WorkingDirectory $Target
 } else {
-    Log 'install directory not replaceable, starting from staging directory'
-    Start-Process -FilePath (Join-Path $NewDir $ExeName) -WorkingDirectory $NewDir
+    Log 'update failed: exe missing after mirror copy'
+    if ($Install -ne $Target -and (Test-Path -LiteralPath (Join-Path $Install $ExeName))) {
+        Start-Process -FilePath (Join-Path $Install $ExeName) -WorkingDirectory $Install
+    }
 }
 
-Remove-Item -LiteralPath $Work -Recurse -Force
+if ($ok) {
+    # 清理旧版残留：旧运行目录（嵌套 / 暂存目录）及其外层残留文件夹。
+    if ($Install -ne $Target) {
+        Remove-Dir $Install
+        $leftover = Split-Path -Parent $Install
+        if ($leftover -and $leftover -ne $Target) {
+            $leaf = Split-Path -Leaf $leftover
+            if ($leaf -like '.life-update*' -or $leaf -like (@BASE@ + '.old*')) {
+                Remove-Dir $leftover
+            }
+        }
+    }
+    # 同级残留（.life-update*、<名>.old*）一并清掉，只留主文件夹。
+    $appLeaf = Split-Path -Leaf $Target
+    $parentOfTarget = Split-Path -Parent $Target
+    if ($parentOfTarget) {
+        foreach ($item in (Get-ChildItem -LiteralPath $parentOfTarget -Force)) {
+            if ($item.FullName -eq $Target) { continue }
+            if ($item.Name -like '.life-update*' -or $item.Name -like ($appLeaf + '.old*')) {
+                Remove-Dir $item.FullName
+            }
+        }
+    }
+}
+
+Remove-Dir $Work
 Log ('updater done, ok=' + $ok)
 """
     for token, value in (
         ("@PID@", pid),
         ("@INSTALL@", q(install_dir)),
+        ("@TARGET@", q(target_dir)),
         ("@NEW@", q(new_dir)),
         ("@EXE@", q(exe_name)),
-        ("@STAGING@", q(staging)),
+        ("@BASE@", q(install_dir.name)),
         ("@WORK@", q(work_root)),
-        ("@BACKUP@", q(backup)),
         ("@LOG@", q(log_path)),
     ):
         template = template.replace(token, str(value))
