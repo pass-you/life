@@ -1,0 +1,181 @@
+diff --git a/assets/app.js b/assets/app.js
+index bf4f99d..a8c75f6 100644
+--- a/assets/app.js
++++ b/assets/app.js
+@@ -1916,7 +1916,8 @@
+       '<input id="cloud-token" type="password" autocomplete="off" spellcheck="false" ' +
+       'placeholder="' + (tokenSaved ? '已保存，留空继续使用' : 'github_pat_… 或 ghp_…') + '"></label>' +
+       '</div>' +
+-      '<p class="cloud-hint">token 只保存在这台浏览器的本地数据库，不会写进 md 文件，也不会经过任何第三方服务器。' +
++      '<p class="cloud-hint">token 会随日历 md 文件一起保存（明文），换浏览器或换设备导入同一个文件即可自动恢复，不会经过任何第三方服务器；' +
++      '分享或公开该文件前，请先点「断开」清除 token。' +
+       '建议在 GitHub → Settings → Developer settings → Fine-grained tokens 生成：' +
+       '只勾这个仓库，权限只给 <b>Contents: Read and write</b>。' +
+       '<a href="https://github.com/settings/tokens?type=fine-grained" target="_blank" rel="noopener">创建 token</a>' +
+@@ -2026,6 +2027,9 @@
+       CLOUD.status = 'idle';
+       CLOUD.retryDelay = 0;
+       refreshCloudStatus();
++      // token 是文件内容的一部分：让本地 md 头部行跟着更新，
++      // 换浏览器导入同一个文件即可恢复，不用重填。
++      markDirty();
+       setStatus('已保存 · 正在同步…', false);
+       close();
+       pullCloud(true);
+@@ -2042,7 +2046,7 @@
+         setNotice('正在推送本地内容到云端…', false);
+       });
+       overlay.querySelector('#cloud-disconnect').addEventListener('click', async function () {
+-        if (!window.confirm('断开后云端文件不会被删除，本机 token 会从这个浏览器移除。继续吗？')) return;
++        if (!window.confirm('断开后云端文件不会删除，本机与 md 文件里的 token 都会移除。继续吗？')) return;
+         await LifeGithubSync.clear();
+         CLOUD.cfg = null;
+         CLOUD.sha = null;
+@@ -2054,6 +2058,8 @@
+         clearTimeout(CLOUD.maxTimer);
+         CLOUD.maxTimer = 0;
+         refreshCloudStatus();
++        // 头部的 GitHub 行随下一次保存从 md 文件里去掉。
++        markDirty();
+         setNotice('已断开云端同步', false);
+         close();
+       });
+@@ -2073,6 +2079,40 @@
+     }
+   }
+ 
++  // GitHub 同步配置随文件走：换浏览器导入同一个 MD 就能直接继续同步。
++  // 与 TMDB Key 同一套语义——文件里有就覆盖本机，文件里没有就保留本机。
++  function restoreCloudFromMarkdown(github) {
++    if (!github || !github.token || !github.full || !window.LifeGithubSync) return;
++    const cfg = LifeGithubSync.normalize({
++      owner: github.full,
++      repo: '',
++      branch: github.branch,
++      path: github.path,
++      token: github.token
++    });
++    if (!LifeGithubSync.valid(cfg)) return;
++    const prev = CLOUD.cfg;
++    const changed = !prev || prev.token !== cfg.token || prev.owner !== cfg.owner ||
++      prev.repo !== cfg.repo || prev.branch !== cfg.branch || prev.path !== cfg.path;
++    LifeGithubSync.save(cfg).then(function () {
++      CLOUD.cfg = cfg;
++      if (changed) {
++        // 仓库或 token 变了：旧的 sha 与正文摘要不再适用，重新探测后再推送。
++        CLOUD.sha = null;
++        CLOUD.knownDigest = '';
++        LifeGithubSync.saveMeta({ sha: null, digest: '' });
++      }
++      if (CLOUD.status === 'off' || CLOUD.status === 'auth') CLOUD.status = 'idle';
++      CLOUD.lastError = '';
++      refreshCloudStatus();
++      pullCloud(false);
++    }).catch(function () {
++      /* 浏览器存储不可用时，本会话仍可用这份配置继续同步 */
++      CLOUD.cfg = cfg;
++      refreshCloudStatus();
++    });
++  }
++
+   function applyParsedContent(parsed) {
+     state.years = parsed.years;
+     // 电影清单同样是文件内容的一部分，恢复文件时必须一起读回来，
+@@ -2081,6 +2121,8 @@
+     if (parsed.color) state.color = parsed.color;
+     // Key 是文件内容的一部分：换浏览器打开同一个 MD 就能直接找电影。
+     if (parsed.tmdbKey && window.MovieSource) MovieSource.restoreKey(parsed.tmdbKey);
++    // GitHub token 同理：导入后自动恢复云端同步配置。
++    if (parsed.github) restoreCloudFromMarkdown(parsed.github);
+     applyTheme(state.color);
+   }
+ 
+@@ -5295,19 +5337,31 @@
+       '',
+       '> 此文件由「人生日历」生成，可直接导入网站恢复记录。',
+       '',
+-      '- 格式版本：11',
++      '- 格式版本：12',
+       '- 导出时间：' + nowStamp(),
+       '- 主题色：' + state.color
+     ];
+ 
+     // TMDB Key 跟着日历文件走，换浏览器导入同一个 MD 就不用重填。
+-    // 只接受 Key 的合法字符集，避免把任意文本写进头部结构。
++    // 只接受 Key 的合法字符集，避免把任意文本塞进头部结构。
+     const tmdbKey = window.MovieSource && typeof MovieSource.getKey === 'function'
+       ? String(MovieSource.getKey() || '')
+       : '';
+     if (/^[A-Za-z0-9._-]{8,100}$/.test(tmdbKey)) {
+       parts.push('- TMDB Key：' + tmdbKey);
+     }
++
++    // GitHub 同步配置同样随文件走：换浏览器 / 换设备导入同一个 MD 就能继续同步。
++    // token 是明文，分享或公开文件前先在「云端同步」里断开清除。
++    const syncCfg = window.LifeGithubSync && typeof LifeGithubSync.last === 'function'
++      ? LifeGithubSync.last() : null;
++    if (syncCfg && LifeGithubSync.valid(syncCfg) &&
++        /^[A-Za-z0-9_.-]{10,200}$/.test(syncCfg.token)) {
++      parts.push('- GitHub 仓库：' + syncCfg.owner + '/' + syncCfg.repo);
++      parts.push('- GitHub 分支：' + syncCfg.branch);
++      parts.push('- GitHub 路径：' + syncCfg.path);
++      parts.push('- GitHub Token：' + syncCfg.token);
++    }
+     parts.push('');
+ 
+     [
+@@ -5383,7 +5437,8 @@
+     const previousLibrary = state.library;
+     state.library = { wish: [], watched: [] };
+     let color = null;
+-    let tmdbKey = '';
++    let tmdbKey = null;
++    let github = null;
+     let year = null;
+     let month = null;
+     let day = null;
+@@ -5487,6 +5542,15 @@
+           if (match) color = match[1].toLowerCase();
+           match = /^-\s*TMDB\s*Key：\s*([A-Za-z0-9._-]{8,100})\s*$/i.exec(line);
+           if (match) tmdbKey = match[1];
++          if (!github) github = { full: '', branch: '', path: '', token: '' };
++          match = /^-\s*GitHub\s*仓库：\s*(\S+)\s*$/.exec(line);
++          if (match) github.full = match[1];
++          match = /^-\s*GitHub\s*分支：\s*([A-Za-z0-9._/-]{1,100})\s*$/.exec(line);
++          if (match) github.branch = match[1];
++          match = /^-\s*GitHub\s*路径：\s*(.+?)\s*$/.exec(line);
++          if (match) github.path = match[1];
++          match = /^-\s*GitHub\s*Token：\s*([A-Za-z0-9_.-]{10,200})\s*$/i.exec(line);
++          if (match) github.token = match[1];
+           return;
+         }
+       }
+@@ -5677,7 +5741,14 @@
+       throw new Error('未识别到日历数据：请选择由本站导出的 MD 文件。');
+     }
+ 
+-    return { years: years, color: color, tmdbKey: tmdbKey, warnings: warnings, library: library };
++    return {
++      years: years,
++      color: color,
++      tmdbKey: tmdbKey,
++      github: github && github.token && github.full ? github : null,
++      warnings: warnings,
++      library: library
++    };
+   }
+ 
+   function importTextFile(file) {
+@@ -5690,11 +5761,7 @@
+ 
+     file.text().then(function (text) {
+       const parsed = parseMarkdown(text);
+-      state.years = parsed.years;
+-      state.library = parsed.library || { wish: [], watched: [] };
+-      if (parsed.color) state.color = parsed.color;
+-      if (parsed.tmdbKey && window.MovieSource) MovieSource.restoreKey(parsed.tmdbKey);
+-      applyTheme(state.color);
++      applyParsedContent(parsed);
+       fileHandle = null;
+       pendingHandle = null;
+       updateReconnectButton();
