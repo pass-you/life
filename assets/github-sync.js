@@ -32,7 +32,9 @@
     var cfg = input || {};
     var owner = String(cfg.owner || '').trim().replace(/^@/, '');
     var repo = String(cfg.repo || '').trim();
-    var token = String(cfg.token || '').trim();
+    // 粘贴时常见的隐形字符（零宽空格、不间断空格、换行）会让 GitHub 认不出 token，
+    // 而 trim 只处理首尾普通空白，所以这里整体剥掉所有空白与零宽字符。
+    var token = String(cfg.token || '').replace(/[\s\u00a0\u3000\u200b-\u200f\ufeff]/g, '');
     var branch = String(cfg.branch || '').trim() || 'main';
     var path = String(cfg.path || '').trim().replace(/^\/+/, '') || DEFAULT_PATH;
 
@@ -281,6 +283,68 @@
     return '?ref=' + encodeURIComponent(cfg.branch);
   }
 
+  /* ---------------- 404 归因 ----------------
+   * GitHub 对「token 无权访问的私有仓库」一律返回 404 而不是 403，所以单纯看到 404
+   * 无法区分「仓库不存在」「token 属于别的账号」「token 没勾这个仓库」。
+   * 这里用两个只读接口把原因定位清楚：/user 看 token 属于谁，/user/repos 看它实际能看见什么。
+   */
+
+  function tokenShape(token) {
+    var t = String(token || '');
+    if (/^github_pat_/.test(t)) {
+      return t.length === 93 ? '' : 'token 长度 ' + t.length + ' 位（GitHub 固定 93 位），很可能没复制完整';
+    }
+    if (/^gh[opsur]_/.test(t)) {
+      return t.length === 40 ? '' : 'token 长度 ' + t.length + ' 位（GitHub 固定 40 位），很可能没复制完整';
+    }
+    return 'token 既不以 ghp_ 也不以 github_pat_ 开头，可能粘错了内容';
+  }
+
+  async function diagnose(cfg) {
+    var me = await api(cfg, '/user');
+    if (!me.ok) return null;
+    var login = String((me.data && me.data.login) || '');
+    var out = { login: login, ownerMismatch: false, visible: null, sampled: 0 };
+    if (login && login.toLowerCase() !== cfg.owner.toLowerCase()) {
+      out.ownerMismatch = true;
+      return out;
+    }
+    var list = await api(cfg, '/user/repos?per_page=100&sort=updated');
+    if (list.ok && Array.isArray(list.data)) {
+      var full = (cfg.owner + '/' + cfg.repo).toLowerCase();
+      out.sampled = list.data.length;
+      out.visible = list.data.some(function (item) {
+        return String((item && item.full_name) || '').toLowerCase() === full;
+      });
+    }
+    return out;
+  }
+
+  function notFoundHint(cfg, diag) {
+    var tips = [];
+    var shape = tokenShape(cfg.token);
+    if (shape) tips.push(shape);
+    if (!diag) {
+      tips.push('这个 token 连账号信息都读不到，请重新生成后再试');
+      return tips.join('；');
+    }
+    var target = cfg.owner + '/' + cfg.repo;
+    if (diag.ownerMismatch) {
+      tips.push('这个 token 属于账号 ' + diag.login + '，但仓库填的是 ' + target +
+        '：私有仓库只能用它所有者自己的 token 读，请把仓库改成 ' + diag.login + '/… 或换成 ' + cfg.owner + ' 账号的 token');
+      return tips.join('；');
+    }
+    if (diag.visible === false) {
+      tips.push('token 属于 ' + diag.login + '，但它能看见的仓库里没有 ' + cfg.repo +
+        (diag.sampled >= 100 ? '（该账号仓库超过 100 个，此项仅供参考）' : '') +
+        '：Fine-grained token 要在 Repository access 里勾上这个仓库并给 Contents: Read and write，classic token 要勾 repo 权限');
+      return tips.join('；');
+    }
+    tips.push('token 能看到 ' + target + '，但仍返回 404：请确认仓库名拼写、仓库是否已删除或改名、分支 ' +
+      cfg.branch + ' 是否存在');
+    return tips.join('；');
+  }
+
   /* ---------------- 探测 ---------------- */
 
   async function probe(input) {
@@ -290,10 +354,13 @@
     var repo = await api(cfg, repoPath(cfg));
     if (!repo.ok) {
       if (repo.notFound) {
+        var diag = await diagnose(cfg);
         return {
           ok: false,
           notFound: true,
-          error: '仓库 ' + cfg.owner + '/' + cfg.repo + ' 不存在，或 token 无权访问'
+          diagAuthOk: !!diag,
+          error: '仓库 ' + cfg.owner + '/' + cfg.repo + ' 不存在，或 token 无权访问',
+          hint: notFoundHint(cfg, diag)
         };
       }
       return repo;
@@ -478,7 +545,9 @@
       var wait = result.resetAt ? Math.max(1, Math.ceil((result.resetAt - Date.now()) / 60000)) : 0;
       return 'GitHub 接口调用次数已用完' + (wait ? '，约 ' + wait + ' 分钟后恢复' : '');
     }
-    if (result.notFound) return result.error || '仓库或文件不存在，或 token 无权访问';
+    if (result.notFound) {
+      return (result.error || '仓库或文件不存在，或 token 无权访问') + (result.hint ? '。' + result.hint : '');
+    }
     if (result.conflict) return '云端文件已被改动，需要先处理冲突';
     return result.error || '同步失败';
   }
