@@ -174,14 +174,14 @@ assets/vendor/         Vditor（IR 编辑器）、marked（回顾解析）与 DO
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| Windows 10/11 | `人生日历-<版本>-x64.zip` | 解压后双击 `人生日历.exe` 即用，免安装 |
+| Windows 10/11 | `人生日历-<版本>-x64.zip` | 解压后文件夹里直接双击 `人生日历.exe` 即用，免安装 |
 | Android | `人生日历-<版本>.apk` | 允许「未知来源」安装一次即可 |
 
 > GitHub Releases 会剥离附件名中的中文，Release 附件以 `LifeCalendar-<版本>-…` 命名，下载后可改回中文原名；仓库 `release/` 目录与 GitHub Pages 直链保留中文原名。
 
 除网页外，项目可以打包成独立安装的软件，用户下载后开箱即用，并通过「一键更新」自动升级：
 
-- **Windows 桌面端**：`人生日历-<版本>-x64.zip`，解压即用的文件夹模式（Edge WebView2 渲染，Win10/11 自带运行时）。文件选择、读写走原生对话框，不再依赖浏览器的 File System Access 权限。
+- **Windows 桌面端**：`人生日历-<版本>-x64.zip`，解压即用的文件夹模式（Edge WebView2 渲染，Win10/11 自带运行时）。安装包根级直铺项目文件：资源管理器「全部解压缩」后得到的文件夹里直接是 `人生日历.exe`，不再嵌套子文件夹；更新后也只保留这一个主文件夹。文件选择、读写走原生对话框，不再依赖浏览器的 File System Access 权限。
   - 窗口渲染依赖 .NET Framework 4.7.2+（pythonnet/WinForms 的运行时依赖）。启动前会检测版本：缺失或组件加载失败时弹一次中文说明（含诊断日志路径 `%LOCALAPPDATA%\LifeCalendar\desktop.log`），并可一键用浏览器打开在线版，不再出现英文 Traceback 崩溃弹窗。
   - 从浏览器下载 zip 再用资源管理器解压时，每个文件都会带上 Mark-of-the-Web，.NET Framework 会因此拒绝加载 `pythonnet` / `WebView2` 程序集（表现为 `Failed to resolve Python.Runtime.Loader.Initialize`）。桌面端启动时会自动清除这些标记；目录不可写时由随包的 `人生日历.exe.config`（`loadFromRemoteSources`）兜底，无需手动「解除锁定」。
 - **Android 端**：`人生日历-<版本>.apk`，WebView 壳 + 系统文件选择器（SAF）读写 MD。日历文件放在用户自选的位置（如「下载」目录），卸载重装不影响数据。
@@ -190,7 +190,8 @@ assets/vendor/         Vditor（IR 编辑器）、marked（回顾解析）与 DO
 
 两端启动时都会读取 GitHub Pages 上的 `release/version.json`（带时间戳参数，绕过 Pages 的 10 分钟缓存）；发现新版本时左下角浮出与主题色一致的更新卡片（下载图标 + 「发现新版本 vX.Y.Z / 立即更新」），点击即可：
 
-- 桌面端点击后：下载新版本压缩包（校验大小与 sha256）→ 在安装目录旁解压暂存 → 退出当前进程 → PowerShell 等待进程结束，删除旧目录（删不掉时先改名）→ 原子改名放进新版本 → 自动启动新 exe → 启动时清理旧备份、暂存目录和临时安装包。全过程写入 `%LOCALAPPDATA%\LifeCalendar\desktop.log`。
+- 桌面端点击后：下载新版本更新包 `人生日历-<版本>-x64-update.zip`（校验大小与 sha256）→ 解压到系统临时目录（安装目录旁不产生暂存 / 备份文件夹）→ 退出当前进程 → PowerShell 等待进程结束，把新版本原地镜像进主文件夹（覆盖旧文件、清掉新版不再有的旧文件，`*.md` 用户笔记除外）→ 自动启动新 exe。**安装位置永远只保留这一个主文件夹**：旧版套娃结构（`LifeCalendar-*/人生日历/`）在新版首次启动时自动归位到外层文件夹，历史残留（`.life-update-*`、`*.old*`）启动时自动清理。全过程写入 `%LOCALAPPDATA%\LifeCalendar\desktop.log`。
+  - 更新链路兼容旧版：`version.json` 的 `windows.url` 指向保留「人生日历/」包装层的 `-update.zip`，1.1.x / 1.2.x 存量安装的一键更新不断链；手动下载则用根级直铺的手动包，解压一层直接项目文件。
 - 安卓端点击后：下载新 apk（带 sha256 校验）→ 拉起系统安装器覆盖安装 → 旧版本被系统替换，新版启动时自动删除下载的安装包。缺少「安装未知应用」权限时（Manifest 已声明 `REQUEST_INSTALL_PACKAGES`），安装包会留在缓存里并跳到授权页；用户允许后返回，`onResume` 直接用已下载的包安装，不重复下载、不需要再点一次。
 
 ### 构建与发布

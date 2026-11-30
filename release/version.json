@@ -1,16 +1,16 @@
 {
-  "version": "1.2.4",
-  "notes": "修复一键更新只保留主文件夹，更新后不再产生嵌套/暂存/备份目录",
+  "version": "1.2.5",
+  "notes": "安装包解压一层直接项目文件；一键更新只保留一个主文件夹，套娃安装自动归位",
   "windows": {
-    "file": "人生日历-1.2.4-x64.zip",
-    "url": "release/人生日历-1.2.4-x64.zip",
-    "size": 9742162,
-    "sha256": "cd64ecdfabfe3a7727c884e080692072fddca64ccda0e2e068a632e19c70a7f0"
+    "file": "人生日历-1.2.5-x64-update.zip",
+    "url": "release/人生日历-1.2.5-x64-update.zip",
+    "size": 16884555,
+    "sha256": "380c4ce33faed5ab37163ad2bd12f8bb11c56cf155c0fb6cf7331672e16ff69a"
   },
   "android": {
-    "file": "人生日历-1.2.4.apk",
-    "url": "release/人生日历-1.2.4.apk",
-    "size": 3390981,
-    "sha256": "1a11e5b1cb0bcdbd44a4ff1c91fe6181d9cba6447341d89bb30c131b8a3fcfc8"
+    "file": "人生日历-1.2.5.apk",
+    "url": "release/人生日历-1.2.5.apk",
+    "size": 3390985,
+    "sha256": "ecfe5607ef0c24c9b3f4fbbb416b600fff66ec52a8843e5f1a3650159c9cd07e"
   }
 }

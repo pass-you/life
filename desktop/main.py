@@ -380,15 +380,12 @@ class Bridge:
             shutil.rmtree(work_root, ignore_errors=True)
             raise
 
-        # 安装包顶层是「人生日历/」，也有用户改过目录名，统一按 exe 所在层定位。
-        new_app = new_root / "人生日历"
-        if not (new_app / current_exe.name).is_file():
-            candidates = [p for p in new_root.iterdir()
-                          if p.is_dir() and (p / current_exe.name).is_file()]
-            if not candidates:
-                shutil.rmtree(work_root, ignore_errors=True)
-                raise RuntimeError("安装包内容不完整：找不到 " + current_exe.name)
-            new_app = candidates[0]
+        # 兼容两种安装包结构：根级直铺（手动解压一层直接项目文件）与「人生日历/」包装包（旧版更新器兼容）。
+        try:
+            new_app = locate_new_app(new_root, current_exe.name)
+        except RuntimeError:
+            shutil.rmtree(work_root, ignore_errors=True)
+            raise
 
         script = _updater_script(
             os.getpid(), install_dir, hoist_target(install_dir), new_app,
@@ -402,11 +399,29 @@ class Bridge:
                       version=latest)
 
 
+def locate_new_app(new_root: Path, exe_name: str) -> Path:
+    """在解压目录里定位应用内容层。
+
+    兼容两种安装包结构：根级直铺（exe 就在解压根，解压向导建一层文件夹直接项目文件）
+    与「人生日历/」包装包（旧版一键更新器只认这个结构，保持更新链路兼容）。
+    """
+    if (new_root / exe_name).is_file():
+        return new_root
+    named = new_root / APP_NAME
+    if (named / exe_name).is_file():
+        return named
+    for p in new_root.iterdir():
+        if p.is_dir() and (p / exe_name).is_file():
+            return p
+    raise RuntimeError("安装包内容不完整：找不到 " + exe_name)
+
+
 def hoist_target(install_dir: Path) -> Path:
     """更新落点：正处在旧版残留（嵌套 / 暂存 / 备份）目录里时，回到外层主文件夹。
 
     旧版更新器会留下 `.life-update-*` 暂存目录、`<名>.old*` 备份目录，
-    或把新版本挪进旧目录形成 `人生日历/人生日历` 嵌套；更新时统一归位，
+    或把新版本挪进旧目录形成 `人生日历/人生日历` 嵌套；Windows 解压向导
+    还会形成 `LifeCalendar-*/人生日历` 套娃。更新时统一归位，
     保证安装位置最终只剩一个主文件夹。
     """
     name = install_dir.name
@@ -425,6 +440,10 @@ def hoist_target(install_dir: Path) -> Path:
                 or parent.name.startswith(name + ".old")):
             target = parent.parent / name
             continue
+        # 解压向导套娃：外层是 LifeCalendar-* 包装目录、内层是「人生日历」，归位到外层。
+        if target.name == APP_NAME and parent.name.lower().startswith(APP_ID.lower()):
+            target = parent
+            continue
         break
     return target
 
@@ -442,6 +461,116 @@ def run_updater_script(script: str, work_root: Path) -> None:
          "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         close_fds=True, creationflags=creationflags)
+
+
+def maybe_relayout() -> None:
+    """两层套娃安装（LifeCalendar-*/人生日历/）启动时自动归位，永不返回。
+
+    旧版更新器把新版本放进「人生日历」内层，外层是解压向导建的 LifeCalendar-* 文件夹；
+    新版启动时把项目文件提升到外层、删掉内层，再从外层启动，保证更新后也只有一个主文件夹。
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    exe_path = Path(sys.executable).resolve()
+    inner = exe_path.parent
+    if inner.name != APP_NAME:
+        return
+    outer = inner.parent
+    if outer == inner or outer.parent == outer:  # 盘根不归位
+        return
+    if not (outer.name.lower().startswith(APP_ID.lower()) or outer.name == APP_NAME):
+        return
+    if (outer / exe_path.name).is_file():  # 外层已是主文件夹
+        return
+    work_root = Path(tempfile.gettempdir()) / "LifeCalendar-update"
+    script = _relayout_script(
+        os.getpid(), inner, outer, exe_path.name, CONFIG_DIR / "desktop.log")
+    run_updater_script(script, work_root)
+    log_line("安装目录套娃（%s），归位到 %s" % (inner, outer))
+    os._exit(0)
+
+
+def _relayout_script(pid: int, inner: Path, outer: Path, exe_name: str,
+                     log_path: Path) -> str:
+    """生成归位脚本：把内层项目文件提升到外层主文件夹后重启（UTF-8 BOM 写盘）。"""
+    def q(value) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
+    template = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$OldPid = @PID@
+$Inner = @INNER@
+$Outer = @OUTER@
+$ExeName = @EXE@
+$Log = @LOG@
+
+function Log([string]$Message) {
+    try { Add-Content -LiteralPath $Log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' [relayout] ' + $Message) -Encoding UTF8 } catch {}
+}
+
+function Remove-Dir([string]$Path) {
+    if (-not $Path) { return }
+    for ($i = 0; $i -lt 8; $i++) {
+        if (-not (Test-Path -LiteralPath $Path)) { return }
+        Remove-Item -LiteralPath $Path -Recurse -Force
+        if (-not (Test-Path -LiteralPath $Path)) { return }
+        Start-Sleep -Milliseconds 400
+    }
+}
+
+Log ('relayout start, waiting pid ' + $OldPid)
+try {
+    $proc = Get-Process -Id $OldPid -ErrorAction SilentlyContinue
+    if ($proc) { $proc.WaitForExit(60000) | Out-Null }
+} catch {}
+Start-Sleep -Milliseconds 800
+try { Set-Location -LiteralPath $env:TEMP } catch {}
+
+New-Item -ItemType Directory -Force -Path $Outer | Out-Null
+
+# 内层条目全部提升到外层。同名冲突时：用户笔记（*.md / *.markdown）两边都保留，
+# 内层这份改名搬出绝不覆盖；其余条目以外层新版本为准。
+foreach ($item in @(Get-ChildItem -LiteralPath $Inner -Force)) {
+    $dest = Join-Path $Outer $item.Name
+    try {
+        if (Test-Path -LiteralPath $dest) {
+            if ($item.Name -like '*.md' -or $item.Name -like '*.markdown') {
+                $dest = Join-Path $Outer ('归位前-' + $item.Name)
+            } else {
+                Remove-Item -LiteralPath $dest -Recurse -Force
+            }
+        }
+        Move-Item -LiteralPath $item.FullName -Destination $dest -Force
+    } catch {
+        Log ('move failed: ' + $item.FullName)
+    }
+}
+
+# exe 已提升且内层不再有 exe 才删内层，从外层启动。
+$ok = $false
+if ((Test-Path -LiteralPath (Join-Path $Outer $ExeName)) -and
+    -not (Test-Path -LiteralPath (Join-Path $Inner $ExeName))) {
+    Remove-Dir $Inner
+    $ok = -not (Test-Path -LiteralPath $Inner)
+}
+
+if ($ok) {
+    Log 'relayout done, restarting from outer folder'
+    Start-Process -FilePath (Join-Path $Outer $ExeName) -WorkingDirectory $Outer
+} else {
+    Log 'relayout fallback: restart from inner folder'
+    Start-Process -FilePath (Join-Path $Inner $ExeName) -WorkingDirectory $Inner
+}
+"""
+    for token, value in (
+        ("@PID@", pid),
+        ("@INNER@", q(inner)),
+        ("@OUTER@", q(outer)),
+        ("@EXE@", q(exe_name)),
+        ("@LOG@", q(log_path)),
+    ):
+        template = template.replace(token, str(value))
+    return template
 
 
 def _updater_script(pid: int, install_dir: Path, target_dir: Path, new_dir: Path,
@@ -766,6 +895,8 @@ def run_pywebview(url: str) -> None:
 
 def main() -> int:
     strip_motw()
+    # 套娃安装（LifeCalendar-*/人生日历/）先归位成一个主文件夹再继续（归位时进程直接退出）
+    maybe_relayout()
     parser = argparse.ArgumentParser(description=APP_NAME + " 桌面版")
     parser.add_argument("--cleanup", nargs="*", default=[], help="清理更新残留文件")
     parser.add_argument("--port", type=int, default=0, help="调试用固定端口")

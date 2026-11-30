@@ -110,24 +110,34 @@ def build_desktop(version: str) -> Path:
     if not app_folder.exists():
         raise SystemExit("桌面端构建失败：找不到 " + str(app_folder))
     
-    # 打包成 zip 安装包
+    # 打包两个 zip：
+    # 1) 手动安装包：根级直铺，解压向导建一层文件夹里直接是项目文件，不再套娃；
+    # 2) -update.zip：保留「人生日历/」包装层，旧版（1.1.x / 1.2.x）一键更新器只认这个结构，
+    #    version.json 的 windows.url 指向它，存量用户自动更新不断链。
     target = RELEASE / ("人生日历-%s-x64.zip" % version)
-    if target.exists():
-        target.unlink()
-    
+    update_zip = RELEASE / ("人生日历-%s-x64-update.zip" % version)
+    for z in (target, update_zip):
+        if z.exists():
+            z.unlink()
+
     # 创建 zip 文件
     import zipfile
-    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
-        for root_path, dirs, files in os.walk(app_folder):
-            for file in files:
-                file_path = Path(root_path) / file
-                arcname = "人生日历/" + str(file_path.relative_to(app_folder)).replace("\\", "/")
-                zf.write(file_path, arcname)
-    
-    if not target.exists():
+
+    def pack(zip_path: Path, prefix: str) -> None:
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for root_path, dirs, files in os.walk(app_folder):
+                for file in files:
+                    file_path = Path(root_path) / file
+                    arcname = prefix + str(file_path.relative_to(app_folder)).replace("\\", "/")
+                    zf.write(file_path, arcname)
+
+    pack(target, "")
+    pack(update_zip, "人生日历/")
+
+    if not target.exists() or not update_zip.exists():
         raise SystemExit("安装包生成失败：" + str(target))
-    
-    return target
+
+    return target, update_zip
 
 
 def ensure_keystore() -> None:
@@ -177,20 +187,22 @@ def build_android(version: str) -> Path:
     return target
 
 
-def refresh_release(version: str, notes: str, win_zip: Path, apk: Path) -> None:
+def refresh_release(version: str, notes: str, win_zip: Path, update_zip: Path, apk: Path) -> None:
     RELEASE.mkdir(exist_ok=True)
     # 清理旧版本文件（只保留本次产物 + version.json）
     for item in RELEASE.iterdir():
-        if item.is_file() and item.name not in (win_zip.name, apk.name, "version.json"):
+        if item.is_file() and item.name not in (win_zip.name, update_zip.name, apk.name, "version.json"):
             item.unlink()
     manifest = {
         "version": version,
         "notes": notes,
         "windows": {
-            "file": win_zip.name,
-            "url": "release/" + win_zip.name,
-            "size": win_zip.stat().st_size,
-            "sha256": sha256(win_zip),
+            # 更新器下载 -update.zip（顶层「人生日历/」包装）：1.1.x/1.2.x 旧版更新器只认这个结构；
+            # 手动下载用 win_zip（根级直铺），解压一层文件夹直接项目文件。
+            "file": update_zip.name,
+            "url": "release/" + update_zip.name,
+            "size": update_zip.stat().st_size,
+            "sha256": sha256(update_zip),
         },
         "android": {
             "file": apk.name,
@@ -232,12 +244,12 @@ def main() -> int:
         print("版本：%s" % version)
 
     sync_android_assets()
-    win_zip = build_desktop(version)
-    print("桌面端：%s" % win_zip.name)
+    win_zip, update_zip = build_desktop(version)
+    print("桌面端：%s（手动包）+ %s（更新包）" % (win_zip.name, update_zip.name))
     apk = build_android(version)
     print("安卓端：%s" % apk.name)
 
-    refresh_release(version, notes or ("v" + version), win_zip, apk)
+    refresh_release(version, notes or ("v" + version), win_zip, update_zip, apk)
     print("release/version.json 已刷新，旧版本文件已清理")
     print("推送即可发布：git add release/ && git commit -m 'v%s' && git push origin github" % version)
     return 0
