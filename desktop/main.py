@@ -360,7 +360,7 @@ class Bridge:
         current_exe = Path(sys.executable).resolve()
         install_dir = current_exe.parent
         parent_dir = install_dir.parent
-        work_root = Path(tempfile.gettempdir()) / ("LifeCalendar-update-%d" % os.getpid())
+        work_root = Path(tempfile.gettempdir()) / "LifeCalendar-update"
         shutil.rmtree(work_root, ignore_errors=True)
         work_root.mkdir(parents=True, exist_ok=True)
 
@@ -373,7 +373,8 @@ class Bridge:
             raise
 
         # 解压到安装目录的同级目录：与安装目录同一磁盘，后续 rename 不会被跨卷拒绝。
-        staging = parent_dir / (".life-update-%d" % os.getpid())
+        # 固定目录名：每次更新前删旧重建、更新后删除，不会随更新次数累积垃圾文件夹。
+        staging = parent_dir / ".life-update"
         try:
             shutil.rmtree(staging, ignore_errors=True)
             staging.mkdir(parents=True)
@@ -400,7 +401,7 @@ class Bridge:
                 raise RuntimeError("安装包内容不完整：找不到 " + current_exe.name)
             new_app = candidates[0]
 
-        backup = parent_dir / (install_dir.name + ".old-" + time.strftime("%Y%m%d%H%M%S"))
+        backup = parent_dir / (install_dir.name + ".old")
         script = _updater_script(
             os.getpid(), install_dir, new_app, current_exe.name,
             staging, work_root, backup, CONFIG_DIR / "desktop.log")
@@ -446,6 +447,15 @@ function Log([string]$Message) {
     try { Add-Content -LiteralPath $Log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' [update] ' + $Message) -Encoding UTF8 } catch {}
 }
 
+function Remove-Dir([string]$Path) {
+    for ($i = 0; $i -lt 8; $i++) {
+        if (-not (Test-Path -LiteralPath $Path)) { return }
+        Remove-Item -LiteralPath $Path -Recurse -Force
+        if (-not (Test-Path -LiteralPath $Path)) { return }
+        Start-Sleep -Milliseconds 400
+    }
+}
+
 Log ('updater start, waiting pid ' + $OldPid)
 try {
     $target = Get-Process -Id $OldPid -ErrorAction SilentlyContinue
@@ -462,6 +472,8 @@ for ($i = 0; $i -lt 12; $i++) {
     Start-Sleep -Milliseconds 500
 }
 if (-not $removed) {
+    # 固定备份目录名：rename 前先清掉上次残留的旧备份，避免垃圾文件夹累积。
+    Remove-Dir $Backup
     for ($i = 0; $i -lt 12; $i++) {
         Rename-Item -LiteralPath $Install -NewName (Split-Path -Leaf $Backup)
         if (-not (Test-Path -LiteralPath $Install)) { break }
@@ -486,8 +498,8 @@ if (-not $ok -and (-not (Test-Path -LiteralPath $Install))) {
 if ($ok) {
     Log 'new version in place, restarting'
     Start-Process -FilePath (Join-Path $Install $ExeName) -WorkingDirectory $Install
-    if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Recurse -Force }
-    if (Test-Path -LiteralPath $Staging) { Remove-Item -LiteralPath $Staging -Recurse -Force }
+    Remove-Dir $Backup
+    Remove-Dir $Staging
 } else {
     Log 'install directory not replaceable, starting from staging directory'
     Start-Process -FilePath (Join-Path $NewDir $ExeName) -WorkingDirectory $NewDir
@@ -574,6 +586,8 @@ def cleanup_update_leftovers() -> None:
     if getattr(sys, "frozen", False):
         install_dir = Path(sys.executable).resolve().parent
         parent = install_dir.parent
+        # 固定目录名（当前方案）+ 带后缀的旧命名（清理历史版本残留）
+        targets += [parent / ".life-update", parent / (install_dir.name + ".old")]
         targets += list(parent.glob(".life-update-*"))
         targets += list(parent.glob(install_dir.name + ".old-*"))
     now = time.time()
