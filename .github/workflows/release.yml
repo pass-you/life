@@ -27,9 +27,9 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
-          cp "release/人生日历-${VERSION}-x64.zip" "LifeCalendar-${VERSION}-x64.zip"
-          cp "release/人生日历-${VERSION}.apk" "LifeCalendar-${VERSION}.apk"
-          ls -la LifeCalendar-*
+          cp "release/人生日历.zip" "LifeCalendar.zip"
+          cp "release/人生日历.apk" "LifeCalendar.apk"
+          ls -la LifeCalendar.*
 
       - name: Create GitHub Release
         env:
@@ -45,5 +45,5 @@ jobs:
             --title "人生日历 ${VERSION}" \
             --generate-notes \
             --latest \
-            "LifeCalendar-${VERSION}-x64.zip" \
-            "LifeCalendar-${VERSION}.apk"
+            "LifeCalendar.zip" \
+            "LifeCalendar.apk"

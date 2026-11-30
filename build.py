@@ -110,12 +110,13 @@ def build_desktop(version: str) -> Path:
     if not app_folder.exists():
         raise SystemExit("桌面端构建失败：找不到 " + str(app_folder))
     
-    # 打包两个 zip：
+    # 打包两个 zip。文件名不带版本号：资源管理器用 zip 名命名解压出来的文件夹，
+    # 这样主文件夹名固定为「人生日历」，不会随版本过时；版本号由 version.json / Release 标题承担。
     # 1) 手动安装包：根级直铺，解压向导建一层文件夹里直接是项目文件，不再套娃；
     # 2) -update.zip：保留「人生日历/」包装层，旧版（1.1.x / 1.2.x）一键更新器只认这个结构，
     #    version.json 的 windows.url 指向它，存量用户自动更新不断链。
-    target = RELEASE / ("人生日历-%s-x64.zip" % version)
-    update_zip = RELEASE / ("人生日历-%s-x64-update.zip" % version)
+    target = RELEASE / "人生日历.zip"
+    update_zip = RELEASE / "人生日历-update.zip"
     for z in (target, update_zip):
         if z.exists():
             z.unlink()
@@ -182,7 +183,7 @@ def build_android(version: str) -> Path:
     apk = ROOT / "android" / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk"
     if not apk.exists():
         raise SystemExit("安卓构建失败：找不到 " + str(apk))
-    target = RELEASE / ("人生日历-%s.apk" % version)
+    target = RELEASE / "人生日历.apk"
     shutil.copy2(apk, target)
     return target
 

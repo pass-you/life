@@ -463,6 +463,98 @@ def run_updater_script(script: str, work_root: Path) -> None:
         close_fds=True, creationflags=creationflags)
 
 
+def normalized_install_dir(install_dir: Path) -> Path | None:
+    """主文件夹归一目标：旧版解压向导命名（LifeCalendar-*）改为「人生日历」，否则 None。
+
+    主文件夹名不带版本号，不随版本过时；用户自定义目录名不擅自动，
+    同级已有「人生日历」时不覆盖、保留原名。
+    """
+    name = install_dir.name
+    if not name.lower().startswith(APP_ID.lower()):
+        return None
+    target = install_dir.parent / APP_NAME
+    if target == install_dir or target.exists():
+        return None
+    return target
+
+
+def maybe_normalize_name() -> None:
+    """启动时把旧版命名（LifeCalendar-*）的主文件夹归一改名，永不返回。
+
+    只在存量安装上触发一次，改名后目录名固定为「人生日历」；
+    目录被占用 / 无权限时脚本内静默保留原名，不影响启动。
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    exe_path = Path(sys.executable).resolve()
+    install_dir = exe_path.parent
+    target = normalized_install_dir(install_dir)
+    if target is None:
+        return
+    work_root = Path(tempfile.gettempdir()) / "LifeCalendar-update"
+    script = _rename_script(
+        os.getpid(), install_dir, target, exe_path.name, CONFIG_DIR / "desktop.log")
+    run_updater_script(script, work_root)
+    log_line("主文件夹归一改名：%s -> %s" % (install_dir, target))
+    os._exit(0)
+
+
+def _rename_script(pid: int, old_dir: Path, new_dir: Path, exe_name: str,
+                   log_path: Path) -> str:
+    """生成改名脚本：主文件夹归一改名后从新路径重启（UTF-8 BOM 写盘）。"""
+    def q(value) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
+    template = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$OldPid = @PID@
+$Old = @OLD@
+$New = @NEW@
+$ExeName = @EXE@
+$Log = @LOG@
+
+function Log([string]$Message) {
+    try { Add-Content -LiteralPath $Log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' [rename] ' + $Message) -Encoding UTF8 } catch {}
+}
+
+Log ('rename start, waiting pid ' + $OldPid)
+try {
+    $proc = Get-Process -Id $OldPid -ErrorAction SilentlyContinue
+    if ($proc) { $proc.WaitForExit(60000) | Out-Null }
+} catch {}
+Start-Sleep -Milliseconds 800
+try { Set-Location -LiteralPath $env:TEMP } catch {}
+
+$Launch = $Old
+if (-not (Test-Path -LiteralPath $New)) {
+    try {
+        Rename-Item -LiteralPath $Old -NewName (Split-Path -Leaf $New) -ErrorAction Stop
+        $Launch = $New
+        Log ('main folder renamed to ' + $Launch)
+    } catch {
+        Log 'rename failed, keeping current name'
+    }
+} else {
+    Log 'canonical name already taken, keeping current name'
+}
+
+if (Test-Path -LiteralPath (Join-Path $Launch $ExeName)) {
+    Start-Process -FilePath (Join-Path $Launch $ExeName) -WorkingDirectory $Launch
+} else {
+    Log 'restart failed: exe missing after rename'
+}
+"""
+    for token, value in (
+        ("@PID@", pid),
+        ("@OLD@", q(old_dir)),
+        ("@NEW@", q(new_dir)),
+        ("@EXE@", q(exe_name)),
+        ("@LOG@", q(log_path)),
+    ):
+        template = template.replace(token, str(value))
+    return template
+
+
 def maybe_relayout() -> None:
     """两层套娃安装（LifeCalendar-*/人生日历/）启动时自动归位，永不返回。
 
@@ -555,18 +647,36 @@ if ((Test-Path -LiteralPath (Join-Path $Outer $ExeName)) -and
 }
 
 if ($ok) {
+    # 主文件夹归一改名：旧版解压向导命名（LifeCalendar-*）改为不带版本号的「人生日历」。
+    $Launch = $Outer
+    if (@NEEDRENAME@) {
+        $canonical = Join-Path (Split-Path -Parent $Outer) @CANON@
+        if (-not (Test-Path -LiteralPath $canonical)) {
+            try {
+                Rename-Item -LiteralPath $Outer -NewName @CANON@ -ErrorAction Stop
+                $Launch = $canonical
+                Log ('main folder renamed to ' + $Launch)
+            } catch {
+                Log 'rename main folder failed, keeping current name'
+            }
+        }
+    }
     Log 'relayout done, restarting from outer folder'
-    Start-Process -FilePath (Join-Path $Outer $ExeName) -WorkingDirectory $Outer
+    Start-Process -FilePath (Join-Path $Launch $ExeName) -WorkingDirectory $Launch
 } else {
     Log 'relayout fallback: restart from inner folder'
     Start-Process -FilePath (Join-Path $Inner $ExeName) -WorkingDirectory $Inner
 }
 """
+    need_rename = (outer.name.lower().startswith(APP_ID.lower())
+                   and outer.name != APP_NAME)
     for token, value in (
         ("@PID@", pid),
         ("@INNER@", q(inner)),
         ("@OUTER@", q(outer)),
         ("@EXE@", q(exe_name)),
+        ("@CANON@", q(APP_NAME)),
+        ("@NEEDRENAME@", "$true" if need_rename else "$false"),
         ("@LOG@", q(log_path)),
     ):
         template = template.replace(token, str(value))
@@ -646,16 +756,6 @@ $ok = $false
 if (Test-Path -LiteralPath (Join-Path $Target $ExeName)) { $ok = $true }
 
 if ($ok) {
-    Log 'new version in place, restarting'
-    Start-Process -FilePath (Join-Path $Target $ExeName) -WorkingDirectory $Target
-} else {
-    Log 'update failed: exe missing after mirror copy'
-    if ($Install -ne $Target -and (Test-Path -LiteralPath (Join-Path $Install $ExeName))) {
-        Start-Process -FilePath (Join-Path $Install $ExeName) -WorkingDirectory $Install
-    }
-}
-
-if ($ok) {
     # 清理旧版残留：旧运行目录（嵌套 / 暂存目录）及其外层残留文件夹。
     if ($Install -ne $Target) {
         Remove-Dir $Install
@@ -673,16 +773,47 @@ if ($ok) {
     if ($parentOfTarget) {
         foreach ($item in (Get-ChildItem -LiteralPath $parentOfTarget -Force)) {
             if ($item.FullName -eq $Target) { continue }
-            if ($item.Name -like '.life-update*' -or $item.Name -like ($appLeaf + '.old*')) {
+            $staleName = $item.Name
+            if ($staleName -like '.life-update*' -or $staleName -like ($appLeaf + '.old*') -or $staleName -like (@BASE@ + '.old*')) {
                 Remove-Dir $item.FullName
             }
         }
     }
 }
 
+# 主文件夹归一改名：旧版解压向导命名（LifeCalendar-*）改为不带版本号的「人生日历」，
+# 名字不再随版本过时；同级已有「人生日历」或改名失败时静默保留原名。
+$Launch = $Target
+if ($ok -and @NEEDRENAME@) {
+    $canonical = Join-Path (Split-Path -Parent $Target) @CANON@
+    if (-not (Test-Path -LiteralPath $canonical)) {
+        try {
+            Rename-Item -LiteralPath $Target -NewName @CANON@ -ErrorAction Stop
+            $Launch = $canonical
+            Log ('main folder renamed to ' + $Launch)
+        } catch {
+            Log 'rename main folder failed, keeping current name'
+        }
+    } else {
+        Log 'canonical name already taken, keeping current name'
+    }
+}
+
+if ($ok) {
+    Log 'new version in place, restarting'
+    Start-Process -FilePath (Join-Path $Launch $ExeName) -WorkingDirectory $Launch
+} else {
+    Log 'update failed: exe missing after mirror copy'
+    if ($Install -ne $Target -and (Test-Path -LiteralPath (Join-Path $Install $ExeName))) {
+        Start-Process -FilePath (Join-Path $Install $ExeName) -WorkingDirectory $Install
+    }
+}
+
 Remove-Dir $Work
 Log ('updater done, ok=' + $ok)
 """
+    need_rename = (target_dir.name.lower().startswith(APP_ID.lower())
+                   and target_dir.name != APP_NAME)
     for token, value in (
         ("@PID@", pid),
         ("@INSTALL@", q(install_dir)),
@@ -690,6 +821,8 @@ Log ('updater done, ok=' + $ok)
         ("@NEW@", q(new_dir)),
         ("@EXE@", q(exe_name)),
         ("@BASE@", q(install_dir.name)),
+        ("@CANON@", q(APP_NAME)),
+        ("@NEEDRENAME@", "$true" if need_rename else "$false"),
         ("@WORK@", q(work_root)),
         ("@LOG@", q(log_path)),
     ):
@@ -765,6 +898,8 @@ def cleanup_update_leftovers() -> None:
         targets += [parent / ".life-update", parent / (install_dir.name + ".old")]
         targets += list(parent.glob(".life-update-*"))
         targets += list(parent.glob(install_dir.name + ".old-*"))
+        # 主文件夹归一改名前的旧命名（LifeCalendar-*）残留一并清理
+        targets += list(parent.glob(APP_ID + "*.old*"))
     now = time.time()
     stale = []
     for p in targets:
@@ -897,6 +1032,8 @@ def main() -> int:
     strip_motw()
     # 套娃安装（LifeCalendar-*/人生日历/）先归位成一个主文件夹再继续（归位时进程直接退出）
     maybe_relayout()
+    # 旧版命名（LifeCalendar-<版本>-x64）的主文件夹归一改名为「人生日历」（改名时进程直接退出）
+    maybe_normalize_name()
     parser = argparse.ArgumentParser(description=APP_NAME + " 桌面版")
     parser.add_argument("--cleanup", nargs="*", default=[], help="清理更新残留文件")
     parser.add_argument("--port", type=int, default=0, help="调试用固定端口")
