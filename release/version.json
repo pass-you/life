@@ -1,16 +1,16 @@
 {
-  "version": "1.2.5",
-  "notes": "安装包解压一层直接项目文件；一键更新只保留一个主文件夹，套娃安装自动归位",
+  "version": "1.2.6",
+  "notes": "主文件夹名不带版本号固定为「人生日历」，旧 LifeCalendar-* 目录自动归一；安装包解压一层直接项目文件，一键更新只保留一个主文件夹",
   "windows": {
-    "file": "人生日历-1.2.5-x64-update.zip",
-    "url": "release/人生日历-1.2.5-x64-update.zip",
-    "size": 16884555,
-    "sha256": "380c4ce33faed5ab37163ad2bd12f8bb11c56cf155c0fb6cf7331672e16ff69a"
+    "file": "人生日历-update.zip",
+    "url": "release/人生日历-update.zip",
+    "size": 16886816,
+    "sha256": "7283bb00b50097fc7ab654df68bcc9e8a55b37f92dd7abe2f68737117977ca52"
   },
   "android": {
-    "file": "人生日历-1.2.5.apk",
-    "url": "release/人生日历-1.2.5.apk",
+    "file": "人生日历.apk",
+    "url": "release/人生日历.apk",
     "size": 3390985,
-    "sha256": "ecfe5607ef0c24c9b3f4fbbb416b600fff66ec52a8843e5f1a3650159c9cd07e"
+    "sha256": "061a38a174667e4a7dcb2945273ddf35f0de1494ff465db13ed32efc9d40df7f"
   }
 }
