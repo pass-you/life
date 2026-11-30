@@ -11,8 +11,8 @@
  *   LifeGithubSync.digest(text)              -> 正文摘要（剔除导出时间戳）
  *   LifeGithubSync.describe(result)          -> 中文错误文案
  *
- * token 只存在本机浏览器的 IndexedDB 里，绝不写进 md 文件，也不进 URL。
- * 请求只用 api.github.com（有 CORS），不经过任何第三方中转。
+ * token 存在本机浏览器的 IndexedDB，同时随日历 md 头部行导出（换设备导入可恢复，明文），
+ * 也不进 URL。请求只用 api.github.com（有 CORS），不经过任何第三方中转。
  */
 (function () {
   'use strict';
@@ -27,6 +27,8 @@
   var META_KEY = 'github-meta';
   var DEFAULT_PATH = '人生日历.md';
   var TIMEOUT = 25000;
+  // 最近一次 load/save 的配置：buildMarkdown() 是同步函数，靠它读到当前 token。
+  var memory = null;
 
   function normalize(input) {
     var cfg = input || {};
@@ -90,7 +92,9 @@
       db.close();
       if (!value) return null;
       var cfg = normalize(value);
-      return validConfig(cfg) ? cfg : null;
+      if (!validConfig(cfg)) return null;
+      memory = cfg;
+      return cfg;
     } catch (err) {
       return null;
     }
@@ -114,6 +118,7 @@
       tx.onabort = function () { reject(tx.error); };
     });
     db.close();
+    memory = cfg;
     return cfg;
   }
 
@@ -132,6 +137,7 @@
     } catch (err) {
       /* 清不掉也不影响本次会话断开 */
     }
+    memory = null;
   }
 
   // sha 与「上次同步的正文摘要」必须跨刷新保存：
@@ -556,6 +562,7 @@
     DEFAULT_PATH: DEFAULT_PATH,
     normalize: normalize,
     valid: validConfig,
+    last: function () { return memory; },
     load: load,
     save: save,
     clear: clear,
