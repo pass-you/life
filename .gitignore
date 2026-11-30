@@ -6,6 +6,7 @@
 .tmp/
 __pycache__/
 .run/
+.venv/
 
 # 工具链与构建产物（不入库）
 .tools/
@@ -20,3 +21,7 @@ assets/favicon-256.png
 
 # File System Access 交换文件
 *.crswap
+
+# 临时补丁 / 路径转义错误误生成的文件（如 %TEMP%app.diff、UsersMI…apk）
+*.diff
+/UsersMI*
