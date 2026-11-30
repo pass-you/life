@@ -542,7 +542,6 @@
   const updateBadgeBtn = document.getElementById('updateBadgeBtn');
   const updateBadgeTitle = document.getElementById('updateBadgeTitle');
   const updateBadgeAction = document.getElementById('updateBadgeAction');
-  const updateBadgeBubble = document.getElementById('updateBadgeBubble');
 
   /* ---------------- 日期工具 ---------------- */
 
@@ -5968,7 +5967,7 @@
     LifeBridgeClient.checkUpdate().then(function (res) {
       if (!res || !res.ok || !res.hasUpdate) return;
       updateBadge.hidden = false;
-      updateBadgeTitle.textContent = '新版本 v' + res.latest;
+      updateBadgeTitle.textContent = '发现新版本 v' + res.latest;
       var busy = false;
 
       function startUpdate() {
@@ -5976,28 +5975,27 @@
         busy = true;
         updateBadge.classList.add('is-busy');
         updateBadgeBtn.disabled = true;
-        updateBadgeAction.textContent = '正在更新…';
+        updateBadgeTitle.textContent = '正在下载 v' + res.latest;
+        updateBadgeAction.textContent = '请稍候…';
         LifeBridgeClient.applyUpdate().then(function (r) {
           if (r && r.ok) {
             updateBadge.classList.remove('is-busy');
             updateBadge.classList.add('is-done');
-            updateBadgeTitle.textContent = '已更新';
-            updateBadgeAction.textContent = '重启更新';
-            updateBadgeBtn.disabled = false;
-            setNotice(r.message || '更新完成，即将重启', false);
+            updateBadgeTitle.textContent = '已更新到 v' + (r.version || res.latest);
+            updateBadgeAction.textContent = '应用即将自动重启';
+            setNotice(r.message || '更新完成，应用将自动重启', false);
           } else {
             busy = false;
             updateBadge.classList.remove('is-busy');
             updateBadgeBtn.disabled = false;
-            updateBadgeAction.textContent = '重启更新';
+            updateBadgeTitle.textContent = '更新没有完成';
+            updateBadgeAction.textContent = '点此重试';
             setNotice((r && r.error) || '更新失败，请稍后再试', true);
           }
         });
       }
 
       updateBadgeBtn.addEventListener('click', startUpdate);
-      updateBadgeAction.addEventListener('click', startUpdate);
-      updateBadgeBubble.addEventListener('click', startUpdate);
     });
   }
 })();

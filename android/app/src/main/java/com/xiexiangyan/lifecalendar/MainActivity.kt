@@ -272,9 +272,13 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------- 更新 ----------------
 
+    /** GitHub Pages 会缓存版本清单约 10 分钟；时间戳参数保证拿到最新版本。 */
+    private fun manifestUrl(): String =
+        VERSION_URL + (if (VERSION_URL.contains("?")) "&" else "?") + "t=" + System.currentTimeMillis()
+
     private fun checkUpdate(): String {
         return try {
-            val obj = JSONObject(httpGet(VERSION_URL))
+            val obj = JSONObject(httpGet(manifestUrl()))
             val latest = obj.optString("version", "0")
             val hasUpdate = compareVersion(latest, VERSION) > 0
             val android = obj.optJSONObject("android") ?: JSONObject()
@@ -290,7 +294,7 @@ class MainActivity : AppCompatActivity() {
         updateInFlight = true
         executor.execute {
             val result = try {
-                val manifest = JSONObject(httpGet(VERSION_URL))
+                val manifest = JSONObject(httpGet(manifestUrl()))
                 val android = manifest.optJSONObject("android")
                     ?: throw RuntimeException("版本清单缺少 Android 安装包地址")
                 val url = android.optString("url")
@@ -316,9 +320,22 @@ class MainActivity : AppCompatActivity() {
     private fun installApk(file: File) {
         val authority = "$packageName.fileprovider"
         val uri = androidx.core.content.FileProvider.getUriForFile(this, authority, file)
-        val intent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
-            setData(uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        // Android 8+ 没有「安装未知应用」权限时不会弹出安装界面，先引导用户授权。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()) {
+            try {
+                startActivity(Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")))
+            } catch (e: Exception) {
+                Log.w(TAG, "无法打开未知来源设置: ${e.message}")
+            }
+            throw RuntimeException("请在「安装未知应用」里允许人生日历，然后重新点击更新")
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            clipData = android.content.ClipData.newRawUri(null, uri)
             putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
             putExtra(Intent.EXTRA_INSTALLER_PACKAGE_NAME, packageName)
         }

@@ -1,16 +1,16 @@
 {
-  "version": "1.2.0",
-  "notes": "v1.2.0 · 新增 GitHub 私有仓库云端同步\n- 网页版：PAT 接入，probe/pull/push 校验 sha，冲突二选一\n- 编辑停止 8s 自动推送（最长 45s 强制 flush），打开页面/切回标签页自动拉取\n- 断网、401、token 失效只影响云端状态，本地写盘不受影响\n- 设置面板可配置仓库/分支/路径/PAT，支持测试连接、立即拉取/推送\n- 桌面端与安卓端内置同一版本网页，同步 UI 已就位",
+  "version": "1.2.1",
+  "notes": "v1.2.1 · 修复一键更新\n- 桌面端：改用 PowerShell 更新器，等待进程真正退出后替换目录，删不掉时先改名、再原子换入，最后自动重启；全程写 desktop.log\n- 修复旧批处理因工作目录/中文编码导致更新后看似无反应的问题，并补充大小 + sha256 校验\n- 更新提醒改为主题色柔和卡片，去掉橙色圆钮与气泡\n- 安卓端：声明 REQUEST_INSTALL_PACKAGES，改用 ACTION_VIEW 安装并在首次更新时引导「安装未知应用」\n- 两端版本清单加时间戳参数，绕过 GitHub Pages 10 分钟缓存",
   "windows": {
-    "file": "人生日历-1.2.0-x64.zip",
-    "url": "release/人生日历-1.2.0-x64.zip",
-    "size": 16737863,
-    "sha256": "c9c59977c7badba565b55344f68231f55e442f217e48e53d6b5430a9eac01e60"
+    "file": "人生日历-1.2.1-x64.zip",
+    "url": "release/人生日历-1.2.1-x64.zip",
+    "size": 16743925,
+    "sha256": "aa5b2e2fa30ec1f5a672e03555eddd4463bb61ea13b578044a35ec13be75f4a2"
   },
   "android": {
-    "file": "人生日历-1.2.0.apk",
-    "url": "release/人生日历-1.2.0.apk",
-    "size": 3387949,
-    "sha256": "6a620b98151f96c1cfe1cd9a5faceaaa8bc1cb83a914ddeb4602e8e3899d4064"
+    "file": "人生日历-1.2.1.apk",
+    "url": "release/人生日历-1.2.1.apk",
+    "size": 3388201,
+    "sha256": "c430315008dc4582be637dd29a0e6b4f0a86c2a08fff3c975e317d78f82113b8"
   }
 }

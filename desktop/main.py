@@ -322,8 +322,10 @@ class Bridge:
     # ---- 更新 ----
 
     def _fetch_version_manifest(self) -> dict | None:
+        # 版本号发布后 GitHub Pages 会缓存约 10 分钟；时间戳参数确保每次检查拿到最新清单。
+        url = VERSION_URL + ("&" if "?" in VERSION_URL else "?") + "t=%d" % int(time.time())
         request = urllib.request.Request(
-            VERSION_URL, headers={"User-Agent": "LifeCalendar/" + VERSION})
+            url, headers={"User-Agent": "LifeCalendar/" + VERSION})
         with urllib.request.urlopen(request, timeout=10) as response:
             data = response.read()
         return json.loads(data.decode("utf-8"))
@@ -352,91 +354,160 @@ class Bridge:
         if not url:
             raise RuntimeError("版本清单缺少 Windows 安装包地址")
         url = self._release_url(url)
-
         expected = win.get("sha256", "")
-        
-        # 下载 zip 安装包到临时目录
-        temp_dir = Path(tempfile.gettempdir()) / "LifeCalendar-update"
-        if temp_dir.exists():
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        
-        zip_path = temp_dir / "update.zip"
-        digest = download(url, zip_path, expected)
+        latest = str(manifest.get("version") or "?")
 
-        # 解压到临时目录
-        extract_dir = temp_dir / "new"
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(extract_dir)
-        
-        # 找到解压后的应用目录（应该是 "人生日历/"）
-        app_dir = None
-        for item in extract_dir.iterdir():
-            if item.is_dir() and item.name == "人生日历":
-                app_dir = item
-                break
-        
-        if app_dir is None:
-            raise RuntimeError("安装包格式异常：找不到应用目录")
-
-        # 当前安装目录
         current_exe = Path(sys.executable).resolve()
-        install_dir = current_exe.parent  # 当前 exe 所在的目录
+        install_dir = current_exe.parent
+        parent_dir = install_dir.parent
+        work_root = Path(tempfile.gettempdir()) / ("LifeCalendar-update-%d" % os.getpid())
+        shutil.rmtree(work_root, ignore_errors=True)
+        work_root.mkdir(parents=True, exist_ok=True)
 
-        # 创建批处理脚本来执行替换
-        # 批处理会：等待当前进程退出 → 删除旧目录 → 移动新目录 → 启动新 exe → 删除自身
-        bat_path = temp_dir / "update.bat"
-        old_dir_name = install_dir.name  # 当前目录名（如 "人生日历"）
-        parent_dir = install_dir.parent  # 父目录
-        
-        bat_content = f'''@echo off
-chcp 65001 >nul
-echo 正在更新人生日历...
+        log_line("开始更新：%s -> %s，安装目录 %s" % (VERSION, latest, install_dir))
+        zip_path = work_root / "update.zip"
+        try:
+            digest = download(url, zip_path, expected, expected_size=int(win.get("size") or 0))
+        except Exception:
+            shutil.rmtree(work_root, ignore_errors=True)
+            raise
 
-REM 等待当前进程退出
-timeout /t 2 /nobreak >nul
-:wait_loop
-tasklist /FI "IMAGENAME eq {current_exe.name}" 2>NUL | find /I "{current_exe.name}" >NUL
-if NOT ERRORLEVEL 1 (
-    timeout /t 1 /nobreak >nul
-    goto wait_loop
-)
+        # 解压到安装目录的同级目录：与安装目录同一磁盘，后续 rename 不会被跨卷拒绝。
+        staging = parent_dir / (".life-update-%d" % os.getpid())
+        try:
+            shutil.rmtree(staging, ignore_errors=True)
+            staging.mkdir(parents=True)
+        except OSError as exc:
+            shutil.rmtree(work_root, ignore_errors=True)
+            raise RuntimeError("安装目录不可写，无法更新（%s）" % exc) from exc
 
-REM 删除旧版本目录
-if exist "{install_dir}" (
-    rmdir /s /q "{install_dir}" 2>nul
-)
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(staging)
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            shutil.rmtree(work_root, ignore_errors=True)
+            raise
 
-REM 移动新版本到安装位置
-if exist "{app_dir}" (
-    move "{app_dir}" "{install_dir}" >nul
-)
+        # 安装包顶层是「人生日历/」，也有用户改过目录名，统一按 exe 所在层定位。
+        new_app = staging / "人生日历"
+        if not (new_app / current_exe.name).is_file():
+            candidates = [p for p in staging.iterdir()
+                          if p.is_dir() and (p / current_exe.name).is_file()]
+            if not candidates:
+                shutil.rmtree(staging, ignore_errors=True)
+                shutil.rmtree(work_root, ignore_errors=True)
+                raise RuntimeError("安装包内容不完整：找不到 " + current_exe.name)
+            new_app = candidates[0]
 
-REM 启动新版本
-start "" "{current_exe}"
+        backup = parent_dir / (install_dir.name + ".old-" + time.strftime("%Y%m%d%H%M%S"))
+        script = _updater_script(
+            os.getpid(), install_dir, new_app, current_exe.name,
+            staging, work_root, backup, CONFIG_DIR / "desktop.log")
+        # PowerShell 5.1 只在带 BOM 时按 UTF-8 解析脚本，中文路径必须写 BOM。
+        script_path = work_root / "update.ps1"
+        script_path.write_text(script, encoding="utf-8-sig")
 
-REM 清理临时文件
-rmdir /s /q "{temp_dir}" 2>nul
-
-REM 删除自身
-del "%~f0" 2>nul
-'''
-        bat_path.write_text(bat_content, encoding="utf-8")
-
-        # 启动批处理脚本（隐藏窗口）
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = 0  # SW_HIDE
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen(
-            ["cmd.exe", "/c", str(bat_path)],
-            startupinfo=startupinfo,
-            creationflags=get_creation_flags()
-        )
+            ["powershell.exe", "-NoProfile", "-NonInteractive",
+             "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            close_fds=True, creationflags=creationflags)
 
-        # 退出当前应用
-        threading.Timer(0.5, quit_app, args=(self.window_holder,)).start()
-        return result(message="正在更新到 " + manifest.get("version", "?") +
-                      (digest and "（校验通过）" or ""), version=manifest.get("version"))
+        # 给前端留出显示「正在更新」的时间，随后退出，由更新脚本等待本进程结束后替换文件。
+        threading.Timer(1.2, quit_app, args=(self.window_holder,)).start()
+        return result(message="正在更新到 " + latest +
+                      ("（安装包校验通过）" if digest else "，即将自动重启"),
+                      version=latest)
+
+
+def _updater_script(pid: int, install_dir: Path, new_dir: Path, exe_name: str,
+                    staging: Path, work_root: Path, backup: Path, log_path: Path) -> str:
+    """生成替换脚本（以 -EncodedCommand 传入，避免中文字符在命令行/批处理中的编码问题）。"""
+    def q(value) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
+    template = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$OldPid = @PID@
+$Install = @INSTALL@
+$NewDir = @NEW@
+$ExeName = @EXE@
+$Staging = @STAGING@
+$Work = @WORK@
+$Backup = @BACKUP@
+$Log = @LOG@
+
+function Log([string]$Message) {
+    try { Add-Content -LiteralPath $Log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' [update] ' + $Message) -Encoding UTF8 } catch {}
+}
+
+Log ('updater start, waiting pid ' + $OldPid)
+try {
+    $target = Get-Process -Id $OldPid -ErrorAction SilentlyContinue
+    if ($target) { $target.WaitForExit(60000) | Out-Null }
+} catch {}
+Start-Sleep -Milliseconds 800
+try { Set-Location -LiteralPath $env:TEMP } catch {}
+
+$removed = $false
+for ($i = 0; $i -lt 12; $i++) {
+    if (-not (Test-Path -LiteralPath $Install)) { $removed = $true; break }
+    Remove-Item -LiteralPath $Install -Recurse -Force
+    if (-not (Test-Path -LiteralPath $Install)) { $removed = $true; break }
+    Start-Sleep -Milliseconds 500
+}
+if (-not $removed) {
+    for ($i = 0; $i -lt 12; $i++) {
+        Rename-Item -LiteralPath $Install -NewName (Split-Path -Leaf $Backup)
+        if (-not (Test-Path -LiteralPath $Install)) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    Log 'old directory could not be deleted, renamed instead'
+}
+
+$ok = $false
+for ($i = 0; $i -lt 12; $i++) {
+    if (Test-Path -LiteralPath $Install) { Start-Sleep -Milliseconds 400; continue }
+    Move-Item -LiteralPath $NewDir -Destination $Install -Force
+    if (Test-Path -LiteralPath (Join-Path $Install $ExeName)) { $ok = $true; break }
+    Start-Sleep -Milliseconds 500
+}
+
+if (-not $ok -and (-not (Test-Path -LiteralPath $Install))) {
+    & robocopy.exe $NewDir $Install /E /MOVE /R:3 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+    if (Test-Path -LiteralPath (Join-Path $Install $ExeName)) { $ok = $true }
+}
+
+if ($ok) {
+    Log 'new version in place, restarting'
+    Start-Process -FilePath (Join-Path $Install $ExeName) -WorkingDirectory $Install
+    if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Recurse -Force }
+    if (Test-Path -LiteralPath $Staging) { Remove-Item -LiteralPath $Staging -Recurse -Force }
+} else {
+    Log 'install directory not replaceable, starting from staging directory'
+    Start-Process -FilePath (Join-Path $NewDir $ExeName) -WorkingDirectory $NewDir
+}
+
+Remove-Item -LiteralPath $Work -Recurse -Force
+Log ('updater done, ok=' + $ok)
+"""
+    for token, value in (
+        ("@PID@", pid),
+        ("@INSTALL@", q(install_dir)),
+        ("@NEW@", q(new_dir)),
+        ("@EXE@", q(exe_name)),
+        ("@STAGING@", q(staging)),
+        ("@WORK@", q(work_root)),
+        ("@BACKUP@", q(backup)),
+        ("@LOG@", q(log_path)),
+    ):
+        template = template.replace(token, str(value))
+    return template
 
 
 def compare_version(a: str, b: str) -> int:
@@ -466,10 +537,12 @@ def re_split(v: str):
     return out or ["0"]
 
 
-def download(url: str, target: Path, expected_sha256: str) -> str:
+def download(url: str, target: Path, expected_sha256: str, expected_size: int = 0) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": "LifeCalendar/" + VERSION})
-    with urllib.request.urlopen(request, timeout=120) as response:
+    with urllib.request.urlopen(request, timeout=180) as response:
         data = response.read()
+    if expected_size and len(data) != expected_size:
+        raise RuntimeError("安装包大小校验失败")
     import hashlib
     digest = hashlib.sha256(data).hexdigest()
     if expected_sha256 and digest.lower() != expected_sha256.lower():
@@ -478,13 +551,9 @@ def download(url: str, target: Path, expected_sha256: str) -> str:
     return digest
 
 
-def get_creation_flags() -> int:
-    if os.name == "nt":
-        return getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    return 0
-
-
 def quit_app(window_holder: dict) -> None:
+    # 更新流程里必须保证进程真的退出：窗口销毁偶发阻塞时用 2 秒看门狗兜底。
+    threading.Timer(2.0, lambda: os._exit(0)).start()
     window = window_holder.get("window")
     if window is not None:
         try:
@@ -492,6 +561,31 @@ def quit_app(window_holder: dict) -> None:
         except Exception:
             pass
     os._exit(0)
+
+
+def cleanup_update_leftovers() -> None:
+    """清理更新残留：临时下载目录、解压暂存目录、旧版本备份目录。
+
+    只删除 10 分钟以前创建的目录，避免误伤正在进行中的更新。
+    """
+    temp = Path(tempfile.gettempdir())
+    targets = [temp / "LifeCalendar-update"]
+    targets += list(temp.glob("LifeCalendar-update-*"))
+    if getattr(sys, "frozen", False):
+        install_dir = Path(sys.executable).resolve().parent
+        parent = install_dir.parent
+        targets += list(parent.glob(".life-update-*"))
+        targets += list(parent.glob(install_dir.name + ".old-*"))
+    now = time.time()
+    stale = []
+    for p in targets:
+        try:
+            if now - p.stat().st_mtime > 600:
+                stale.append(str(p))
+        except OSError:
+            continue
+    if stale:
+        cleanup_files(stale)
 
 
 def cleanup_files(paths: list[str]) -> None:
@@ -620,8 +714,8 @@ def main() -> int:
     if args.cleanup:
         cleanup_files([p for p in args.cleanup if p])
 
-    # 每次启动清理更新残留
-    cleanup_files([str(Path(tempfile.gettempdir()) / "LifeCalendar-update")])
+    # 每次启动清理更新残留（临时包、暂存目录、旧版本备份）
+    cleanup_update_leftovers()
 
     try:
         server, url = start_server(args.port)
