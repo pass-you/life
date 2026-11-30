@@ -29,6 +29,9 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var updateInFlight = false
 
+    /** 已下载待安装的安装包：用户去「安装未知应用」授权后返回，onResume 直接安装，不再重复下载。 */
+    private var pendingInstallApk: File? = null
+
     private val VERSION: String by lazy {
         try {
             packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0.0"
@@ -90,6 +93,24 @@ class MainActivity : AppCompatActivity() {
             if (stale.exists()) stale.delete()
         } catch (e: Exception) {
             Log.w(TAG, "清理更新残留失败: ${e.message}")
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 从「安装未知应用」设置页返回时，权限已放开就直接安装，省掉二次下载与二次点击。
+        val apk = pendingInstallApk ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()) return
+        if (!apk.isFile) {
+            pendingInstallApk = null
+            return
+        }
+        pendingInstallApk = null
+        try {
+            startInstaller(apk)
+        } catch (e: Exception) {
+            Log.w(TAG, "授权后自动安装失败: ${e.message}")
         }
     }
 
@@ -318,20 +339,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun installApk(file: File) {
-        val authority = "$packageName.fileprovider"
-        val uri = androidx.core.content.FileProvider.getUriForFile(this, authority, file)
-        // Android 8+ 没有「安装未知应用」权限时不会弹出安装界面，先引导用户授权。
+        // Android 8+ 没有「安装未知应用」权限时系统不会弹安装界面，先引导授权；
+        // 安装包留在 cacheDir，用户授权返回后由 onResume 直接安装。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !packageManager.canRequestPackageInstalls()) {
+            pendingInstallApk = file
             try {
                 startActivity(Intent(
                     android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:$packageName")))
             } catch (e: Exception) {
+                pendingInstallApk = null
                 Log.w(TAG, "无法打开未知来源设置: ${e.message}")
+                throw RuntimeException("无法打开「安装未知应用」设置，请在系统设置中允许后重试")
             }
-            throw RuntimeException("请在「安装未知应用」里允许人生日历，然后重新点击更新")
+            throw RuntimeException("已打开「安装未知应用」设置，允许并返回后会自动安装")
         }
+        startInstaller(file)
+    }
+
+    private fun startInstaller(file: File) {
+        val authority = "$packageName.fileprovider"
+        val uri = androidx.core.content.FileProvider.getUriForFile(this, authority, file)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)

@@ -1,16 +1,16 @@
 {
-  "version": "1.2.1",
-  "notes": "v1.2.1 · 修复一键更新\n- 桌面端：改用 PowerShell 更新器，等待进程真正退出后替换目录，删不掉时先改名、再原子换入，最后自动重启；全程写 desktop.log\n- 修复旧批处理因工作目录/中文编码导致更新后看似无反应的问题，并补充大小 + sha256 校验\n- 更新提醒改为主题色柔和卡片，去掉橙色圆钮与气泡\n- 安卓端：声明 REQUEST_INSTALL_PACKAGES，改用 ACTION_VIEW 安装并在首次更新时引导「安装未知应用」\n- 两端版本清单加时间戳参数，绕过 GitHub Pages 10 分钟缓存",
+  "version": "1.2.2",
+  "notes": "v1.2.2 · 更新链路修复\n- GitHub token 随日历 md 头部一起导出，换设备/浏览器导入后自动恢复；修改 token 会同步写回 md\n- 安卓端：缺少「安装未知应用」权限时安装包保留在缓存，授权返回后自动安装，不再重复下载、无需二次点击\n- 桌面端：PowerShell 更新器等待旧进程退出后原子替换目录并自动重启，安装包做大小 + sha256 校验\n- 版本清单请求带时间戳，绕过 GitHub Pages 约 10 分钟缓存",
   "windows": {
-    "file": "人生日历-1.2.1-x64.zip",
-    "url": "release/人生日历-1.2.1-x64.zip",
-    "size": 16743925,
-    "sha256": "aa5b2e2fa30ec1f5a672e03555eddd4463bb61ea13b578044a35ec13be75f4a2"
+    "file": "人生日历-1.2.2-x64.zip",
+    "url": "release/人生日历-1.2.2-x64.zip",
+    "size": 16745886,
+    "sha256": "87f876e0fab94f9dc6ffa5b1259c94e1b660f18755bd4b1871177d8943f54d8a"
   },
   "android": {
-    "file": "人生日历-1.2.1.apk",
-    "url": "release/人生日历-1.2.1.apk",
-    "size": 3388201,
-    "sha256": "c430315008dc4582be637dd29a0e6b4f0a86c2a08fff3c975e317d78f82113b8"
+    "file": "人生日历-1.2.2.apk",
+    "url": "release/人生日历-1.2.2.apk",
+    "size": 3390981,
+    "sha256": "f774b07e24f3a492c3a66f485cd17e2384f02cc844a7ada960e8d374c26edba5"
   }
 }

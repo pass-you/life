@@ -217,9 +217,13 @@ def sync_android_assets() -> None:
 def main() -> int:
     args = sys.argv[1:]
     level = None
+    notes = ""
     if "--bump" in args:
         i = args.index("--bump")
         level = args[i + 1] if i + 1 < len(args) else "patch"
+    if "--notes" in args:
+        i = args.index("--notes")
+        notes = args[i + 1] if i + 1 < len(args) else ""
 
     version = current_version()
     if level:
@@ -233,8 +237,7 @@ def main() -> int:
     apk = build_android(version)
     print("安卓端：%s" % apk.name)
 
-    notes = "v" + version
-    refresh_release(version, notes, win_zip, apk)
+    refresh_release(version, notes or ("v" + version), win_zip, apk)
     print("release/version.json 已刷新，旧版本文件已清理")
     print("推送即可发布：git add release/ && git commit -m 'v%s' && git push origin github" % version)
     return 0
