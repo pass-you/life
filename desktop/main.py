@@ -450,6 +450,8 @@ def hoist_target(install_dir: Path) -> Path:
 
 def run_updater_script(script: str, work_root: Path) -> None:
     """把替换脚本交给独立 PowerShell 进程执行（UTF-8 BOM 写盘，中文路径无编码问题）。"""
+    # 启动归一 / 套娃归位路径不经过 _apply_update，临时目录可能不存在（或被启动清理删掉）。
+    work_root.mkdir(parents=True, exist_ok=True)
     script_path = work_root / "update.ps1"
     script_path.write_text(script, encoding="utf-8-sig")
     creationflags = 0
