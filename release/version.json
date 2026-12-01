@@ -1,16 +1,16 @@
 {
-  "version": "1.2.9",
-  "notes": "v1.2.9 启动提速：WebView2 固定持久化配置目录（不再每次新建临时浏览器配置），启动看门狗超时自动恢复",
+  "version": "1.2.10",
+  "notes": "安卓端交互全面优化：返回手势/返回键按层级退出（影片详情→想看/看过清单→Key面板→弹窗→日→月→年→年份选择），根页面双击返回才退出并带提示；外链跳系统浏览器；原生对话框承接导入确认；导出副本走系统文件选择器；触控目标加大、底部安全区适配",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 14244479,
-    "sha256": "b626bab2db6b77505529ad5ecb9830462d9db76668eb7620e69e9f64451112f8"
+    "size": 14245592,
+    "sha256": "bb4d4b33697481ac15a3ea8e0e205f6aff27489b2adbd8ad129f525085c99f97"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 3390985,
-    "sha256": "4fbfe0afbccf7373fe309ee498d1b9a32d17ee839a6cf8759710418711309d4e"
+    "size": 3395337,
+    "sha256": "5c9ed1b8334e8431c2cb50fcdcb676d138673b4dfc2943f8ee00686a2f1dffd8"
   }
 }

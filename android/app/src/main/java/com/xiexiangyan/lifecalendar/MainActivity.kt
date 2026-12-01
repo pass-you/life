@@ -7,11 +7,17 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.view.View
 import android.webkit.JavascriptInterface
+import android.webkit.JsResult
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
@@ -25,6 +31,10 @@ class MainActivity : AppCompatActivity() {
     private var savedUri: Uri? = null
     private var savedName: String = ""
     private var pendingCallId: String? = null
+    private var pendingExportText: String? = null
+
+    /** 根页面双击返回退出：第一次提示，2 秒内第二次才真正退出。 */
+    private var lastBackAt = 0L
 
     @Volatile
     private var updateInFlight = false
@@ -43,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         const val PICK_SAVE = 1001
         const val PICK_OPEN = 1002
+        const val PICK_EXPORT = 1003
         const val TAG = "LifeCalendar"
         const val VERSION_URL = "https://pass-you.github.io/life/release/version.json"
     }
@@ -67,6 +78,8 @@ class MainActivity : AppCompatActivity() {
             useWideViewPort = true
             loadWithOverviewMode = true
         }
+        // 边缘滑动交给系统返回手势，WebView 自己不再画拉伸辉光。
+        webView.overScrollMode = View.OVER_SCROLL_NEVER
         webView.setBackgroundColor(0xFFFAF7F5.toInt())
 
         webView.webViewClient = object : WebViewClient() {
@@ -76,10 +89,76 @@ class MainActivity : AppCompatActivity() {
             ): WebResourceResponse? {
                 return assetLoader.shouldInterceptRequest(request.url)
             }
+
+            // 外链（TMDB / IMDb / GitHub 等）跳系统浏览器：不困在应用内 WebView，
+            // 返回手势始终作用于日历本身。
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest
+            ): Boolean {
+                val url = request.url
+                if (request.isForMainFrame &&
+                    (url.scheme == "http" || url.scheme == "https") &&
+                    url.host != "appassets.androidplatform.net") {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, url))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "无法打开外部链接: ${e.message}")
+                    }
+                    return true
+                }
+                return false
+            }
+        }
+
+        // 没有 WebChromeClient 时 confirm()/alert() 会被 WebView 静默吞掉
+        // （表现为「导入没反应」），这里用原生对话框承接。
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onJsAlert(
+                view: WebView?, url: String?, message: String?, result: JsResult?
+            ): Boolean {
+                AlertDialog.Builder(this@MainActivity)
+                    .setMessage(message ?: "")
+                    .setPositiveButton("确定") { _, _ -> result?.confirm() }
+                    .setOnCancelListener { result?.cancel() }
+                    .show()
+                return true
+            }
+
+            override fun onJsConfirm(
+                view: WebView?, url: String?, message: String?, result: JsResult?
+            ): Boolean {
+                AlertDialog.Builder(this@MainActivity)
+                    .setMessage(message ?: "")
+                    .setPositiveButton("确定") { _, _ -> result?.confirm() }
+                    .setNegativeButton("取消") { _, _ -> result?.cancel() }
+                    .setOnCancelListener { result?.cancel() }
+                    .show()
+                return true
+            }
         }
 
         webView.addJavascriptInterface(Bridge(), "LifeBridge")
         webView.loadUrl("https://appassets.androidplatform.net/index.html")
+
+        // 返回手势 / 返回键：先交给网页按层级退出（详情 → 清单 → 弹窗 → 日 → 月 → 年），
+        // 网页没有可退的层级时才进入「再按一次退出」，绝不左滑一下就直接杀掉应用。
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                webView.evaluateJavascript(
+                    "(function(){try{return !!(window.__lifeBack && window.__lifeBack());}catch(e){return false;}})()"
+                ) { value ->
+                    if (value == "true") return@evaluateJavascript
+                    val now = System.currentTimeMillis()
+                    if (now - lastBackAt < 2000) {
+                        finish()
+                    } else {
+                        lastBackAt = now
+                        Toast.makeText(this@MainActivity, "再按一次退出人生日历", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        })
 
         restoreSavedUri()
         cleanupUpdateLeftovers()
@@ -118,8 +197,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (resultCode != Activity.RESULT_OK || data == null) return
-        val uri = data.data ?: return
+        val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+        if (uri == null) {
+            // 取消系统文件选择器也要兑现桥调用，否则网页那头的 Promise 永远挂着。
+            pendingExportText = null
+            resolvePending("{\"canceled\":true}")
+            return
+        }
         when (requestCode) {
             PICK_SAVE -> {
                 savedUri = uri
@@ -133,6 +217,20 @@ class MainActivity : AppCompatActivity() {
                 persistUri(uri)
                 val text = readSavedUri() ?: ""
                 resolvePending("{\"ok\":true,\"name\":\"${savedName}\",\"text\":${JSONObject.quote(text)}}")
+            }
+            PICK_EXPORT -> {
+                val text = pendingExportText ?: ""
+                pendingExportText = null
+                val resultJson = try {
+                    contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                        out.write(text.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: throw RuntimeException("无法打开文件")
+                    "{\"ok\":true,\"name\":${JSONObject.quote(queryName(uri))}}"
+                } catch (e: Exception) {
+                    "{\"ok\":false,\"error\":\"导出失败：${e.message}\"}"
+                }
+                resolvePending(resultJson)
             }
         }
     }
@@ -211,6 +309,7 @@ class MainActivity : AppCompatActivity() {
                 "info" -> "{\"ok\":true,\"platform\":\"android\",\"version\":\"$VERSION\"}"
                 "pick_save_location" -> pickFile(PICK_SAVE, callId)
                 "open_file" -> pickFile(PICK_OPEN, callId)
+                "export_copy" -> exportCopy(args, callId)
                 "write_file" -> writeFile(args)
                 "restore_saved_file" -> restoreFile()
                 "clear_saved_file" -> clearFile()
@@ -236,6 +335,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
         startActivityForResult(intent, code)
+        return "{\"__async\":true}"
+    }
+
+    /** 导出副本：WebView 不支持 <a download>，改走 SAF 让用户选导出位置。 */
+    private fun exportCopy(args: JSONObject, callId: String): String {
+        pendingCallId = callId
+        pendingExportText = args.optString("text")
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/markdown"
+            putExtra(Intent.EXTRA_TITLE, args.optString("name", "人生日历.md"))
+        }
+        startActivityForResult(intent, PICK_EXPORT)
         return "{\"__async\":true}"
     }
 
@@ -434,9 +546,4 @@ class MainActivity : AppCompatActivity() {
         if (this::webView.isInitialized) webView.destroy()
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (this::webView.isInitialized && webView.canGoBack()) webView.goBack()
-        else super.onBackPressed()
-    }
 }

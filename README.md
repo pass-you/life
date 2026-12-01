@@ -186,6 +186,9 @@ assets/vendor/         Vditor（IR 编辑器）、marked（回顾解析）与 DO
   - 窗口渲染依赖 .NET Framework 4.7.2+（pythonnet/WinForms 的运行时依赖）。启动前会检测版本：缺失或组件加载失败时弹一次中文说明（含诊断日志路径 `%LOCALAPPDATA%\LifeCalendar\desktop.log`），并可一键用浏览器打开在线版，不再出现英文 Traceback 崩溃弹窗。
   - 从浏览器下载 zip 再用资源管理器解压时，每个文件都会带上 Mark-of-the-Web，.NET Framework 会因此拒绝加载 `pythonnet` / `WebView2` 程序集（表现为 `Failed to resolve Python.Runtime.Loader.Initialize`）。桌面端启动时会自动清除这些标记；目录不可写时由随包的 `人生日历.exe.config`（`loadFromRemoteSources`）兜底，无需手动「解除锁定」。
 - **Android 端**：`人生日历.apk`，WebView 壳 + 系统文件选择器（SAF）读写 MD。日历文件放在用户自选的位置（如「下载」目录），卸载重装不影响数据。
+  - 返回手势 / 返回键按层级退出：影片详情 → 想看/看过清单 → Key 面板 → 当前弹窗 → 日 → 月 → 年 → 年份选择；只有停在年份选择页时才进入「再按一次退出」（2 秒内两次），左滑不会直接杀掉应用（已启用 Android 13+ 预测性返回）。
+  - TMDB / IMDb / GitHub 等外链跳系统浏览器打开；导入覆盖确认等 `confirm()` 由原生对话框承接；「导出副本」走系统文件选择器选导出位置（WebView 不支持网页下载）。
+  - 触控目标按手机习惯加大（关闭按钮 / 面包屑 / 筛选条），弹窗与滚动区适配底部手势安全区。
 
 ### 一键更新
 

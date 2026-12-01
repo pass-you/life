@@ -5929,6 +5929,20 @@
     const name = isCopy
       ? '人生日历-副本-' + dayStamp() + '.md'
       : (fileName || '人生日历-' + dayStamp() + '.md');
+    // 安卓 WebView 不支持 <a download>：导出副本走原生 SAF，让用户选导出位置。
+    if (bridgeReady() && LifeBridgeClient.platform() === 'android') {
+      LifeBridgeClient.exportCopy(name, buildMarkdown()).then(function (res) {
+        if (res && res.canceled) { setNotice('已取消导出', false); return; }
+        if (!res || !res.ok) {
+          setNotice('导出失败：' + ((res && res.error) || '未知错误'), true);
+          return;
+        }
+        const stats = countData();
+        setNotice('已导出 ' + (res.name || name) + ' · ' +
+          stats.years + ' 年 · ' + stats.days + ' 天记录', false);
+      });
+      return;
+    }
     try {
       const content = buildMarkdown();
       const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
@@ -6007,6 +6021,41 @@
     else if (route.level === 'month') renderMonth(route.y, route.m);
     else renderDay(route.y, route.m, route.d);
   }
+
+  /* 安卓壳返回手势 / 返回键入口：按层级逐层退出，返回 false 表示已无可退层级，
+   * 壳会提示「再按一次退出」。层级：影片详情 → 想看/看过清单 → Key 面板 →
+   * 当前弹窗 → 日 → 月 → 年 → 年份选择。全部复用现有按钮的关闭逻辑，
+   * 编辑器落盘、清单刷新等副作用与点关闭按钮完全一致。 */
+  window.__lifeBack = function () {
+    const modals = document.querySelectorAll('.expense-modal');
+    const modal = modals.length ? modals[modals.length - 1] : null;
+    if (modal) {
+      const detail = modal.querySelector('.movie-detail');
+      if (detail && !detail.hidden) {
+        const back = modal.querySelector('[data-detail-close]');
+        if (back) { back.click(); return true; }
+      }
+      const libraryEl = modal.querySelector('.movie-library');
+      const libButton = modal.querySelector('.collection-entry.is-active');
+      if (libraryEl && !libraryEl.hidden && libButton) { libButton.click(); return true; }
+      const keyPanel = modal.querySelector('#movie-keypanel');
+      if (keyPanel && !keyPanel.hidden) {
+        const keyOpen = modal.querySelector('#movie-key-open');
+        if (keyOpen) keyOpen.click();
+        else keyPanel.hidden = true;
+        return true;
+      }
+      const close = modal.querySelector('.expense-close');
+      if (close) { close.click(); return true; }
+      return false;
+    }
+    const route = parseRoute();
+    if (route.level === 'day') location.hash = '#/' + route.y + '/' + route.m;
+    else if (route.level === 'month') location.hash = '#/' + route.y;
+    else if (route.level === 'year') location.hash = '#/years';
+    else return false;
+    return true;
+  };
 
   /* 远端页面（GitHub Pages）无法访问本机服务，链接会带着 ?movie=1 跳到本机日历，
    * 这里读完 hash 路由后直接把找电影打开，用户不用再点一次。 */

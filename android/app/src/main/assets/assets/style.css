@@ -2261,7 +2261,14 @@ body.modal-open {
     height: 100%;
     max-height: none;
     border-radius: 0;
-    padding: 18px;
+    padding: 18px 18px calc(18px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* 关闭按钮加大到接近 44px 触控标准，手机拇指好点 */
+  .expense-close {
+    width: 38px;
+    height: 38px;
+    font-size: 22px;
   }
 
   .expense-row {
@@ -2472,8 +2479,13 @@ body.modal-open {
   .crumbs {
     flex-basis: 100%;
     order: 3;
-    padding: 6px 2px 8px;
-    font-size: 12px;
+    padding: 4px 2px 6px;
+    font-size: 12.5px;
+  }
+
+  /* 面包屑是手机上主要的层级跳转入口，点按区域加大 */
+  .crumbs a {
+    padding: 6px 8px;
   }
 
   .theme {
@@ -4143,7 +4155,20 @@ body.modal-open {
   }
 
   .movie-scroll {
-    padding: 0 16px 20px;
+    padding: 0 16px calc(20px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .filter-chip {
+    padding: 7px 13px;
+    font-size: 12.5px;
+  }
+
+  .movie-key-open {
+    padding: 8px 13px;
+  }
+
+  .movie-more {
+    min-height: 42px;
   }
 
   .movie-sort span {
@@ -4160,7 +4185,7 @@ body.modal-open {
   }
 
   .collection-entry {
-    padding: 6px 12px;
+    padding: 8px 13px;
     font-size: 12px;
   }
 
@@ -4169,7 +4194,7 @@ body.modal-open {
   }
 
   .detail-back {
-    padding: 8px 14px;
+    padding: 9px 16px;
     font-size: 12.5px;
   }
 

@@ -147,6 +147,10 @@
     restoreSavedFile: function () { return call('restore_saved_file', {}); },
     clearSavedFile: function () { return call('clear_saved_file', {}); },
     checkUpdate: function () { return call('check_update', {}); },
-    applyUpdate: function () { return call('apply_update', {}); }
+    applyUpdate: function () { return call('apply_update', {}); },
+    /* 安卓壳导出副本（SAF 选位置）；桌面 / 浏览器仍走 <a download>。 */
+    exportCopy: function (name, text) {
+      return call('export_copy', { name: name || '人生日历.md', text: text || '' });
+    }
   };
 })();
