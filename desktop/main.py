@@ -1067,8 +1067,14 @@ def ask_open_web(reason: str) -> None:
         webbrowser.open(WEB_URL)
 
 
-def run_pywebview(url: str) -> None:
-    """默认渲染路径：pywebview(Edge WebView2) + 原生能力桥。"""
+def run_pywebview(url: str, fresh_profile: bool = False) -> None:
+    """默认渲染路径：pywebview(Edge WebView2) + 原生能力桥。
+
+    固定复用持久化 WebView2 用户目录（CONFIG_DIR/edge-profile）：pywebview 默认
+    private_mode 每次启动都在 %TEMP% 新建全新浏览器配置，WebView2 要重新初始化
+    几十个组件目录，冷启动慢且偶发初始化卡死（窗口永远不出现）。持久化目录
+    首次之后不再重建，启动稳定在 1 秒级。fresh_profile 是看门狗恢复用的一次性目录。
+    """
     webview = _webview()
     window_holder: dict = {}
     bridge = Bridge(window_holder)
@@ -1078,7 +1084,48 @@ def run_pywebview(url: str) -> None:
         width=1180, height=800, min_size=(375, 600),
         background_color="#faf7f5")
     window_holder["window"] = window
-    webview.start(gui="edgechromium")
+    if fresh_profile:
+        webview.start(func=_startup_watchdog, args=(window, True), gui="edgechromium")
+    else:
+        profile = CONFIG_DIR / "edge-profile"
+        profile.mkdir(parents=True, exist_ok=True)
+        webview.start(func=_startup_watchdog, args=(window, False),
+                      gui="edgechromium", private_mode=False, storage_path=str(profile))
+
+
+STARTUP_SHOWN_TIMEOUT = 20
+STARTUP_LOADED_TIMEOUT = 40
+
+
+def _startup_watchdog(window, fresh_profile: bool) -> None:
+    """启动看门狗：窗口/页面超时未就绪时自动恢复，绝不让用户对着空气等。
+
+    固定配置目录被锁死/损坏时 WebView2 初始化可能永远不完成；超时后换一次性
+    临时配置重启一次（带 --fresh-profile，只此一次，不会循环）。备用配置也
+    超时则记日志并给中文说明 + 在线版兜底。
+    """
+    if not window.events.shown.wait(STARTUP_SHOWN_TIMEOUT):
+        reason = "窗口 %d 秒未出现" % STARTUP_SHOWN_TIMEOUT
+    elif not window.events.loaded.wait(STARTUP_LOADED_TIMEOUT):
+        reason = "页面 %d 秒未加载完成" % STARTUP_LOADED_TIMEOUT
+    else:
+        return
+    if window.events.closed.is_set():
+        return
+    log_line("启动看门狗：%s（fresh_profile=%s）" % (reason, fresh_profile))
+    if fresh_profile:
+        ask_open_web("桌面窗口启动超时：%s" % reason)
+        return
+    release_single_instance()
+    cmd = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        cmd.append(str(Path(__file__).resolve()))
+    try:
+        subprocess.Popen(cmd + ["--skip-fixup", "--fresh-profile"], close_fds=True)
+    except Exception as exc:  # noqa: BLE001 重启失败至少留下诊断日志
+        log_line("看门狗重启失败：%r" % (exc,))
+        return
+    os._exit(0)
 
 
 _instance_mutex = None
@@ -1106,6 +1153,19 @@ def acquire_single_instance() -> bool:
         return True
 
 
+def release_single_instance() -> None:
+    """看门狗重启前释放互斥体，避免新进程被自己尚未退出的旧实例拦下。"""
+    global _instance_mutex
+    if _instance_mutex:
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(_instance_mutex))
+        except Exception:  # noqa: BLE001
+            pass
+        _instance_mutex = None
+
+
 def focus_existing_window() -> None:
     """第二个实例退出前把已运行的窗口带到前台。"""
     try:
@@ -1125,6 +1185,7 @@ def main() -> int:
     parser.add_argument("--cleanup", nargs="*", default=[], help="清理更新残留文件")
     parser.add_argument("--port", type=int, default=0, help="调试用固定端口")
     parser.add_argument("--skip-fixup", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--fresh-profile", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if not acquire_single_instance():
@@ -1159,7 +1220,7 @@ def main() -> int:
                 "（Release=%d）。" % release)
             return 0
         try:
-            run_pywebview(url)
+            run_pywebview(url, fresh_profile=args.fresh_profile)
             return 0
         except BaseException as exc:  # noqa: BLE001 缺组件时给中文说明
             ask_open_web("桌面窗口启动失败：%s" % exc)

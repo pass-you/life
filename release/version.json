@@ -1,16 +1,16 @@
 {
-  "version": "1.2.8",
-  "notes": "修复启动慢/无法启动：目录归一改名失败导致的无限重启循环（冷却期+重启跳过归一）、单实例互斥、启动清理移后台、MOTW 只在首次扫描",
+  "version": "1.2.9",
+  "notes": "v1.2.9 启动提速：WebView2 固定持久化配置目录（不再每次新建临时浏览器配置），启动看门狗超时自动恢复",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 14242694,
-    "sha256": "8230197c57799c04189dd0e4c5df8c88c08ba94b25cf7394cdda76dfade6d2eb"
+    "size": 14244479,
+    "sha256": "b626bab2db6b77505529ad5ecb9830462d9db76668eb7620e69e9f64451112f8"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
     "size": 3390985,
-    "sha256": "11cc5b2edbc784735dd18ba61de6f511bc2c31f6fc8151c8a754877cff42b6fe"
+    "sha256": "4fbfe0afbccf7373fe309ee498d1b9a32d17ee839a6cf8759710418711309d4e"
   }
 }
