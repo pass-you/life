@@ -3749,9 +3749,6 @@
       const weather = node ? (node.weather || '').trim() : '';
       const weatherItem = weather ? weatherByLabel(weather) : null;
       let meta = '';
-      if (mood) {
-        meta += '<span class="day-mood" title="心情：' + esc(mood) + '">' + esc(mood) + '</span>';
-      }
       if (weatherItem) {
         meta += '<span class="day-weather" title="天气：' + esc(weather) + '">' +
           weatherIcon(weatherItem.icon) + '</span>';
