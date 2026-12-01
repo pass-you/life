@@ -1,16 +1,16 @@
 {
-  "version": "1.2.7",
-  "notes": "修复启动崩溃：更新临时目录被清理后启动归一/归位脚本报 update.ps1 不存在；脚本启动失败时兜底继续启动",
+  "version": "1.2.8",
+  "notes": "修复启动慢/无法启动：目录归一改名失败导致的无限重启循环（冷却期+重启跳过归一）、单实例互斥、启动清理移后台、MOTW 只在首次扫描",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 14241085,
-    "sha256": "9592b3293bbc07d5a9725c52401b5f0487d5bfd4f4bb024497a52e2640ee7316"
+    "size": 14242694,
+    "sha256": "8230197c57799c04189dd0e4c5df8c88c08ba94b25cf7394cdda76dfade6d2eb"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
     "size": 3390985,
-    "sha256": "30304451325f185822615951de98726fbf2146e107c7a030ed12f70a3da40154"
+    "sha256": "11cc5b2edbc784735dd18ba61de6f511bc2c31f6fc8151c8a754877cff42b6fe"
   }
 }

@@ -10,6 +10,7 @@
 启动参数：
   python main.py                      正常启动
   python main.py --cleanup A B        启动前清理更新残留（旧目录、临时安装包）
+  python main.py --skip-fixup         跳过安装目录归一/归位（更新/改名脚本重启时用，防循环）
 """
 
 from __future__ import annotations
@@ -452,7 +453,7 @@ def run_updater_script(script: str, work_root: Path) -> None:
     """把替换脚本交给独立 PowerShell 进程执行（UTF-8 BOM 写盘，中文路径无编码问题）。"""
     # 启动归一 / 套娃归位路径不经过 _apply_update，临时目录可能不存在（或被启动清理删掉）。
     work_root.mkdir(parents=True, exist_ok=True)
-    script_path = work_root / "update.ps1"
+    script_path = work_root / ("update-%d.ps1" % os.getpid())
     script_path.write_text(script, encoding="utf-8-sig")
     creationflags = 0
     if os.name == "nt":
@@ -480,6 +481,28 @@ def normalized_install_dir(install_dir: Path) -> Path | None:
     return target
 
 
+FIXUP_COOLDOWN_SECONDS = 7 * 24 * 3600
+
+
+def fixup_on_cooldown() -> bool:
+    """自动归一/归位冷却期：一次尝试后 7 天内不再自动重试。
+
+    归一/归位靠「本进程退出 → 外部脚本 → 重启」完成；脚本失败后若重启再无条件
+    重试，会形成无限重启循环（表现为点 exe 后几分钟起不来）。进入冷却期加上
+    重启命令携带 --skip-fixup，双保险断环。
+    """
+    try:
+        return time.time() < float(load_config().get("fixupCooldownUntil", 0))
+    except (TypeError, ValueError):
+        return False
+
+
+def mark_fixup_attempt() -> None:
+    cfg = load_config()
+    cfg["fixupCooldownUntil"] = time.time() + FIXUP_COOLDOWN_SECONDS
+    save_config(cfg)
+
+
 def maybe_normalize_name() -> None:
     """启动时把旧版命名（LifeCalendar-*）的主文件夹归一改名。
 
@@ -493,6 +516,9 @@ def maybe_normalize_name() -> None:
     target = normalized_install_dir(install_dir)
     if target is None:
         return
+    if fixup_on_cooldown():
+        return
+    mark_fixup_attempt()
     work_root = Path(tempfile.gettempdir()) / "LifeCalendar-update"
     script = _rename_script(
         os.getpid(), install_dir, target, exe_path.name, CONFIG_DIR / "desktop.log")
@@ -533,19 +559,25 @@ try { Set-Location -LiteralPath $env:TEMP } catch {}
 
 $Launch = $Old
 if (-not (Test-Path -LiteralPath $New)) {
-    try {
-        Rename-Item -LiteralPath $Old -NewName (Split-Path -Leaf $New) -ErrorAction Stop
-        $Launch = $New
-        Log ('main folder renamed to ' + $Launch)
-    } catch {
-        Log 'rename failed, keeping current name'
+    # 目录可能被资源管理器/杀毒短暂占用，重试几轮而不是立刻放弃
+    for ($i = 0; $i -lt 5; $i++) {
+        try {
+            Rename-Item -LiteralPath $Old -NewName (Split-Path -Leaf $New) -ErrorAction Stop
+            $Launch = $New
+            Log ('main folder renamed to ' + $Launch)
+            break
+        } catch {
+            Start-Sleep -Milliseconds 600
+        }
     }
+    if ($Launch -eq $Old) { Log 'rename failed, keeping current name' }
 } else {
     Log 'canonical name already taken, keeping current name'
 }
 
 if (Test-Path -LiteralPath (Join-Path $Launch $ExeName)) {
-    Start-Process -FilePath (Join-Path $Launch $ExeName) -WorkingDirectory $Launch
+    # --skip-fixup：重启后不再触发改名/归位，失败时不会无限重启循环
+    Start-Process -FilePath (Join-Path $Launch $ExeName) -ArgumentList '--skip-fixup' -WorkingDirectory $Launch
 } else {
     Log 'restart failed: exe missing after rename'
 }
@@ -580,6 +612,9 @@ def maybe_relayout() -> None:
         return
     if (outer / exe_path.name).is_file():  # 外层已是主文件夹
         return
+    if fixup_on_cooldown():
+        return
+    mark_fixup_attempt()
     work_root = Path(tempfile.gettempdir()) / "LifeCalendar-update"
     script = _relayout_script(
         os.getpid(), inner, outer, exe_path.name, CONFIG_DIR / "desktop.log")
@@ -672,10 +707,10 @@ if ($ok) {
         }
     }
     Log 'relayout done, restarting from outer folder'
-    Start-Process -FilePath (Join-Path $Launch $ExeName) -WorkingDirectory $Launch
+    Start-Process -FilePath (Join-Path $Launch $ExeName) -ArgumentList '--skip-fixup' -WorkingDirectory $Launch
 } else {
     Log 'relayout fallback: restart from inner folder'
-    Start-Process -FilePath (Join-Path $Inner $ExeName) -WorkingDirectory $Inner
+    Start-Process -FilePath (Join-Path $Inner $ExeName) -ArgumentList '--skip-fixup' -WorkingDirectory $Inner
 }
 """
     need_rename = (outer.name.lower().startswith(APP_ID.lower())
@@ -811,11 +846,11 @@ if ($ok -and @NEEDRENAME@) {
 
 if ($ok) {
     Log 'new version in place, restarting'
-    Start-Process -FilePath (Join-Path $Launch $ExeName) -WorkingDirectory $Launch
+    Start-Process -FilePath (Join-Path $Launch $ExeName) -ArgumentList '--skip-fixup' -WorkingDirectory $Launch
 } else {
     Log 'update failed: exe missing after mirror copy'
     if ($Install -ne $Target -and (Test-Path -LiteralPath (Join-Path $Install $ExeName))) {
-        Start-Process -FilePath (Join-Path $Install $ExeName) -WorkingDirectory $Install
+        Start-Process -FilePath (Join-Path $Install $ExeName) -ArgumentList '--skip-fixup' -WorkingDirectory $Install
     }
 }
 
@@ -985,6 +1020,12 @@ def strip_motw() -> None:
     """
     if not getattr(sys, "frozen", False):
         return
+    # 只在首次启动或版本/目录变化时扫描：MOTW 来自下载解压，清过一次就不会再出现，
+    # 每次启动全量 walk + DeleteFileW 在杀毒实时扫描下会拖慢启动数秒。
+    cfg = load_config()
+    motw_key = "%s|%s" % (RESOURCE_DIR, VERSION)
+    if cfg.get("motwCleared") == motw_key:
+        return
     try:
         import ctypes
 
@@ -999,6 +1040,8 @@ def strip_motw() -> None:
                     cleaned += 1
             except Exception:  # noqa: BLE001 单文件失败不影响启动
                 pass
+    cfg["motwCleared"] = motw_key
+    save_config(cfg)
     if cleaned:
         log_line("已解除 %d 个文件的下载标记（Mark-of-the-Web）" % cleaned)
 
@@ -1038,22 +1081,68 @@ def run_pywebview(url: str) -> None:
     webview.start(gui="edgechromium")
 
 
+_instance_mutex = None
+
+
+def acquire_single_instance() -> bool:
+    """Windows 命名互斥体单实例：防止多次双击并发启动、并发写更新脚本互相踩踏。"""
+    global _instance_mutex
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        handle = kernel32.CreateMutexW(None, False, APP_ID + "-SingleInstance")
+        last_error = ctypes.get_last_error()
+        if not handle:
+            return True
+        if last_error == 183:  # ERROR_ALREADY_EXISTS
+            return False
+        _instance_mutex = handle  # 持有到进程退出，系统自动释放
+        return True
+    except Exception:  # noqa: BLE001 互斥体不可用时不拦启动
+        return True
+
+
+def focus_existing_window() -> None:
+    """第二个实例退出前把已运行的窗口带到前台。"""
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, APP_NAME)
+        if hwnd:
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main() -> int:
-    strip_motw()
-    # 套娃安装（LifeCalendar-*/人生日历/）先归位成一个主文件夹再继续（归位时进程直接退出）
-    maybe_relayout()
-    # 旧版命名（LifeCalendar-<版本>-x64）的主文件夹归一改名为「人生日历」（改名时进程直接退出）
-    maybe_normalize_name()
     parser = argparse.ArgumentParser(description=APP_NAME + " 桌面版")
     parser.add_argument("--cleanup", nargs="*", default=[], help="清理更新残留文件")
     parser.add_argument("--port", type=int, default=0, help="调试用固定端口")
+    parser.add_argument("--skip-fixup", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    if args.cleanup:
-        cleanup_files([p for p in args.cleanup if p])
+    if not acquire_single_instance():
+        focus_existing_window()
+        return 0
 
-    # 每次启动清理更新残留（临时包、暂存目录、旧版本备份）
-    cleanup_update_leftovers()
+    strip_motw()
+    if not args.skip_fixup:
+        # 套娃安装（LifeCalendar-*/人生日历/）先归位成一个主文件夹再继续（归位时进程直接退出）
+        maybe_relayout()
+        # 旧版命名（LifeCalendar-<版本>-x64）的主文件夹归一改名为「人生日历」（改名时进程直接退出）
+        maybe_normalize_name()
+
+    # 更新残留清理放后台线程：删除偶发重试（文件被占用）不阻塞窗口启动
+    if args.cleanup:
+        threading.Thread(target=cleanup_files,
+                         args=([p for p in args.cleanup if p],), daemon=True).start()
+    threading.Thread(target=cleanup_update_leftovers, daemon=True).start()
 
     try:
         server, url = start_server(args.port)
