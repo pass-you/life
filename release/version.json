@@ -1,16 +1,16 @@
 {
-  "version": "1.2.11",
-  "notes": "v1.2.11 设置入口移至主题色行下方靠右（桌面 / 安卓一致）",
+  "version": "1.2.12",
+  "notes": "v1.2.12 生日驱动日历范围：首次导入询问生日（可跳过），出生年起共100年；年页显示周岁，月历/日页标注每年生日🎂（2/29生日平年落2/28）；设置中可改生日，旧记录绝不丢失；生日随MD文件保存与恢复（格式版本13）",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 16891394,
-    "sha256": "1544ee9eec2b18b7078db51b3086e344a5c14dfdcf297209c54ba7f5e30196ec"
+    "size": 14249828,
+    "sha256": "671f47462a67947924aa77e3c9c4a400dd31e667503141d19f5dee087e0917b5"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 3395461,
-    "sha256": "f9b787d429b6589389dac7b0222fb4bfd85ce3a869fa390eae7414bb4c9dfb49"
+    "size": 3398997,
+    "sha256": "160e703f91a4accb3c1ebfd4e6661de5beefe1b36a372702ca5d35b670225b79"
   }
 }
