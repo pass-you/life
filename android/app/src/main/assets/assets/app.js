@@ -2,8 +2,9 @@
 (function () {
   'use strict';
 
-  const MIN_YEAR = 2006;
-  const MAX_YEAR = 2105;
+  // 日历范围跟随生日：出生年起共 100 年；未设置生日时沿用 2006–2105。
+  const DEFAULT_MIN_YEAR = 2006;
+  const YEAR_SPAN = 100;
   const DEFAULT_COLOR = '#e26a8d';
   const PRESETS = [
     { name: '樱粉', color: '#e26a8d' },
@@ -562,20 +563,85 @@
     const index = year * 12 + (month - 1) + delta;
     const nextYear = Math.floor(index / 12);
     const nextMonth = (index % 12 + 12) % 12 + 1;
-    if (nextYear < MIN_YEAR || nextYear > MAX_YEAR) return null;
+    if (!monthAllowed(nextYear, nextMonth)) return null;
     return { y: nextYear, m: nextMonth };
   }
 
   function shiftDay(year, month, day, delta) {
     const date = new Date(year, month - 1, day + delta);
-    const nextYear = date.getFullYear();
-    if (nextYear < MIN_YEAR || nextYear > MAX_YEAR) return null;
-    return { y: nextYear, m: date.getMonth() + 1, d: date.getDate() };
+    if (!dayAllowed(date.getFullYear(), date.getMonth() + 1, date.getDate())) return null;
+    return { y: date.getFullYear(), m: date.getMonth() + 1, d: date.getDate() };
   }
 
   /* ---------------- 数据模型 ---------------- */
 
-  const state = { color: DEFAULT_COLOR, years: {}, library: { wish: [], watched: [] } };
+  const state = {
+    color: DEFAULT_COLOR,
+    birthday: null, // { y, m, d }；null 表示尚未设置，沿用默认范围
+    years: {},
+    library: { wish: [], watched: [] }
+  };
+
+  /* ---------------- 生日与日历范围 ---------------- */
+
+  function minYear() {
+    return state.birthday ? state.birthday.y : DEFAULT_MIN_YEAR;
+  }
+
+  function maxYear() {
+    return minYear() + YEAR_SPAN - 1;
+  }
+
+  function validBirthday(y, m, d) {
+    return Number.isInteger(y) && y >= 1900 && y <= 2200 &&
+      Number.isInteger(m) && m >= 1 && m <= 12 &&
+      Number.isInteger(d) && d >= 1 && d <= daysInMonth(y, m);
+  }
+
+  // 出生年只开放生日当月及之后；其余年份整年开放。
+  // 范围外但存有旧记录的年份同样开放（改生日不丢数据）。
+  function monthAllowed(year, month) {
+    if (month < 1 || month > 12 || !yearReachable(year)) return false;
+    return !state.birthday || year !== minYear() || month >= state.birthday.m;
+  }
+
+  function dayAllowed(year, month, day) {
+    if (!monthAllowed(year, month)) return false;
+    if (day < 1 || day > daysInMonth(year, month)) return false;
+    return !state.birthday || year !== minYear() || month > state.birthday.m ||
+      day >= state.birthday.d;
+  }
+
+  // 某一年生日当天的周岁；出生当年为 0，出生前的年份不显示年龄。
+  function ageAt(year) {
+    if (!state.birthday || year < state.birthday.y) return null;
+    return year - state.birthday.y;
+  }
+
+  // 2 月 29 日生日在平年落到 2 月 28 日，保证每年都有生日标记。
+  function birthdayDayIn(year) {
+    return state.birthday ? Math.min(state.birthday.d, daysInMonth(year, state.birthday.m)) : 0;
+  }
+
+  function isBirthdayDate(year, month, day) {
+    return !!state.birthday && year >= minYear() && year <= maxYear() &&
+      month === state.birthday.m && day === birthdayDayIn(year);
+  }
+
+  // 范围内年份都可达；范围外但存有旧记录的年份也可达（改生日不丢数据）。
+  function yearReachable(year) {
+    return (year >= minYear() && year <= maxYear()) ||
+      (year >= 1900 && year <= 2200 && yearHasContent(yearNode(year)));
+  }
+
+  function birthdayLabel() {
+    const b = state.birthday;
+    return b ? b.y + ' 年 ' + b.m + ' 月 ' + b.d + ' 日' : '';
+  }
+
+  function rangeLabel() {
+    return minYear() + ' 至 ' + maxYear() + '，共 ' + YEAR_SPAN + ' 年';
+  }
 
   function yearNode(year, create) {
     const key = String(year);
@@ -1663,6 +1729,11 @@
   function applyCloudContent(text, sha) {
     const parsed = parseMarkdown(text);
     applyParsedContent(parsed);
+    // 云端文件缺生日而本机已设置：下一次推送把生日补进头部。
+    if (birthdayPending) {
+      birthdayPending = false;
+      scheduleCloudPush();
+    }
     CLOUD.sha = sha || null;
     CLOUD.knownDigest = LifeGithubSync.digest(text);
     CLOUD.status = 'idle';
@@ -2086,6 +2157,12 @@
     if (cloudEntry) cloudEntry.textContent = CLOUD.cfg ? '管理云端同步' : '连接云端同步';
     const reconnect = document.getElementById('settings-reconnect');
     if (reconnect) reconnect.hidden = !pendingHandle;
+    const birthEl = document.getElementById('settings-birthday-status');
+    if (birthEl) {
+      birthEl.textContent = state.birthday
+        ? '生日 ' + birthdayLabel() + ' · 日历范围 ' + rangeLabel()
+        : '未设置 · 默认范围 ' + rangeLabel();
+    }
   }
 
   function openSettings() {
@@ -2100,7 +2177,7 @@
       '<div class="expense-head"><div>' +
       '<p class="eyebrow">人生日历</p>' +
       '<h2 id="settings-title">设置</h2>' +
-      '<p class="sub">文件保存与云端同步，都在这里管理</p>' +
+      '<p class="sub">生日、文件保存与云端同步，都在这里管理</p>' +
       '</div><button type="button" class="expense-close" aria-label="关闭设置">×</button></div>' +
       '<section class="settings-section">' +
       '<h3>数据文件</h3>' +
@@ -2113,6 +2190,15 @@
       '<button type="button" class="btn btn-sm" id="settings-reconnect" hidden>恢复同步</button>' +
       '</div>' +
       '<p class="settings-hint">选好保存位置后，编辑会自动写入该 MD 文件；也可以把 .md 文件直接拖进页面导入。</p>' +
+      '</section>' +
+      '<section class="settings-section">' +
+      '<h3>生日与日历范围</h3>' +
+      '<p class="settings-status" id="settings-birthday-status"></p>' +
+      '<div class="settings-actions">' +
+      '<button type="button" class="btn btn-sm" id="settings-birthday">' +
+      (state.birthday ? '修改生日' : '设置生日') + '</button>' +
+      '</div>' +
+      '<p class="settings-hint">日历从生日那天开始，共 100 年，并显示每年的生日与年龄；修改生日不会改动已写下的记录。</p>' +
       '</section>' +
       '<section class="settings-section">' +
       '<h3>云端同步</h3>' +
@@ -2158,6 +2244,9 @@
     overlay.querySelector('#settings-export').addEventListener('click', function () { run(exportMarkdown); });
     overlay.querySelector('#settings-reconnect').addEventListener('click', function () { run(reconnectHandle); });
     overlay.querySelector('#settings-cloud').addEventListener('click', function () { run(openCloudPanel); });
+    overlay.querySelector('#settings-birthday').addEventListener('click', function () {
+      run(function () { openBirthdayModal(false); });
+    });
   }
 
   function flushCloudOnHide() {
@@ -2205,17 +2294,138 @@
     });
   }
 
+  // 文件里没有生日但本机已设置时，置位待写标记：下一次落盘把生日补进头部。
+  let birthdayPending = false;
+  let birthdayPromptShown = false;
+
   function applyParsedContent(parsed) {
     state.years = parsed.years;
     // 电影清单同样是文件内容的一部分，恢复文件时必须一起读回来，
     // 否则重开页面后清单为空，下一次写入会把文件里的收藏覆盖掉。
     state.library = parsed.library || { wish: [], watched: [] };
     if (parsed.color) state.color = parsed.color;
+    // 生日随文件走：文件里有就用文件的；没有则保留本机设置并补写进文件。
+    if (parsed.birthday) {
+      state.birthday = parsed.birthday;
+    } else if (state.birthday) {
+      birthdayPending = true;
+    }
     // Key 是文件内容的一部分：换浏览器打开同一个 MD 就能直接找电影。
     if (parsed.tmdbKey && window.MovieSource) MovieSource.restoreKey(parsed.tmdbKey);
     // GitHub token 同理：导入后自动恢复云端同步配置。
     if (parsed.github) restoreCloudFromMarkdown(parsed.github);
     applyTheme(state.color);
+    maybeAskBirthday();
+  }
+
+  // 第一次使用（导入的文件里没有生日、本机也没设置过）时询问生日；
+  // 跳过后沿用默认范围，之后可随时在「设置」里补填。
+  function maybeAskBirthday() {
+    if (state.birthday || birthdayPromptShown) return;
+    birthdayPromptShown = true;
+    openBirthdayModal(true);
+  }
+
+  function openBirthdayModal(firstUse) {
+    if (document.querySelector('.birthday-modal')) return;
+    const now = new Date();
+    const current = state.birthday || { y: now.getFullYear(), m: now.getMonth() + 1, d: now.getDate() };
+    const overlay = document.createElement('div');
+    overlay.className = 'expense-modal settings-modal birthday-modal';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'birthday-title');
+
+    let yearOptions = '';
+    for (let y = 2200; y >= 1900; y -= 1) {
+      yearOptions += '<option value="' + y + '"' + (y === current.y ? ' selected' : '') + '>' + y + ' 年</option>';
+    }
+    let monthOptions = '';
+    for (let m = 1; m <= 12; m += 1) {
+      monthOptions += '<option value="' + m + '"' + (m === current.m ? ' selected' : '') + '>' + m + ' 月</option>';
+    }
+
+    overlay.innerHTML =
+      '<div class="expense-sheet settings-sheet">' +
+      '<div class="expense-head"><div>' +
+      '<p class="eyebrow">人生日历</p>' +
+      '<h2 id="birthday-title">' + (firstUse ? '你的生日是哪一天？' : '修改生日') + '</h2>' +
+      '<p class="sub">日历从生日那天开始，共 100 年；已写下的记录不会受影响</p>' +
+      '</div><button type="button" class="expense-close" aria-label="关闭">×</button></div>' +
+      '<div class="birthday-form">' +
+      '<label>年<select id="birthday-year" aria-label="出生年份">' + yearOptions + '</select></label>' +
+      '<label>月<select id="birthday-month" aria-label="出生月份">' + monthOptions + '</select></label>' +
+      '<label>日<select id="birthday-day" aria-label="出生日期"></select></label>' +
+      '</div>' +
+      '<p class="settings-hint" id="birthday-range-hint"></p>' +
+      '<div class="settings-actions">' +
+      '<button type="button" class="btn btn-sm btn-primary" id="birthday-save">确定</button>' +
+      (firstUse ? '<button type="button" class="btn btn-sm" id="birthday-skip">暂不设置</button>' : '') +
+      '</div>' +
+      '</div>';
+    document.body.appendChild(overlay);
+    document.body.classList.add('modal-open');
+
+    const yearSel = overlay.querySelector('#birthday-year');
+    const monthSel = overlay.querySelector('#birthday-month');
+    const daySel = overlay.querySelector('#birthday-day');
+    const hint = overlay.querySelector('#birthday-range-hint');
+
+    function refreshDays() {
+      const y = Number(yearSel.value);
+      const m = Number(monthSel.value);
+      const total = daysInMonth(y, m);
+      const keep = Math.min(Number(daySel.value) || current.d, total);
+      let options = '';
+      for (let d = 1; d <= total; d += 1) {
+        options += '<option value="' + d + '"' + (d === keep ? ' selected' : '') + '>' + d + ' 日</option>';
+      }
+      daySel.innerHTML = options;
+      hint.textContent = '日历范围：' + y + ' 年 ' + m + ' 月 ' + Number(daySel.value) + ' 日 至 ' + (y + YEAR_SPAN - 1) + ' 年';
+    }
+    daySel.innerHTML = '<option value="' + current.d + '">' + current.d + '</option>';
+    refreshDays();
+    yearSel.addEventListener('change', refreshDays);
+    monthSel.addEventListener('change', refreshDays);
+    daySel.addEventListener('change', refreshDays);
+
+    function close() {
+      if (!overlay.isConnected) return;
+      overlay.remove();
+      if (!document.querySelector('.expense-modal')) {
+        document.body.classList.remove('modal-open');
+      }
+      document.removeEventListener('keydown', onKey);
+    }
+    function onKey(event) {
+      if (event.key === 'Escape') close();
+    }
+    overlay.querySelector('.expense-close').addEventListener('click', close);
+    overlay.addEventListener('click', function (event) {
+      if (event.target === overlay) close();
+    });
+    document.addEventListener('keydown', onKey);
+    const skip = overlay.querySelector('#birthday-skip');
+    if (skip) skip.addEventListener('click', close);
+
+    overlay.querySelector('#birthday-save').addEventListener('click', function () {
+      const y = Number(yearSel.value);
+      const m = Number(monthSel.value);
+      const d = Number(daySel.value);
+      if (!validBirthday(y, m, d)) return;
+      const changed = !state.birthday || state.birthday.y !== y ||
+        state.birthday.m !== m || state.birthday.d !== d;
+      state.birthday = { y: y, m: m, d: d };
+      close();
+      if (changed) {
+        // 只调整范围与展示，state.years 里的记录原样保留。
+        markDirty();
+        currentKey = '';
+        render();
+        setNotice('生日已设为 ' + birthdayLabel() + ' · 日历范围 ' + rangeLabel(), false);
+      }
+    });
+    yearSel.focus();
   }
 
   async function attachHandle(handle, loadContent) {
@@ -2242,7 +2452,13 @@
       }
     }
 
-    if (parsed) applyParsedContent(parsed);
+    if (parsed) {
+      applyParsedContent(parsed);
+      if (birthdayPending) {
+        needsSync = true;
+        birthdayPending = false;
+      }
+    }
 
     fileHandle = handle;
     fileName = handle.name;
@@ -2834,9 +3050,9 @@
   function reviewMarkup(kind, year, month, day) {
     if (kind === 'year') {
       const prevYear = year - 1;
-      if (prevYear < MIN_YEAR) {
+      if (!yearReachable(prevYear)) {
         return '<aside class="review"><div class="review-head"><h3>没有更早的年份</h3></div>' +
-          '<p class="review-empty">2006 年是最早的一年。</p></aside>';
+          '<p class="review-empty">' + minYear() + ' 年是最早的一年。</p></aside>';
       }
       const text = (yearPlanOf(prevYear) || '').trim();
       return '<aside class="review" aria-label="' + prevYear + ' 年年度计划">' +
@@ -2852,7 +3068,8 @@
       const prev = shiftMonth(year, month, -1);
       if (!prev) {
         return '<aside class="review"><div class="review-head"><h3>没有更早的月份</h3></div>' +
-          '<p class="review-empty">2006 年 1 月是最早的一个月。</p></aside>';
+          '<p class="review-empty">' + minYear() + ' 年 ' + (state.birthday ? state.birthday.m : 1) +
+          ' 月是最早的一个月。</p></aside>';
       }
       const text = (monthPlanOf(prev.y, prev.m) || '').trim();
       const recorded = countDays(monthNode(prev.y, prev.m));
@@ -2868,7 +3085,8 @@
     const prevDay = shiftDay(year, month, day, -1);
     if (!prevDay) {
       return '<aside class="review"><div class="review-head"><h3>没有更早的日期</h3></div>' +
-        '<p class="review-empty">2006 年 1 月 1 日是最早的一天。</p></aside>';
+        '<p class="review-empty">' + (state.birthday ? birthdayLabel() : minYear() + ' 年 1 月 1 日') +
+        '是最早的一天。</p></aside>';
     }
     const node = dayNode(prevDay.y, prevDay.m, prevDay.d);
     const mood = node ? (node.mood || '').trim() : '';
@@ -2938,45 +3156,62 @@
     const today = new Date();
     const thisYear = today.getFullYear();
     const groups = [];
-    let start = MIN_YEAR;
-    while (start <= MAX_YEAR) {
-      const end = Math.min(MAX_YEAR, Math.floor(start / 10) * 10 + 9);
+    let start = minYear();
+    while (start <= maxYear()) {
+      const end = Math.min(maxYear(), Math.floor(start / 10) * 10 + 9);
       groups.push([start, end]);
       start = end + 1;
     }
 
-    const sections = groups.map(function (range) {
+    function yearCell(year) {
+      const node = yearNode(year);
+      const recorded = recordedDaysInYear(year);
+      const has = yearHasContent(node);
+      const isCurrent = year === thisYear;
+      const age = ageAt(year);
+      let meta = '&nbsp;';
+      if (has) {
+        meta = '<i class="dot" aria-hidden="true"></i>' + (recorded ? recorded + ' 天' : '计划');
+      }
+      const ageTag = age !== null
+        ? '<span class="year-age">' + (age === 0 ? '出生' : age + ' 岁') + '</span>'
+        : '';
+      return '<a class="year-cell' + (isCurrent ? ' is-current' : '') + '" href="#/' + year + '"' +
+        ' aria-label="' + year + ' 年' + (age !== null ? '，' + (age === 0 ? '出生年' : age + ' 岁') : '') +
+        (has ? '，有记录' : '') + '">' +
+        (isCurrent ? '<span class="tag">今年</span>' : '') +
+        '<span class="year-num">' + year + '</span>' +
+        '<span class="year-meta">' + ageTag + meta + '</span></a>';
+    }
+
+    let sections = groups.map(function (range) {
       const from = range[0];
       const to = range[1];
       const label = from % 10 === 0 ? from + ' 年代' : from + '–' + to;
       let cells = '';
-
-      for (let year = from; year <= to; year += 1) {
-        const node = yearNode(year);
-        const recorded = recordedDaysInYear(year);
-        const has = yearHasContent(node);
-        const isCurrent = year === thisYear;
-        let meta = '&nbsp;';
-        if (has) {
-          meta = '<i class="dot" aria-hidden="true"></i>' + (recorded ? recorded + ' 天' : '计划');
-        }
-        cells += '<a class="year-cell' + (isCurrent ? ' is-current' : '') + '" href="#/' + year + '"' +
-          ' aria-label="' + year + ' 年' + (has ? '，有记录' : '') + '">' +
-          (isCurrent ? '<span class="tag">今年</span>' : '') +
-          '<span class="year-num">' + year + '</span>' +
-          '<span class="year-meta">' + meta + '</span></a>';
-      }
-
+      for (let year = from; year <= to; year += 1) cells += yearCell(year);
       return '<section class="decade"><h2 class="decade-label">' + label + '</h2>' +
         '<div class="year-grid">' + cells + '</div></section>';
     }).join('');
+
+    // 修改生日后范围外的旧记录不删除：单独列出，仍可进入查看。
+    const outside = Object.keys(state.years).map(Number).filter(function (year) {
+      return Number.isInteger(year) && (year < minYear() || year > maxYear()) &&
+        yearHasContent(yearNode(year));
+    }).sort(function (a, b) { return a - b; });
+    if (outside.length) {
+      sections += '<section class="decade"><h2 class="decade-label">范围外记录</h2>' +
+        '<div class="year-grid">' + outside.map(yearCell).join('') + '</div></section>';
+    }
 
     const todayHref = '#/' + thisYear + '/' + (today.getMonth() + 1) + '/' + today.getDate();
 
     app.innerHTML = '<section class="view">' +
       '<div class="home-head">' +
       '<div><p class="eyebrow">LIFE CALENDAR</p><h1>选择一年</h1>' +
-      '<p class="sub">2006 至 2105，共 100 年 · 从任意一天开始记录</p></div>' +
+      '<p class="sub">' + rangeLabel() +
+      (state.birthday ? ' · 生日 ' + state.birthday.m + ' 月 ' + state.birthday.d + ' 日' : ' · 从任意一天开始记录') +
+      '</p></div>' +
       '<a class="btn" href="' + todayHref + '">回到今天</a>' +
       '</div>' +
       '<div class="year-groups">' + sections + '</div>' +
@@ -3008,11 +3243,21 @@
       const dayCount = countDays(node);
       const has = monthHasContent(node);
       const isNow = today.getFullYear() === year && today.getMonth() + 1 === month;
+      const allowed = monthAllowed(year, month);
+      const isBirthMonth = !!state.birthday && year === minYear() && month === state.birthday.m;
+      if (!allowed && !has) {
+        // 出生前的月份不可进入，也不展示为可选。
+        months += '<span class="month-cell is-before-birth" aria-hidden="true">' +
+          '<span class="month-name">' + month + '<small>月</small></span>' +
+          '<span class="cell-meta">出生前</span></span>';
+        continue;
+      }
       months += '<a class="month-cell' + (has ? ' has-content' : '') +
         (isNow ? ' is-current' : '') + '" href="#/' + year + '/' + month + '"' +
-        ' aria-label="' + year + ' 年 ' + month + ' 月' + (has ? '，有记录' : '') + '">' +
+        ' aria-label="' + year + ' 年 ' + month + ' 月' + (isBirthMonth ? '，生日月' : '') +
+        (has ? '，有记录' : '') + '">' +
         '<span class="month-name">' + month + '<small>月</small></span>' +
-        '<span class="cell-meta">' + daysInMonth(year, month) + ' 天' +
+        '<span class="cell-meta">' + (isBirthMonth ? '🎂 ' : '') + daysInMonth(year, month) + ' 天' +
         (dayCount ? ' · 记录 ' + dayCount + ' 天' : '') + '</span></a>';
     }
 
@@ -3021,7 +3266,11 @@
       '<p class="eyebrow">年度</p>' +
       '<h1 class="display">' + year + '<span class="unit">年</span></h1>' +
       '<p class="sub">' + (leap ? '闰年' : '平年') + ' · ' + (leap ? 366 : 365) +
-      ' 天 · 已记录 ' + recorded + ' 天</p></div>' +
+      ' 天 · 已记录 ' + recorded + ' 天' +
+      (ageAt(year) !== null
+        ? ' · ' + (ageAt(year) === 0 ? '出生年 · 🎂 ' + state.birthday.m + ' 月 ' + birthdayDayIn(year) + ' 日'
+          : ageAt(year) + ' 岁 · 🎂 ' + state.birthday.m + ' 月 ' + birthdayDayIn(year) + ' 日生日')
+        : '') + '</p></div>' +
       '<div class="chapter-actions">' +
       '<a class="btn" href="#/years">全部年份</a>' +
       watchedEntryMarkup('year', year) +
@@ -3030,12 +3279,12 @@
       '" data-year-finance aria-haspopup="dialog" title="年度收支 · 净收入 ' + formatCents(yearNet) +
       '" aria-label="年度收支，净收入 ' + formatCents(yearNet) + '">¥</button>' +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
-      (prevYear < MIN_YEAR ? ' disabled' : '') + '>回顾上一年</button>' +
+      (!yearReachable(prevYear) ? ' disabled' : '') + '>回顾上一年</button>' +
       '<div class="stepper">' +
-      (prevYear >= MIN_YEAR
+      (yearReachable(prevYear)
         ? '<a class="stepper-btn" href="#/' + prevYear + '" aria-label="上一年，' + prevYear + ' 年">‹ 上一年</a>'
         : '<span class="stepper-btn is-disabled">‹ 上一年</span>') +
-      (nextYear <= MAX_YEAR
+      (yearReachable(nextYear)
         ? '<a class="stepper-btn" href="#/' + nextYear + '" aria-label="下一年，' + nextYear + ' 年">下一年 ›</a>'
         : '<span class="stepper-btn is-disabled">下一年 ›</span>') +
       '</div></div></header>' +
@@ -3275,15 +3524,24 @@
       const has = hasDayContent(node);
       const isToday = today.getFullYear() === year && today.getMonth() + 1 === month &&
         today.getDate() === day;
+      const isBirth = isBirthdayDate(year, month, day);
       const weekday = weekdayName(year, month, day);
       const moodText = mood ? '，心情' + mood : '';
       const weatherText = weather ? '，天气' + weather : '';
 
+      if (!dayAllowed(year, month, day) && !has) {
+        // 出生前的日子不可选；若旧记录落在范围外仍保留入口，数据不丢。
+        cells += '<span class="day-cell is-before-birth" aria-hidden="true">' +
+          '<span class="day-num">' + day + '</span></span>';
+        continue;
+      }
+
       cells += '<a class="day-cell' + (has ? ' has-content' : '') +
-        (isToday ? ' is-today' : '') + '" href="#/' + year + '/' + month + '/' + day + '"' +
+        (isToday ? ' is-today' : '') + (isBirth ? ' is-birthday' : '') +
+        '" href="#/' + year + '/' + month + '/' + day + '"' +
         ' aria-label="' + year + ' 年 ' + month + ' 月 ' + day + ' 日，星期' + weekday +
-        moodText + weatherText + (has ? '，有记录' : '') + '">' +
-        '<span class="day-num">' + day + '</span>' +
+        (isBirth ? '，生日' : '') + moodText + weatherText + (has ? '，有记录' : '') + '">' +
+        '<span class="day-num">' + day + (isBirth ? '<span class="birth-cake" aria-hidden="true">🎂</span>' : '') + '</span>' +
         (meta ? '<span class="day-meta-mini">' + meta + '</span>' : '') +
         '</a>';
     }
@@ -3292,7 +3550,10 @@
       '<header class="chapter"><div>' +
       '<p class="eyebrow">' + year + ' 年</p>' +
       '<h1 class="display">' + month + '<span class="unit">月</span></h1>' +
-      '<p class="sub">' + total + ' 天 · 已记录 ' + recorded + ' 天</p></div>' +
+      '<p class="sub">' + total + ' 天 · 已记录 ' + recorded + ' 天' +
+      (state.birthday && month === state.birthday.m && year >= minYear() && year <= maxYear()
+        ? ' · 🎂 ' + birthdayDayIn(year) + ' 日' + (year === minYear() ? '出生' : ageAt(year) + ' 岁生日')
+        : '') + '</p></div>' +
       '<div class="chapter-actions">' +
       '<a class="btn" href="#/' + year + '">本年</a>' +
       watchedEntryMarkup('month', year, month) +
@@ -3366,7 +3627,10 @@
       '<header class="chapter"><div>' +
       '<p class="eyebrow">' + year + ' 年 ' + month + ' 月</p>' +
       '<h1 class="display">' + day + '<span class="unit">日</span></h1>' +
-      '<p class="sub">星期' + weekdayName(year, month, day) + (isToday ? ' · 今天' : '') + '</p></div>' +
+      '<p class="sub">星期' + weekdayName(year, month, day) + (isToday ? ' · 今天' : '') +
+      (isBirthdayDate(year, month, day)
+        ? ' · 🎂 ' + (year === minYear() ? '出生的日子' : ageAt(year) + ' 岁生日')
+        : '') + '</p></div>' +
       '<div class="chapter-actions">' +
       '<a class="btn" href="#/' + year + '/' + month + '">本月</a>' +
       '<button type="button" class="expense-entry film-entry' +
@@ -5429,10 +5693,14 @@
       '',
       '> 此文件由「人生日历」生成，可直接导入网站恢复记录。',
       '',
-      '- 格式版本：12',
+      '- 格式版本：13',
       '- 导出时间：' + nowStamp(),
       '- 主题色：' + state.color
     ];
+    // 生日决定日历范围（出生年起 100 年），随文件走：换设备导入即恢复。
+    if (state.birthday) {
+      parts.push('- 生日：' + state.birthday.y + '-' + pad2(state.birthday.m) + '-' + pad2(state.birthday.d));
+    }
 
     // TMDB Key 跟着日历文件走，换浏览器导入同一个 MD 就不用重填。
     // 只接受 Key 的合法字符集，避免把任意文本塞进头部结构。
@@ -5473,7 +5741,7 @@
     Object.keys(state.years)
       .map(Number)
       .filter(function (year) {
-        return Number.isInteger(year) && year >= MIN_YEAR && year <= MAX_YEAR;
+        return Number.isInteger(year) && year >= 1900 && year <= 2200;
       })
       .sort(function (a, b) { return a - b; })
       .forEach(function (year) {
@@ -5529,6 +5797,7 @@
     const previousLibrary = state.library;
     state.library = { wish: [], watched: [] };
     let color = null;
+    let birthday = null;
     let tmdbKey = null;
     let github = null;
     let year = null;
@@ -5632,6 +5901,10 @@
           }
           match = /^-\s*主题色：\s*(#[0-9a-fA-F]{6})\s*$/.exec(line);
           if (match) color = match[1].toLowerCase();
+          match = /^-\s*生日：\s*(\d{4})-(\d{1,2})-(\d{1,2})\s*$/.exec(line);
+          if (match && validBirthday(Number(match[1]), Number(match[2]), Number(match[3]))) {
+            birthday = { y: Number(match[1]), m: Number(match[2]), d: Number(match[3]) };
+          }
           match = /^-\s*TMDB\s*Key：\s*([A-Za-z0-9._-]{8,100})\s*$/i.exec(line);
           if (match) tmdbKey = match[1];
           if (!github) github = { full: '', branch: '', path: '', token: '' };
@@ -5664,7 +5937,8 @@
         recognized = true;
         movieSection = null;
         const y = Number(match[1]);
-        if (y < MIN_YEAR || y > MAX_YEAR) {
+        // 解析不按当前生日范围过滤：改生日后旧记录必须原样读回。
+        if (y < 1900 || y > 2200) {
           warnings += 1;
           year = null;
           month = null;
@@ -5683,7 +5957,7 @@
         flush();
         const y = Number(match[1]);
         const m = Number(match[2]);
-        if (y < MIN_YEAR || y > MAX_YEAR || m < 1 || m > 12) {
+        if (y < 1900 || y > 2200 || m < 1 || m > 12) {
           warnings += 1;
           month = null;
           day = null;
@@ -5702,7 +5976,7 @@
         const y = Number(match[1]);
         const m = Number(match[2]);
         const d = Number(match[3]);
-        if (y < MIN_YEAR || y > MAX_YEAR || m < 1 || m > 12 ||
+        if (y < 1900 || y > 2200 || m < 1 || m > 12 ||
             d < 1 || d > daysInMonth(y, m)) {
           warnings += 1;
           day = null;
@@ -5836,6 +6110,7 @@
     return {
       years: years,
       color: color,
+      birthday: birthday,
       tmdbKey: tmdbKey,
       github: github && github.token && github.full ? github : null,
       warnings: warnings,
@@ -5969,7 +6244,10 @@
 
   function todayRoute() {
     const now = new Date();
-    const year = Math.min(MAX_YEAR, Math.max(MIN_YEAR, now.getFullYear()));
+    if (state.birthday && now.getFullYear() < minYear()) {
+      return { level: 'day', y: minYear(), m: state.birthday.m, d: state.birthday.d };
+    }
+    const year = Math.min(maxYear(), Math.max(minYear(), now.getFullYear()));
     return { level: 'day', y: year, m: now.getMonth() + 1, d: now.getDate() };
   }
 
@@ -5982,11 +6260,25 @@
     if (parts.length > 3 || parts.some(function (n) { return !Number.isInteger(n) || n < 1; })) {
       return todayRoute();
     }
-    const year = Math.min(MAX_YEAR, Math.max(MIN_YEAR, parts[0]));
+    // 范围外的年份只有在存有旧记录时才可进入（改生日不丢数据）。
+    let year = parts[0];
+    if (year < minYear() || year > maxYear()) {
+      const kept = year >= 1900 && year <= 2200 && yearHasContent(yearNode(year));
+      year = kept ? year : Math.min(maxYear(), Math.max(minYear(), year));
+    }
     if (parts.length === 1) return { level: 'year', y: year };
-    const month = Math.min(12, Math.max(1, parts[1]));
+    let month = Math.min(12, Math.max(1, parts[1]));
+    // 出生年只开放生日当月及之后；范围外但已有记录的月份仍可进入。
+    if (state.birthday && year === minYear() && month < state.birthday.m &&
+        !monthHasContent(monthNode(year, month))) {
+      month = state.birthday.m;
+    }
     if (parts.length === 2) return { level: 'month', y: year, m: month };
-    const day = Math.min(daysInMonth(year, month), Math.max(1, parts[2]));
+    let day = Math.min(daysInMonth(year, month), Math.max(1, parts[2]));
+    if (state.birthday && year === minYear() && month === state.birthday.m &&
+        day < state.birthday.d && !hasDayContent(dayNode(year, month, day))) {
+      day = state.birthday.d;
+    }
     return { level: 'day', y: year, m: month, d: day };
   }
 

@@ -485,6 +485,17 @@ main {
   color: var(--accent-ink);
 }
 
+.year-age {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 10px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
 /* ---------- 章头（年 / 月 / 日） ---------- */
 
 .chapter {
@@ -1182,6 +1193,14 @@ textarea:focus {
   pointer-events: none;
 }
 
+.day-cell.is-before-birth,
+.month-cell.is-before-birth {
+  border-color: transparent;
+  background: transparent;
+  pointer-events: none;
+  opacity: 0.38;
+}
+
 .day-num {
   font-family: var(--font-serif);
   font-size: 19px;
@@ -1251,6 +1270,17 @@ textarea:focus {
 
 .day-cell.is-today .day-num {
   color: var(--accent-ink);
+}
+
+.day-cell.is-birthday {
+  border-color: var(--accent-line);
+  background: var(--accent-ghost);
+}
+
+.birth-cake {
+  margin-left: 4px;
+  font-size: 13px;
+  vertical-align: 2px;
 }
 
 /* ---------- 日页面 ---------- */
@@ -4595,6 +4625,40 @@ body.modal-open {
   font-size: 12px;
   line-height: 1.65;
   color: var(--muted);
+}
+
+.birthday-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.birthday-form label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.birthday-form select {
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14px;
+  font-family: inherit;
+}
+
+.birthday-form select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.birthday-modal .settings-actions {
+  margin-top: 14px;
 }
 
 @media (max-width: 600px) {
