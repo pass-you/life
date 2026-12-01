@@ -217,6 +217,15 @@ input:focus-visible {
   cursor: pointer;
 }
 
+/* 右侧列：主题色一行，设置入口在其下方靠右（桌面 / 手机一致） */
+.topbar-right {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
 .settings-btn {
   flex: none;
   display: grid;
@@ -2466,7 +2475,7 @@ body.modal-open {
 }
 
 @media (max-width: 720px) {
-  /* 顶栏：品牌 + 主题一行，面包屑独立一行 */
+  /* 顶栏：品牌居左，主题 + 设置右列；面包屑独立一行 */
   .topbar {
     padding: 14px 16px 0;
     gap: 8px 10px;
@@ -2478,7 +2487,7 @@ body.modal-open {
 
   .crumbs {
     flex-basis: 100%;
-    order: 3;
+    order: 2;
     padding: 4px 2px 6px;
     font-size: 12.5px;
   }
@@ -2488,15 +2497,18 @@ body.modal-open {
     padding: 6px 8px;
   }
 
-  .theme {
+  .topbar-right {
     margin-left: auto;
     gap: 6px;
-    order: 2;
+    order: 1;
   }
 
-  /* 设置入口固定在右上角：色板收小，保证品牌 + 色板 + 设置一行放得下 */
+  .theme {
+    gap: 6px;
+  }
+
+  /* 设置按钮跟在主题行下方靠右，与桌面端一致 */
   .settings-btn {
-    order: 2;
     width: 34px;
     height: 34px;
   }
