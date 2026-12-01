@@ -313,7 +313,7 @@ class MainActivity : AppCompatActivity() {
                 "write_file" -> writeFile(args)
                 "restore_saved_file" -> restoreFile()
                 "clear_saved_file" -> clearFile()
-                "check_update" -> checkUpdate()
+                "check_update" -> checkUpdate(callId)
                 "apply_update" -> applyUpdate(callId)
                 else -> "{\"ok\":false,\"error\":\"unknown method $method\"}"
             }
@@ -409,18 +409,27 @@ class MainActivity : AppCompatActivity() {
     private fun manifestUrl(): String =
         VERSION_URL + (if (VERSION_URL.contains("?")) "&" else "?") + "t=" + System.currentTimeMillis()
 
-    private fun checkUpdate(): String {
-        return try {
-            val obj = JSONObject(httpGet(manifestUrl()))
-            val latest = obj.optString("version", "0")
-            val hasUpdate = compareVersion(latest, VERSION) > 0
-            val android = obj.optJSONObject("android") ?: JSONObject()
-            "{\"ok\":true,\"hasUpdate\":$hasUpdate,\"current\":\"$VERSION\"," +
-                "\"latest\":\"$latest\",\"notes\":${JSONObject.quote(obj.optString("notes", ""))}," +
-                "\"size\":${android.optInt("size", 0)}}"
-        } catch (e: Exception) {
-            "{\"ok\":false,\"error\":\"检查更新失败：${e.message}\"}"
+    /** 检查更新走网络，放到后台线程执行，避免阻塞 WebView 桥线程卡住页面。 */
+    private fun checkUpdate(callId: String): String {
+        executor.execute {
+            val result = try {
+                val obj = JSONObject(httpGet(manifestUrl()))
+                val latest = obj.optString("version", "0")
+                val hasUpdate = compareVersion(latest, VERSION) > 0
+                val android = obj.optJSONObject("android") ?: JSONObject()
+                "{\"ok\":true,\"hasUpdate\":$hasUpdate,\"current\":\"$VERSION\"," +
+                    "\"latest\":\"$latest\",\"notes\":${JSONObject.quote(obj.optString("notes", ""))}," +
+                    "\"size\":${android.optInt("size", 0)}}"
+            } catch (e: Exception) {
+                "{\"ok\":false,\"error\":\"检查更新失败：${e.message}\"}"
+            }
+            runOnUiThread {
+                webView.evaluateJavascript(
+                    "(window.__lifeAsync && window.__lifeAsync.resolve)(${JSONObject.quote(callId)}, ${JSONObject.quote(result)})",
+                    null)
+            }
         }
+        return "{\"__async\":true}"
     }
 
     private fun applyUpdate(callId: String): String {

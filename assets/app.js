@@ -2163,6 +2163,37 @@
         ? '生日 ' + birthdayLabel() + ' · 日历范围 ' + rangeLabel()
         : '未设置 · 默认范围 ' + rangeLabel();
     }
+    const updEl = document.getElementById('settings-update-status');
+    if (updEl) {
+      updEl.classList.remove('is-error', 'is-warn');
+      const isAndroid = LifeBridgeClient.platform() === 'android';
+      if (UPDATE.busy) {
+        updEl.textContent = '正在下载 v' + UPDATE.latest + '…';
+      } else if (UPDATE.checking) {
+        updEl.textContent = '正在检查更新…';
+      } else if (UPDATE.lastError) {
+        updEl.textContent = UPDATE.lastError;
+        updEl.classList.add('is-error');
+      } else if (UPDATE.doneVersion) {
+        updEl.textContent = 'v' + UPDATE.doneVersion + ' 已就绪 · ' +
+          (isAndroid ? '请在系统弹窗中确认安装' : '应用即将自动重启');
+      } else if (UPDATE.latest) {
+        updEl.textContent = '发现新版本 v' + UPDATE.latest + ' · 当前 v' + LifeBridgeClient.version();
+        updEl.classList.add('is-warn');
+      } else {
+        updEl.textContent = '当前 v' + LifeBridgeClient.version() +
+          (UPDATE.lastCheck ? ' · 已是最新版本' : '');
+      }
+    }
+    const updApply = document.getElementById('settings-update-apply');
+    if (updApply) {
+      updApply.hidden = !UPDATE.latest || UPDATE.busy;
+      updApply.textContent = UPDATE.doneVersion
+        ? '重新安装 v' + UPDATE.latest
+        : '更新到 v' + UPDATE.latest;
+    }
+    const updCheck = document.getElementById('settings-update-check');
+    if (updCheck) updCheck.disabled = UPDATE.checking || UPDATE.busy;
   }
 
   function openSettings() {
@@ -2208,6 +2239,16 @@
       '</div>' +
       '<p class="settings-hint">日历同时写进你自己的 GitHub 私有仓库，换设备打开自动拉取，接着写。</p>' +
       '</section>' +
+      (bridgeReady() ?
+        '<section class="settings-section">' +
+        '<h3>软件更新</h3>' +
+        '<p class="settings-status" id="settings-update-status" role="status" aria-live="polite"></p>' +
+        '<div class="settings-actions">' +
+        '<button type="button" class="btn btn-sm" id="settings-update-check">检查更新</button>' +
+        '<button type="button" class="btn btn-sm btn-primary" id="settings-update-apply" hidden>更新到最新版</button>' +
+        '</div>' +
+        '<p class="settings-hint">运行期间会自动检查新版本，无需重启；发现后可立即更新，也可以稍后在这里更新。</p>' +
+        '</section>' : '') +
       '</div>';
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
@@ -2247,6 +2288,10 @@
     overlay.querySelector('#settings-birthday').addEventListener('click', function () {
       run(function () { openBirthdayModal(false); });
     });
+    const updCheckBtn = overlay.querySelector('#settings-update-check');
+    if (updCheckBtn) updCheckBtn.addEventListener('click', function () { checkForUpdate(true); });
+    const updApplyBtn = overlay.querySelector('#settings-update-apply');
+    if (updApplyBtn) updApplyBtn.addEventListener('click', function () { run(startUpdate); });
   }
 
   function flushCloudOnHide() {
@@ -6446,7 +6491,7 @@
   openMovieFromQuery();
   LifeBridgeClient.detect().then(function () {
     if (bridgeReady()) {
-      setupShellUpdate();
+      setupUpdateManager();
     }
     return restoreStoredHandle();
   }).then(function () {
@@ -6455,39 +6500,205 @@
     return restoreCloudSync();
   });
 
-  function setupShellUpdate() {
-    LifeBridgeClient.checkUpdate().then(function (res) {
-      if (!res || !res.ok || !res.hasUpdate) return;
+  /* ---------------- 软件更新（壳内） ----------------
+   * 不重启也能发现新版：启动检查一次 + 运行期每 10 分钟轮询 + 切回前台补查。
+   * 发现新版弹出更新确认（立即更新 / 暂不更新），左下角徽标常驻兜底；
+   * 暂不更新或忽略徽标后，随时可在「设置 → 软件更新」里更新到最新版。 */
+
+  const UPDATE_POLL_MS = 10 * 60 * 1000;
+  const UPDATE_FOREGROUND_MIN_MS = 60 * 1000;
+  const updateBadgeDismiss = document.getElementById('updateBadgeDismiss');
+  const UPDATE = {
+    latest: '', notes: '', size: 0,
+    checking: false, busy: false, doneVersion: '',
+    dismissed: '', prompted: '', lastCheck: 0, lastError: ''
+  };
+
+  function refreshUpdateBadge() {
+    if (UPDATE.busy || UPDATE.doneVersion) {
       updateBadge.hidden = false;
-      updateBadgeTitle.textContent = '发现新版本 v' + res.latest;
-      var busy = false;
+      return;
+    }
+    updateBadge.hidden = !UPDATE.latest || UPDATE.dismissed === UPDATE.latest;
+    if (!updateBadge.hidden) {
+      updateBadgeTitle.textContent = '发现新版本 v' + UPDATE.latest;
+      updateBadgeAction.textContent = '点击更新';
+    }
+  }
 
-      function startUpdate() {
-        if (busy) return;
-        busy = true;
-        updateBadge.classList.add('is-busy');
-        updateBadgeBtn.disabled = true;
-        updateBadgeTitle.textContent = '正在下载 v' + res.latest;
-        updateBadgeAction.textContent = '请稍候…';
-        LifeBridgeClient.applyUpdate().then(function (r) {
-          if (r && r.ok) {
-            updateBadge.classList.remove('is-busy');
-            updateBadge.classList.add('is-done');
-            updateBadgeTitle.textContent = '已更新到 v' + (r.version || res.latest);
-            updateBadgeAction.textContent = '应用即将自动重启';
-            setNotice(r.message || '更新完成，应用将自动重启', false);
-          } else {
-            busy = false;
-            updateBadge.classList.remove('is-busy');
-            updateBadgeBtn.disabled = false;
-            updateBadgeTitle.textContent = '更新没有完成';
-            updateBadgeAction.textContent = '点此重试';
-            setNotice((r && r.error) || '更新失败，请稍后再试', true);
-          }
-        });
+  function checkForUpdate(manual) {
+    if (!bridgeReady() || UPDATE.checking || UPDATE.busy) return Promise.resolve(null);
+    UPDATE.checking = true;
+    UPDATE.lastError = '';
+    refreshSettingsStatus();
+    return LifeBridgeClient.checkUpdate().then(function (res) {
+      UPDATE.checking = false;
+      UPDATE.lastCheck = Date.now();
+      if (!res || !res.ok) {
+        UPDATE.lastError = (res && res.error) || '检查更新失败，请稍后再试';
+        if (manual) setNotice(UPDATE.lastError, true);
+        refreshSettingsStatus();
+        return null;
       }
+      if (res.hasUpdate) {
+        const isNew = UPDATE.latest !== res.latest;
+        UPDATE.latest = res.latest;
+        UPDATE.notes = res.notes || '';
+        UPDATE.size = res.size || 0;
+        if (isNew) {
+          // 更新的版本重新提示；旧版本的「暂不 / 忽略 / 已下载」状态作废。
+          UPDATE.dismissed = '';
+          UPDATE.prompted = '';
+          UPDATE.doneVersion = '';
+          updateBadge.classList.remove('is-done');
+          updateBadgeDismiss.hidden = false;
+        }
+        refreshUpdateBadge();
+        maybePromptUpdate();
+        if (manual) setNotice('发现新版本 v' + res.latest, false);
+      } else {
+        UPDATE.latest = '';
+        UPDATE.doneVersion = '';
+        updateBadge.classList.remove('is-done');
+        refreshUpdateBadge();
+        if (manual) setNotice('已是最新版本 v' + (res.current || LifeBridgeClient.version()), false);
+      }
+      refreshSettingsStatus();
+      return res;
+    }).catch(function () {
+      UPDATE.checking = false;
+      UPDATE.lastError = '检查更新失败，请稍后再试';
+      if (manual) setNotice(UPDATE.lastError, true);
+      refreshSettingsStatus();
+      return null;
+    });
+  }
 
-      updateBadgeBtn.addEventListener('click', startUpdate);
+  function maybePromptUpdate() {
+    if (!UPDATE.latest || UPDATE.busy) return;
+    if (UPDATE.prompted === UPDATE.latest || UPDATE.dismissed === UPDATE.latest) return;
+    // 其他弹窗开着时不打断，徽标兜底；用户点徽标随时能打开更新确认。
+    if (document.querySelector('.expense-modal')) return;
+    UPDATE.prompted = UPDATE.latest;
+    openUpdatePrompt();
+  }
+
+  function openUpdatePrompt() {
+    if (document.querySelector('.update-modal') || !UPDATE.latest) return;
+    const isAndroid = LifeBridgeClient.platform() === 'android';
+    const sizeText = UPDATE.size ? ' · ' + (UPDATE.size / 1048576).toFixed(1) + ' MB' : '';
+    const overlay = document.createElement('div');
+    overlay.className = 'expense-modal settings-modal update-modal';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'update-title');
+    overlay.innerHTML =
+      '<div class="expense-sheet settings-sheet">' +
+      '<div class="expense-head"><div>' +
+      '<p class="eyebrow">软件更新</p>' +
+      '<h2 id="update-title">发现新版本 v' + esc(UPDATE.latest) + '</h2>' +
+      '<p class="sub">当前 v' + esc(LifeBridgeClient.version()) + esc(sizeText) + '</p>' +
+      '</div><button type="button" class="expense-close" aria-label="关闭更新提示">×</button></div>' +
+      (UPDATE.notes ? '<p class="update-notes">' + esc(UPDATE.notes) + '</p>' : '') +
+      '<div class="settings-actions">' +
+      '<button type="button" class="btn btn-sm btn-primary" id="update-now">立即更新</button>' +
+      '<button type="button" class="btn btn-sm" id="update-later">暂不更新</button>' +
+      '</div>' +
+      '<p class="settings-hint">' +
+      (isAndroid
+        ? '下载完成后在系统弹窗中确认安装，日历数据不受影响。'
+        : '下载完成后应用会自动重启完成更新，日历数据不受影响。') +
+      ' 暂不更新的话，稍后可以在「设置 → 软件更新」里更新。</p>' +
+      '</div>';
+    document.body.appendChild(overlay);
+    document.body.classList.add('modal-open');
+
+    function close() {
+      if (!overlay.isConnected) return;
+      overlay.remove();
+      if (!document.querySelector('.expense-modal')) {
+        document.body.classList.remove('modal-open');
+      }
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('hashchange', close);
+    }
+    function onKey(event) {
+      if (event.key === 'Escape') close();
+    }
+    overlay.querySelector('.expense-close').addEventListener('click', close);
+    overlay.addEventListener('click', function (event) {
+      if (event.target === overlay) close();
+    });
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('hashchange', close);
+    overlay.querySelector('#update-now').addEventListener('click', function () {
+      close();
+      startUpdate();
+    });
+    overlay.querySelector('#update-later').addEventListener('click', function () {
+      close();
+      setNotice('已暂缓更新 · 可在「设置 → 软件更新」中随时更新', false);
+    });
+  }
+
+  function startUpdate() {
+    if (UPDATE.busy || !UPDATE.latest) return;
+    UPDATE.busy = true;
+    const version = UPDATE.latest;
+    const isAndroid = LifeBridgeClient.platform() === 'android';
+    updateBadge.hidden = false;
+    updateBadge.classList.remove('is-done');
+    updateBadge.classList.add('is-busy');
+    updateBadgeBtn.disabled = true;
+    updateBadgeDismiss.hidden = true;
+    updateBadgeTitle.textContent = '正在下载 v' + version;
+    updateBadgeAction.textContent = '请稍候…';
+    refreshSettingsStatus();
+    LifeBridgeClient.applyUpdate().then(function (r) {
+      UPDATE.busy = false;
+      updateBadge.classList.remove('is-busy');
+      updateBadgeBtn.disabled = false;
+      if (r && r.ok) {
+        UPDATE.doneVersion = r.version || version;
+        UPDATE.prompted = UPDATE.doneVersion;
+        updateBadge.classList.add('is-done');
+        updateBadgeTitle.textContent = isAndroid
+          ? '已下载 v' + UPDATE.doneVersion
+          : '已更新到 v' + UPDATE.doneVersion;
+        updateBadgeAction.textContent = isAndroid
+          ? '请在系统弹窗中确认安装'
+          : '应用即将自动重启';
+        setNotice(r.message || '更新完成', false);
+      } else {
+        const err = (r && r.error) || '更新失败，请稍后再试';
+        // 安卓引导「安装未知应用」授权不是失败：授权返回后壳会自动安装。
+        const waitingAuth = err.indexOf('自动安装') >= 0;
+        updateBadgeDismiss.hidden = false;
+        updateBadgeTitle.textContent = waitingAuth ? '等待安装授权' : '更新没有完成';
+        updateBadgeAction.textContent = waitingAuth ? '允许并返回后自动安装' : '点击重试';
+        setNotice(err, !waitingAuth);
+      }
+      refreshSettingsStatus();
+    });
+  }
+
+  function setupUpdateManager() {
+    updateBadgeBtn.addEventListener('click', function () {
+      if (UPDATE.busy) return;
+      if (UPDATE.latest) openUpdatePrompt();
+      else checkForUpdate(true);
+    });
+    updateBadgeDismiss.addEventListener('click', function () {
+      UPDATE.dismissed = UPDATE.latest;
+      refreshUpdateBadge();
+      setNotice('已忽略更新提示 · 可在「设置 → 软件更新」中随时更新', false);
+    });
+    checkForUpdate(false);
+    setInterval(function () { checkForUpdate(false); }, UPDATE_POLL_MS);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && Date.now() - UPDATE.lastCheck > UPDATE_FOREGROUND_MIN_MS) {
+        checkForUpdate(false);
+      }
     });
   }
 })();

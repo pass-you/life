@@ -195,7 +195,10 @@ assets/vendor/         Vditor（IR 编辑器）、marked（回顾解析）与 DO
 
 ### 一键更新
 
-两端启动时都会读取 GitHub Pages 上的 `release/version.json`（带时间戳参数，绕过 Pages 的 10 分钟缓存）；发现新版本时左下角浮出与主题色一致的更新卡片（下载图标 + 「发现新版本 vX.Y.Z / 立即更新」），点击即可：
+两端在运行期间自动检查 GitHub Pages 上的 `release/version.json`（带时间戳参数，绕过 Pages 的 10 分钟缓存）：启动检查一次，之后每 10 分钟轮询一次，切回前台且距上次检查超过 1 分钟也会补查——**不重启软件也能收到新版本提示**。发现新版本时弹出更新确认（版本说明 + 「立即更新 / 暂不更新」），左下角同时浮出与主题色一致的更新卡片（下载图标 + 「发现新版本 vX.Y.Z / 点击更新」）：
+
+- 「暂不更新」或点卡片右上角 × 忽略后，随时可在「设置 → 软件更新」里查看状态、手动「检查更新」或「更新到 vX.Y.Z」；期间发布更新的版本会重新提示，旧的忽略状态自动作废。设置面板按「数据文件 / 生日与日历范围 / 云端同步 / 软件更新」分栏目存放（软件更新栏目仅桌面 / 安卓壳内出现，浏览器在线版没有自更新）。
+- 安卓端 `check_update` 在壳内后台线程执行，检查更新的网络请求不再阻塞 WebView 桥线程。
 
 - 桌面端点击后：下载新版本更新包 `人生日历-update.zip`（校验大小与 sha256）→ 解压到系统临时目录（安装目录旁不产生暂存 / 备份文件夹）→ 退出当前进程 → PowerShell 等待进程结束，把新版本原地镜像进主文件夹（覆盖旧文件、清掉新版不再有的旧文件，`*.md` 用户笔记除外）→ 旧版命名（`LifeCalendar-<版本>-x64`）的主文件夹自动归一改名为「人生日历」→ 自动启动新 exe。**安装位置永远只保留这一个主文件夹**：旧版套娃结构（`LifeCalendar-*/人生日历/`）在新版首次启动时自动归位到外层文件夹，历史残留（`.life-update-*`、`*.old*`）启动时自动清理。全过程写入 `%LOCALAPPDATA%\LifeCalendar\desktop.log`。
   - 更新链路兼容旧版：`version.json` 的 `windows.url` 指向保留「人生日历/」包装层的 `-update.zip`，1.1.x / 1.2.x 存量安装的一键更新不断链；手动下载则用根级直铺的手动包，解压一层直接项目文件。
@@ -211,7 +214,7 @@ git push origin main && git push github main
 git tag -a v1.1.0 -m "人生日历 v1.1.0" && git push origin v1.1.0 && git push github v1.1.0
 ```
 
-推 `main` 后 GitHub Pages 自动生效，已安装客户端下次启动即收到更新提示；推 `v*` tag 会触发 `.github/workflows/release.yml`，自动创建对应的 GitHub Release（设为 latest）并上传 `LifeCalendar.zip` / `LifeCalendar.apk` 两个附件。`release/` 里永远只有最新版本的安装包，旧版本在每次构建时自动清理。
+推 `main` 后 GitHub Pages 自动生效，已安装客户端运行中（无需重启）最迟约 10 分钟即收到更新提示；推 `v*` tag 会触发 `.github/workflows/release.yml`，自动创建对应的 GitHub Release（设为 latest）并上传 `LifeCalendar.zip` / `LifeCalendar.apk` 两个附件。`release/` 里永远只有最新版本的安装包，旧版本在每次构建时自动清理。
 
 > 只提交 `release/` 而不打 tag，Pages 更新生效但 Releases 页面不会有新版本——这就是查看 Releases 时发现版本落后的原因。
 

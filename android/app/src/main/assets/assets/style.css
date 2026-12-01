@@ -2359,6 +2359,35 @@ body.modal-open {
   animation: update-badge-in 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.update-badge-dismiss {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 4px 10px -6px rgba(60, 40, 45, 0.4);
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.update-badge-dismiss:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.update-badge-dismiss[hidden] {
+  display: none;
+}
+
 .update-badge[hidden] {
   display: none;
 }
@@ -4625,6 +4654,23 @@ body.modal-open {
   font-size: 12px;
   line-height: 1.65;
   color: var(--muted);
+}
+
+.update-notes {
+  margin: 4px 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--accent-soft);
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--text);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.update-modal .settings-actions {
+  margin-top: 6px;
 }
 
 .birthday-form {
