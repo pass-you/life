@@ -35,6 +35,13 @@
           <span aria-hidden="true">+</span>
         </label>
       </div>
+
+      <button type="button" class="settings-btn" id="settingsBtn" aria-label="设置" aria-haspopup="dialog" title="设置">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z" fill="none" stroke="currentColor" stroke-width="1.7"/>
+          <path d="M19.4 13.1a7.6 7.6 0 0 0 0-2.2l1.9-1.4-1.9-3.3-2.2.9a7.7 7.7 0 0 0-1.9-1.1L15 3.6h-3.8l-.4 2.4a7.7 7.7 0 0 0-1.9 1.1l-2.2-.9-1.9 3.3 1.9 1.4a7.6 7.6 0 0 0 0 2.2l-1.9 1.4 1.9 3.3 2.2-.9a7.7 7.7 0 0 0 1.9 1.1l.4 2.4H15l.4-2.4a7.7 7.7 0 0 0 1.9-1.1l2.2.9 1.9-3.3-1.9-1.4Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+        </svg>
+      </button>
     </header>
 
     <div class="filebar">
@@ -42,14 +49,7 @@
         <p id="fileStatus" class="file-status" role="status" aria-live="polite">未连接文件 · 选择保存位置后自动同步</p>
         <p id="cloudStatus" class="cloud-status" role="status" aria-live="polite" tabindex="0" hidden></p>
       </div>
-      <div class="file-actions">
-        <button type="button" class="btn btn-sm" id="cloudBtn">云端同步</button>
-        <button type="button" class="btn btn-sm btn-primary" id="saveAsBtn">选择保存位置</button>
-        <button type="button" class="btn btn-sm" id="openBtn">打开 MD</button>
-        <button type="button" class="btn btn-sm" id="exportBtn">导出副本</button>
-        <button type="button" class="btn btn-sm" id="reconnectBtn" hidden>恢复同步</button>
-        <input id="fileInput" type="file" accept=".md,.markdown,.txt,text/markdown" hidden>
-      </div>
+      <input id="fileInput" type="file" accept=".md,.markdown,.txt,text/markdown" hidden>
     </div>
 
     <!-- 应用内更新提醒：柔和的主题色卡片，仅壳内出现 -->

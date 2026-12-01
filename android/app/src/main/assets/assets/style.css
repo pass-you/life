@@ -217,7 +217,36 @@ input:focus-visible {
   cursor: pointer;
 }
 
-/* ---------- 文件栏 ---------- */
+.settings-btn {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 0.18s ease, border-color 0.18s ease, background 0.18s ease;
+}
+
+.settings-btn:hover {
+  color: var(--accent-ink);
+  border-color: var(--accent-line);
+  background: var(--accent-ghost);
+}
+
+.settings-btn svg {
+  transition: transform 0.3s ease;
+}
+
+.settings-btn:hover svg {
+  transform: rotate(30deg);
+}
+
+/* ---------- 同步状态栏 ---------- */
 
 .filebar {
   max-width: 1120px;
@@ -262,12 +291,6 @@ input:focus-visible {
 
 .file-status.is-error::before {
   background: #b4554c;
-}
-
-.file-actions {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
 }
 
 .drop-hint {
@@ -2439,7 +2462,7 @@ body.modal-open {
   /* 顶栏：品牌 + 主题一行，面包屑独立一行 */
   .topbar {
     padding: 14px 16px 0;
-    gap: 8px 12px;
+    gap: 8px 10px;
   }
 
   .brand-name {
@@ -2455,20 +2478,32 @@ body.modal-open {
 
   .theme {
     margin-left: auto;
-    gap: 8px;
+    gap: 6px;
+    order: 2;
+  }
+
+  /* 设置入口固定在右上角：色板收小，保证品牌 + 色板 + 设置一行放得下 */
+  .settings-btn {
+    order: 2;
+    width: 34px;
+    height: 34px;
+  }
+
+  .swatches {
+    gap: 5px;
   }
 
   .swatch {
-    width: 26px;
-    height: 26px;
+    width: 22px;
+    height: 22px;
   }
 
   .custom-color {
-    width: 28px;
-    height: 28px;
+    width: 24px;
+    height: 24px;
   }
 
-  /* 文件栏：状态一行、按钮一行，多按钮时横向滚动而不是换行 */
+  /* 状态栏：手机上字号收小 */
   .filebar {
     margin-top: 4px;
     padding: 0 16px;
@@ -2477,22 +2512,6 @@ body.modal-open {
 
   .file-status {
     font-size: 11.5px;
-  }
-
-  .file-actions {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-    padding-bottom: 2px;
-  }
-
-  .file-actions::-webkit-scrollbar {
-    display: none;
-  }
-
-  .file-actions .btn {
-    flex: none;
   }
 
   main {
@@ -4353,21 +4372,6 @@ body.modal-open {
   background: #c9863f;
 }
 
-#cloudBtn.is-on {
-  border-color: var(--accent-line);
-  background: var(--accent-ghost);
-  color: var(--accent-ink);
-}
-
-#cloudBtn.is-on::before {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #5b9a76;
-  box-shadow: 0 0 0 3px rgba(91, 154, 118, 0.14);
-}
-
 .cloud-sheet {
   width: min(600px, 100%);
 }
@@ -4505,6 +4509,55 @@ body.modal-open {
 
 .cloud-conflict-actions .btn {
   width: 100%;
+}
+
+/* ---------- 设置面板 ---------- */
+
+.settings-sheet {
+  width: min(520px, 100%);
+}
+
+.settings-section {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.settings-section h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+}
+
+.settings-status {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.settings-status.is-error {
+  color: #a8473f;
+}
+
+.settings-status.is-warn {
+  color: #9a6a2e;
+}
+
+.settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-hint {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--muted);
 }
 
 @media (max-width: 600px) {

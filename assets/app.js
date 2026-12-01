@@ -532,11 +532,7 @@
   const todayHint = document.getElementById('todayHint');
   const fileStatus = document.getElementById('fileStatus');
   const cloudStatus = document.getElementById('cloudStatus');
-  const cloudBtn = document.getElementById('cloudBtn');
-  const openBtn = document.getElementById('openBtn');
-  const saveAsBtn = document.getElementById('saveAsBtn');
-  const exportBtn = document.getElementById('exportBtn');
-  const reconnectBtn = document.getElementById('reconnectBtn');
+  const settingsBtn = document.getElementById('settingsBtn');
   const fileInput = document.getElementById('fileInput');
   const updateBadge = document.getElementById('updateBadge');
   const updateBadgeBtn = document.getElementById('updateBadgeBtn');
@@ -1424,7 +1420,8 @@
   }
 
   function updateReconnectButton() {
-    reconnectBtn.hidden = !pendingHandle;
+    const btn = document.getElementById('settings-reconnect');
+    if (btn) btn.hidden = !pendingHandle;
   }
 
   function markDirty() {
@@ -1520,12 +1517,11 @@
 
   function refreshCloudStatus() {
     const connected = !!CLOUD.cfg;
-    cloudBtn.classList.toggle('is-on', connected);
-    cloudBtn.textContent = connected ? '云端已连接' : '云端同步';
 
     if (!connected && CLOUD.status !== 'auth') {
       cloudStatus.hidden = true;
       cloudStatus.textContent = '';
+      refreshSettingsStatus();
       return;
     }
     let text = '';
@@ -1551,6 +1547,7 @@
     cloudStatus.className = 'cloud-status' +
       (cloudIsError() ? ' is-error' : '') +
       (CLOUD.status === 'conflict' ? ' is-warn' : '');
+    refreshSettingsStatus();
   }
 
   function scheduleCloudPush() {
@@ -2066,6 +2063,101 @@
     }
 
     setTimeout(function () { tokenInput.focus(); }, 30);
+  }
+
+  /* ---------------- 设置面板 ---------------- */
+
+  // 设置弹窗开着时，把顶栏状态镜像进去；关着时全部是 null，开销可忽略。
+  function refreshSettingsStatus() {
+    const fileEl = document.getElementById('settings-file-status');
+    if (fileEl) {
+      fileEl.textContent = fileStatus.textContent;
+      fileEl.classList.toggle('is-error', fileStatus.classList.contains('is-error'));
+    }
+    const cloudEl = document.getElementById('settings-cloud-status');
+    if (cloudEl) {
+      cloudEl.textContent = cloudStatus.hidden
+        ? '未连接 · 日历可写进你自己的 GitHub 私有仓库'
+        : cloudStatus.textContent;
+      cloudEl.classList.toggle('is-error', cloudStatus.classList.contains('is-error'));
+      cloudEl.classList.toggle('is-warn', cloudStatus.classList.contains('is-warn'));
+    }
+    const cloudEntry = document.getElementById('settings-cloud');
+    if (cloudEntry) cloudEntry.textContent = CLOUD.cfg ? '管理云端同步' : '连接云端同步';
+    const reconnect = document.getElementById('settings-reconnect');
+    if (reconnect) reconnect.hidden = !pendingHandle;
+  }
+
+  function openSettings() {
+    if (document.querySelector('.settings-modal')) return;
+    const overlay = document.createElement('div');
+    overlay.className = 'expense-modal settings-modal';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'settings-title');
+    overlay.innerHTML =
+      '<div class="expense-sheet settings-sheet">' +
+      '<div class="expense-head"><div>' +
+      '<p class="eyebrow">人生日历</p>' +
+      '<h2 id="settings-title">设置</h2>' +
+      '<p class="sub">文件保存与云端同步，都在这里管理</p>' +
+      '</div><button type="button" class="expense-close" aria-label="关闭设置">×</button></div>' +
+      '<section class="settings-section">' +
+      '<h3>数据文件</h3>' +
+      '<p class="settings-status" id="settings-file-status" role="status" aria-live="polite"></p>' +
+      '<div class="settings-actions">' +
+      '<button type="button" class="btn btn-sm btn-primary" id="settings-saveas"' +
+      (supportsFsa || bridgeReady() ? '' : ' hidden') + '>选择保存位置</button>' +
+      '<button type="button" class="btn btn-sm" id="settings-open">打开 MD</button>' +
+      '<button type="button" class="btn btn-sm" id="settings-export">导出副本</button>' +
+      '<button type="button" class="btn btn-sm" id="settings-reconnect" hidden>恢复同步</button>' +
+      '</div>' +
+      '<p class="settings-hint">选好保存位置后，编辑会自动写入该 MD 文件；也可以把 .md 文件直接拖进页面导入。</p>' +
+      '</section>' +
+      '<section class="settings-section">' +
+      '<h3>云端同步</h3>' +
+      '<p class="settings-status" id="settings-cloud-status"></p>' +
+      '<div class="settings-actions">' +
+      '<button type="button" class="btn btn-sm" id="settings-cloud">连接云端同步</button>' +
+      '</div>' +
+      '<p class="settings-hint">日历同时写进你自己的 GitHub 私有仓库，换设备打开自动拉取，接着写。</p>' +
+      '</section>' +
+      '</div>';
+    document.body.appendChild(overlay);
+    document.body.classList.add('modal-open');
+    refreshSettingsStatus();
+
+    function close() {
+      if (!overlay.isConnected) return;
+      overlay.remove();
+      if (!document.querySelector('.expense-modal')) {
+        document.body.classList.remove('modal-open');
+      }
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('hashchange', close);
+    }
+
+    function onKey(event) {
+      if (event.key === 'Escape') close();
+    }
+
+    overlay.querySelector('.expense-close').addEventListener('click', close);
+    overlay.addEventListener('click', function (event) {
+      if (event.target === overlay) close();
+    });
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('hashchange', close);
+
+    // 文件操作会弹系统对话框 / 触发下载：先关设置，结果提示显示在顶栏状态行。
+    function run(action) {
+      close();
+      action();
+    }
+    overlay.querySelector('#settings-saveas').addEventListener('click', function () { run(chooseSaveLocation); });
+    overlay.querySelector('#settings-open').addEventListener('click', function () { run(openCalendarFile); });
+    overlay.querySelector('#settings-export').addEventListener('click', function () { run(exportMarkdown); });
+    overlay.querySelector('#settings-reconnect').addEventListener('click', function () { run(reconnectHandle); });
+    overlay.querySelector('#settings-cloud').addEventListener('click', function () { run(openCloudPanel); });
   }
 
   function flushCloudOnHide() {
@@ -5949,10 +6041,7 @@
     markDirty();
   });
 
-  openBtn.addEventListener('click', openCalendarFile);
-  saveAsBtn.addEventListener('click', chooseSaveLocation);
-  reconnectBtn.addEventListener('click', reconnectHandle);
-  exportBtn.addEventListener('click', exportMarkdown);
+  settingsBtn.addEventListener('click', openSettings);
 
   fileInput.addEventListener('change', function () {
     clearTimeout(inputNoticeTimer);
@@ -5977,9 +6066,6 @@
     fileInput.accept = '*/*';
   }
 
-  if (!supportsFsa) {
-    saveAsBtn.hidden = true;
-  }
   updateReconnectButton();
 
   refreshStatus();
@@ -5992,7 +6078,6 @@
     render();
   });
   window.addEventListener('resize', scheduleWeatherOverlaySize);
-  cloudBtn.addEventListener('click', openCloudPanel);
   cloudStatus.addEventListener('keydown', function (event) {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
@@ -6020,7 +6105,6 @@
   openMovieFromQuery();
   LifeBridgeClient.detect().then(function () {
     if (bridgeReady()) {
-      saveAsBtn.hidden = false;
       setupShellUpdate();
     }
     return restoreStoredHandle();
