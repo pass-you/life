@@ -1,16 +1,16 @@
 {
-  "version": "1.2.14",
-  "notes": "v1.2.14 中国日历式设计：月历周日开头、每日农历/节日/节气/法定休班标注（内置lunar历法库），日页显示农历；生日支持阳历/阴历（自动换算每年生日，格式版本14）；年份算到刚好100岁；删除年页多余眉题与生日文案；文件/云端状态收进设置对应栏目，顶部只留浮动提示条",
+  "version": "1.2.15",
+  "notes": "v1.2.15 月历格子只保留天气图标，不再显示心情文字，格子更清爽",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 14368855,
-    "sha256": "c418d818aa0ed214ba589fbe24669a25dc8454ec929f7ba051a7e6ef3ad4c087"
+    "size": 17014048,
+    "sha256": "49c853df8e49ea1d0e831b42a5d5ec72cbf1595d11d3bc02b3c3dd826bf71523"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 3517830,
-    "sha256": "6c566d9ec41837a7d0ec55d18e0af09af0537dac51dc5e892ed50cd8dc8b3baf"
+    "size": 3517786,
+    "sha256": "d3e80f6ae89757f63f92a17883d6afc5d37aefddeff12fa565ae8dcbed961d0d"
   }
 }
