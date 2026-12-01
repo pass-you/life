@@ -481,7 +481,7 @@ def normalized_install_dir(install_dir: Path) -> Path | None:
 
 
 def maybe_normalize_name() -> None:
-    """启动时把旧版命名（LifeCalendar-*）的主文件夹归一改名，永不返回。
+    """启动时把旧版命名（LifeCalendar-*）的主文件夹归一改名。
 
     只在存量安装上触发一次，改名后目录名固定为「人生日历」；
     目录被占用 / 无权限时脚本内静默保留原名，不影响启动。
@@ -496,7 +496,11 @@ def maybe_normalize_name() -> None:
     work_root = Path(tempfile.gettempdir()) / "LifeCalendar-update"
     script = _rename_script(
         os.getpid(), install_dir, target, exe_path.name, CONFIG_DIR / "desktop.log")
-    run_updater_script(script, work_root)
+    try:
+        run_updater_script(script, work_root)
+    except Exception as exc:  # noqa: BLE001 归一失败不拦启动
+        log_line("主文件夹归一改名脚本启动失败（%r），保留原名继续启动" % (exc,))
+        return
     log_line("主文件夹归一改名：%s -> %s" % (install_dir, target))
     os._exit(0)
 
@@ -558,7 +562,7 @@ if (Test-Path -LiteralPath (Join-Path $Launch $ExeName)) {
 
 
 def maybe_relayout() -> None:
-    """两层套娃安装（LifeCalendar-*/人生日历/）启动时自动归位，永不返回。
+    """两层套娃安装（LifeCalendar-*/人生日历/）启动时自动归位。
 
     旧版更新器把新版本放进「人生日历」内层，外层是解压向导建的 LifeCalendar-* 文件夹；
     新版启动时把项目文件提升到外层、删掉内层，再从外层启动，保证更新后也只有一个主文件夹。
@@ -579,7 +583,11 @@ def maybe_relayout() -> None:
     work_root = Path(tempfile.gettempdir()) / "LifeCalendar-update"
     script = _relayout_script(
         os.getpid(), inner, outer, exe_path.name, CONFIG_DIR / "desktop.log")
-    run_updater_script(script, work_root)
+    try:
+        run_updater_script(script, work_root)
+    except Exception as exc:  # noqa: BLE001 归位失败不拦启动
+        log_line("套娃归位脚本启动失败（%r），保留现状继续启动" % (exc,))
+        return
     log_line("安装目录套娃（%s），归位到 %s" % (inner, outer))
     os._exit(0)
 

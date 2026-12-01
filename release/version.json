@@ -1,16 +1,16 @@
 {
-  "version": "1.2.6",
-  "notes": "主文件夹名不带版本号固定为「人生日历」，旧 LifeCalendar-* 目录自动归一；安装包解压一层直接项目文件，一键更新只保留一个主文件夹",
+  "version": "1.2.7",
+  "notes": "修复启动崩溃：更新临时目录被清理后启动归一/归位脚本报 update.ps1 不存在；脚本启动失败时兜底继续启动",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 16886816,
-    "sha256": "7283bb00b50097fc7ab654df68bcc9e8a55b37f92dd7abe2f68737117977ca52"
+    "size": 14241085,
+    "sha256": "9592b3293bbc07d5a9725c52401b5f0487d5bfd4f4bb024497a52e2640ee7316"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
     "size": 3390985,
-    "sha256": "061a38a174667e4a7dcb2945273ddf35f0de1494ff465db13ed32efc9d40df7f"
+    "sha256": "30304451325f185822615951de98726fbf2146e107c7a030ed12f70a3da40154"
   }
 }
