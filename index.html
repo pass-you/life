@@ -46,13 +46,12 @@
       </div>
     </header>
 
-    <div class="filebar">
-      <div class="file-status-wrap">
-        <p id="fileStatus" class="file-status" role="status" aria-live="polite">未连接文件 · 选择保存位置后自动同步</p>
-        <p id="cloudStatus" class="cloud-status" role="status" aria-live="polite" tabindex="0" hidden></p>
-      </div>
-      <input id="fileInput" type="file" accept=".md,.markdown,.txt,text/markdown" hidden>
+    <!-- 状态提示：平时隐藏，只在通知 / 同步异常时短暂浮现；完整状态在「设置」对应栏目 -->
+    <div id="statusToast" class="status-toast" hidden>
+      <p id="fileStatus" class="file-status" role="status" aria-live="polite"></p>
+      <p id="cloudStatus" class="cloud-status" role="status" aria-live="polite" tabindex="0" hidden></p>
     </div>
+    <input id="fileInput" type="file" accept=".md,.markdown,.txt,text/markdown" hidden>
 
     <!-- 应用内更新提醒：柔和的主题色卡片，仅壳内出现；点卡片弹出更新确认，右上角 × 忽略 -->
     <div id="updateBadge" class="update-badge" hidden>
@@ -88,6 +87,7 @@
   <script src="assets/vendor/vditor/dist/index.min.js"></script>
   <script src="assets/vendor/marked.min.js"></script>
   <script src="assets/vendor/purify.min.js"></script>
+  <script src="assets/vendor/lunar/lunar.js"></script>
   <script src="assets/native-bridge.js"></script>
   <script src="assets/github-sync.js"></script>
   <script src="assets/movie-source.js"></script>

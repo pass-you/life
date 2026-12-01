@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  // 日历范围跟随生日：出生年起共 100 年；未设置生日时沿用 2006–2105。
+  // 日历范围跟随生日：出生年起，算到刚好 100 岁的那一年；未设置生日时沿用 2006–2105。
   const DEFAULT_MIN_YEAR = 2006;
   const YEAR_SPAN = 100;
   const DEFAULT_COLOR = '#e26a8d';
@@ -14,7 +14,8 @@
     { name: '青瓷', color: '#4aa38c' },
     { name: '麦金', color: '#b4912f' }
   ];
-  const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
+  // 中国日历习惯：周日排在第一列。
+  const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
   const MOODS = ['很好', '不错', '一般', '有点累', '低落'];
   // 类型 / 地区 / 排序都是 TMDB 的官方口径，找电影直接按这些参数查全库。
   const MOVIE_GENRES = ['全部', '动作', '冒险', '动画', '喜剧', '犯罪', '纪录', '剧情',
@@ -533,6 +534,7 @@
   const todayHint = document.getElementById('todayHint');
   const fileStatus = document.getElementById('fileStatus');
   const cloudStatus = document.getElementById('cloudStatus');
+  const statusToast = document.getElementById('statusToast');
   const settingsBtn = document.getElementById('settingsBtn');
   const fileInput = document.getElementById('fileInput');
   const updateBadge = document.getElementById('updateBadge');
@@ -550,13 +552,13 @@
     return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
   }
 
-  // 周一为 0，周日为 6
+  // 周日为 0，周六为 6（中国日历周日开头）
   function firstWeekdayIndex(year, month) {
-    return (new Date(year, month - 1, 1).getDay() + 6) % 7;
+    return new Date(year, month - 1, 1).getDay();
   }
 
   function weekdayName(year, month, day) {
-    return WEEKDAYS[(new Date(year, month - 1, day).getDay() + 6) % 7];
+    return WEEKDAYS[new Date(year, month - 1, day).getDay()];
   }
 
   function shiftMonth(year, month, delta) {
@@ -578,6 +580,7 @@
   const state = {
     color: DEFAULT_COLOR,
     birthday: null, // { y, m, d }；null 表示尚未设置，沿用默认范围
+    birthdayType: 'solar', // 'solar' 阳历 | 'lunar' 阴历（农历月日）
     years: {},
     library: { wish: [], watched: [] }
   };
@@ -585,47 +588,107 @@
   /* ---------------- 生日与日历范围 ---------------- */
 
   function minYear() {
-    return state.birthday ? state.birthday.y : DEFAULT_MIN_YEAR;
+    const b = birthSolar();
+    return b ? b.y : DEFAULT_MIN_YEAR;
   }
 
   function maxYear() {
-    return minYear() + YEAR_SPAN - 1;
+    // 有生日时算到刚好 100 岁的那一年（含 100 岁生日）；无生日时保持整 100 年。
+    return state.birthday ? minYear() + YEAR_SPAN : minYear() + YEAR_SPAN - 1;
   }
 
-  function validBirthday(y, m, d) {
-    return Number.isInteger(y) && y >= 1900 && y <= 2200 &&
-      Number.isInteger(m) && m >= 1 && m <= 12 &&
-      Number.isInteger(d) && d >= 1 && d <= daysInMonth(y, m);
+  const LUNAR_MONTH_CN = ['正', '二', '三', '四', '五', '六', '七', '八', '九', '十', '冬', '腊'];
+  const LUNAR_DAY_CN = ['初一', '初二', '初三', '初四', '初五', '初六', '初七', '初八', '初九', '初十',
+    '十一', '十二', '十三', '十四', '十五', '十六', '十七', '十八', '十九', '二十',
+    '廿一', '廿二', '廿三', '廿四', '廿五', '廿六', '廿七', '廿八', '廿九', '三十'];
+
+  function lunarReady() {
+    return typeof window.Lunar === 'function' || typeof window.Lunar === 'object';
+  }
+
+  function lunarMonthDays(year, month) {
+    return window.LunarMonth.fromYm(year, month).getDayCount();
+  }
+
+  function validBirthday(y, m, d, type) {
+    if (!Number.isInteger(y) || y < 1900 || y > 2200 ||
+        !Number.isInteger(m) || m < 1 || m > 12 || !Number.isInteger(d) || d < 1) return false;
+    if ((type || state.birthdayType) === 'lunar' && lunarReady()) {
+      return d <= lunarMonthDays(y, m);
+    }
+    return d <= daysInMonth(y, m);
+  }
+
+  // 生日对应的阳历出生日期：阴历生日先换算成阳历，范围裁剪都以它为准。
+  // 腊月出生的阴历生日可能落在阳历次年年初，日历年从实际出生的阳历年开始。
+  let birthSolarCacheKey = '';
+  let birthSolarCacheVal = null;
+  function birthSolar() {
+    const b = state.birthday;
+    if (!b) return null;
+    const key = state.birthdayType + ':' + b.y + '-' + b.m + '-' + b.d;
+    if (key === birthSolarCacheKey) return birthSolarCacheVal;
+    let result = { y: b.y, m: b.m, d: b.d };
+    if (state.birthdayType === 'lunar' && lunarReady()) {
+      const s = window.Lunar.fromYmd(b.y, b.m, Math.min(b.d, lunarMonthDays(b.y, b.m))).getSolar();
+      result = { y: s.getYear(), m: s.getMonth(), d: s.getDay() };
+    }
+    birthSolarCacheKey = key;
+    birthSolarCacheVal = result;
+    return result;
   }
 
   // 出生年只开放生日当月及之后；其余年份整年开放。
   // 范围外但存有旧记录的年份同样开放（改生日不丢数据）。
   function monthAllowed(year, month) {
     if (month < 1 || month > 12 || !yearReachable(year)) return false;
-    return !state.birthday || year !== minYear() || month >= state.birthday.m;
+    const b = birthSolar();
+    return !b || year !== minYear() || month >= b.m;
   }
 
   function dayAllowed(year, month, day) {
     if (!monthAllowed(year, month)) return false;
     if (day < 1 || day > daysInMonth(year, month)) return false;
-    return !state.birthday || year !== minYear() || month > state.birthday.m ||
-      day >= state.birthday.d;
+    const b = birthSolar();
+    return !b || year !== minYear() || month > b.m || day >= b.d;
   }
 
   // 某一年生日当天的周岁；出生当年为 0，出生前的年份不显示年龄。
   function ageAt(year) {
-    if (!state.birthday || year < state.birthday.y) return null;
-    return year - state.birthday.y;
+    if (!state.birthday || year < minYear()) return null;
+    return year - minYear();
   }
 
-  // 2 月 29 日生日在平年落到 2 月 28 日，保证每年都有生日标记。
-  function birthdayDayIn(year) {
-    return state.birthday ? Math.min(state.birthday.d, daysInMonth(year, state.birthday.m)) : 0;
+  // 每个阳历年份的生日落点（阳历月日），按年缓存。
+  // 阳历生日：2/29 平年落 2/28；阴历生日：换算农历月日，三十不存在的年份落当月最后一天，
+  // 腊月出生可能落在阳历次年年初，取落在本阳历年内的那一次。
+  const birthdayInCache = new Map();
+  function birthdayIn(year) {
+    const b = state.birthday;
+    if (!b) return null;
+    const key = state.birthdayType + ':' + b.y + '-' + b.m + '-' + b.d + ':' + year;
+    if (birthdayInCache.has(key)) return birthdayInCache.get(key);
+    let result = null;
+    if (state.birthdayType === 'lunar' && lunarReady()) {
+      for (const ly of [year, year - 1]) {
+        const days = lunarMonthDays(ly, b.m);
+        const s = window.Lunar.fromYmd(ly, b.m, Math.min(b.d, days)).getSolar();
+        if (s.getYear() === year) {
+          result = { m: s.getMonth(), d: s.getDay() };
+          break;
+        }
+      }
+    } else {
+      result = { m: b.m, d: Math.min(b.d, daysInMonth(year, b.m)) };
+    }
+    birthdayInCache.set(key, result);
+    return result;
   }
 
   function isBirthdayDate(year, month, day) {
-    return !!state.birthday && year >= minYear() && year <= maxYear() &&
-      month === state.birthday.m && day === birthdayDayIn(year);
+    if (!state.birthday || year < minYear() || year > maxYear()) return false;
+    const b = birthdayIn(year);
+    return !!b && month === b.m && day === b.d;
   }
 
   // 范围内年份都可达；范围外但存有旧记录的年份也可达（改生日不丢数据）。
@@ -636,11 +699,56 @@
 
   function birthdayLabel() {
     const b = state.birthday;
-    return b ? b.y + ' 年 ' + b.m + ' 月 ' + b.d + ' 日' : '';
+    if (!b) return '';
+    if (state.birthdayType === 'lunar') {
+      return b.y + ' 年 农历' + LUNAR_MONTH_CN[b.m - 1] + '月' + LUNAR_DAY_CN[b.d - 1];
+    }
+    return b.y + ' 年 ' + b.m + ' 月 ' + b.d + ' 日';
   }
 
   function rangeLabel() {
-    return minYear() + ' 至 ' + maxYear() + '，共 ' + YEAR_SPAN + ' 年';
+    return state.birthday
+      ? minYear() + ' 至 ' + maxYear() + ' · 从出生到 100 岁'
+      : minYear() + ' 至 ' + maxYear() + '，共 ' + YEAR_SPAN + ' 年';
+  }
+
+  /* ---------------- 农历 / 节假日 ---------------- */
+
+  // 单个阳历日期的农历信息：月日、节日、节气、法定休班。
+  function lunarDayInfo(year, month, day) {
+    if (!lunarReady()) return null;
+    const solar = window.Solar.fromYmd(year, month, day);
+    const lunar = solar.getLunar();
+    const lunarMonth = lunar.getMonth();
+    const festivals = lunar.getFestivals();
+    const solarFestivals = solar.getFestivals();
+    const jieqi = lunar.getJieQi();
+    const holiday = window.HolidayUtil.getHoliday(solar.toYmd());
+    // 展示优先级：农历节日 > 公历节日 > 节气 > 农历月日（初一显示月名）。
+    let label;
+    let isSpecial = true;
+    if (festivals.length) {
+      label = festivals[0];
+    } else if (solarFestivals.length) {
+      label = solarFestivals[0];
+    } else if (jieqi) {
+      label = jieqi;
+    } else {
+      isSpecial = false;
+      label = lunar.getDay() === 1
+        ? (lunarMonth < 0 ? '闰' : '') + lunar.getMonthInChinese() + '月'
+        : lunar.getDayInChinese();
+    }
+    if (label.length > 4) label = label.slice(0, 4);
+    return {
+      label: label,
+      isSpecial: isSpecial,
+      monthCn: (lunarMonth < 0 ? '闰' : '') + lunar.getMonthInChinese() + '月',
+      dayCn: lunar.getDayInChinese(),
+      ganzhi: lunar.getYearInGanZhi(),
+      shengxiao: lunar.getYearShengXiao(),
+      work: holiday ? !!holiday.isWork() : null // true 调休上班 / false 法定休 / null 无安排
+    };
   }
 
   function yearNode(year, create) {
@@ -1452,31 +1560,52 @@
     }
   }
 
+  let fileBaseText = '';
   function refreshStatus() {
     const hasError = noticeIsError || (!noticeText && syncState === 'error');
     fileStatus.classList.toggle('is-error', hasError);
     fileStatus.classList.toggle('is-dirty', !hasError && dirty);
 
-    if (noticeText) {
-      fileStatus.textContent = noticeText;
-    } else if (!supportsFsa && !bridgeFile()) {
-      fileStatus.textContent = '当前浏览器不支持自动同步 · 请用「导出副本」保存';
+    if (!supportsFsa && !bridgeFile()) {
+      fileBaseText = '当前浏览器不支持自动同步 · 请用「导出副本」保存';
     } else if (fileHandle) {
       if (syncState === 'saving') {
-        fileStatus.textContent = '正在同步到 ' + fileName + '…';
+        fileBaseText = '正在同步到 ' + fileName + '…';
       } else if (syncState === 'error') {
-        fileStatus.textContent = '同步失败：' + syncError;
+        fileBaseText = '同步失败：' + syncError;
       } else {
-        fileStatus.textContent = fileName + (dirty ? ' · 待同步' : ' · 已同步');
+        fileBaseText = fileName + (dirty ? ' · 待同步' : ' · 已同步');
       }
     } else if (pendingHandle) {
-      fileStatus.textContent = '上次的 ' + pendingHandle.name + ' 待恢复 · 点击「恢复同步」';
+      fileBaseText = '上次的 ' + pendingHandle.name + ' 待恢复 · 点击「恢复同步」';
     } else {
-      fileStatus.textContent = dirty
+      fileBaseText = dirty
         ? '未连接文件 · 修改尚未保存，请选择保存位置'
         : '未连接文件 · 选择保存位置后自动同步';
     }
+    // 提示条显示瞬时通知；设置栏目始终显示文件本身的状态。
+    fileStatus.textContent = noticeText || fileBaseText;
     refreshCloudStatus();
+    updateStatusToast();
+  }
+
+  // 状态平时收进「设置」对应栏目；只有通知或异常时浮出提示条，普通通知几秒后自动收起。
+  let noticeTimer = 0;
+  function updateStatusToast() {
+    const cloudAlert = !!CLOUD.cfg && (CLOUD.status === 'conflict' || CLOUD.status === 'auth' ||
+      CLOUD.status === 'offline' || CLOUD.status === 'error');
+    const fileAlert = !!noticeText || syncState === 'error' ||
+      (!fileHandle && !bridgeFile() && dirty);
+    fileStatus.hidden = !fileAlert;
+    cloudStatus.hidden = !cloudAlert;
+    statusToast.hidden = !(fileAlert || cloudAlert);
+    clearTimeout(noticeTimer);
+    if (noticeText && !noticeIsError && syncState !== 'error' && !cloudAlert) {
+      noticeTimer = setTimeout(function () {
+        noticeText = '';
+        refreshStatus();
+      }, 4000);
+    }
   }
 
   function setNotice(message, isError) {
@@ -1585,9 +1714,10 @@
     const connected = !!CLOUD.cfg;
 
     if (!connected && CLOUD.status !== 'auth') {
-      cloudStatus.hidden = true;
       cloudStatus.textContent = '';
+      cloudStatus.className = 'cloud-status';
       refreshSettingsStatus();
+      updateStatusToast();
       return;
     }
     let text = '';
@@ -1608,12 +1738,12 @@
         ? ' · 已同步 · ' + cloudTimeLabel(CLOUD.lastSync)
         : ' · 已连接 · 尚未同步');
     }
-    cloudStatus.hidden = false;
     cloudStatus.textContent = text;
     cloudStatus.className = 'cloud-status' +
       (cloudIsError() ? ' is-error' : '') +
       (CLOUD.status === 'conflict' ? ' is-warn' : '');
     refreshSettingsStatus();
+    updateStatusToast();
   }
 
   function scheduleCloudPush() {
@@ -2142,14 +2272,13 @@
   function refreshSettingsStatus() {
     const fileEl = document.getElementById('settings-file-status');
     if (fileEl) {
-      fileEl.textContent = fileStatus.textContent;
+      fileEl.textContent = fileBaseText;
       fileEl.classList.toggle('is-error', fileStatus.classList.contains('is-error'));
     }
     const cloudEl = document.getElementById('settings-cloud-status');
     if (cloudEl) {
-      cloudEl.textContent = cloudStatus.hidden
-        ? '未连接 · 日历可写进你自己的 GitHub 私有仓库'
-        : cloudStatus.textContent;
+      cloudEl.textContent = cloudStatus.textContent ||
+        '未连接 · 日历可写进你自己的 GitHub 私有仓库';
       cloudEl.classList.toggle('is-error', cloudStatus.classList.contains('is-error'));
       cloudEl.classList.toggle('is-warn', cloudStatus.classList.contains('is-warn'));
     }
@@ -2160,7 +2289,8 @@
     const birthEl = document.getElementById('settings-birthday-status');
     if (birthEl) {
       birthEl.textContent = state.birthday
-        ? '生日 ' + birthdayLabel() + ' · 日历范围 ' + rangeLabel()
+        ? (state.birthdayType === 'lunar' ? '阴历生日 ' : '阳历生日 ') + birthdayLabel() +
+          ' · 日历范围 ' + rangeLabel()
         : '未设置 · 默认范围 ' + rangeLabel();
     }
     const updEl = document.getElementById('settings-update-status');
@@ -2229,7 +2359,7 @@
       '<button type="button" class="btn btn-sm" id="settings-birthday">' +
       (state.birthday ? '修改生日' : '设置生日') + '</button>' +
       '</div>' +
-      '<p class="settings-hint">日历从生日那天开始，共 100 年，并显示每年的生日与年龄；修改生日不会改动已写下的记录。</p>' +
+      '<p class="settings-hint">支持阳历 / 阴历生日，日历从生日那天开始，到 100 岁生日那年；每年的生日与年龄自动换算标注，修改生日不会改动已写下的记录。</p>' +
       '</section>' +
       '<section class="settings-section">' +
       '<h3>云端同步</h3>' +
@@ -2351,7 +2481,11 @@
     if (parsed.color) state.color = parsed.color;
     // 生日随文件走：文件里有就用文件的；没有则保留本机设置并补写进文件。
     if (parsed.birthday) {
-      state.birthday = parsed.birthday;
+      const type = parsed.birthdayType || 'solar';
+      if (validBirthday(parsed.birthday.y, parsed.birthday.m, parsed.birthday.d, type)) {
+        state.birthday = parsed.birthday;
+        state.birthdayType = type;
+      }
     } else if (state.birthday) {
       birthdayPending = true;
     }
@@ -2375,6 +2509,7 @@
     if (document.querySelector('.birthday-modal')) return;
     const now = new Date();
     const current = state.birthday || { y: now.getFullYear(), m: now.getMonth() + 1, d: now.getDate() };
+    let type = state.birthdayType;
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal settings-modal birthday-modal';
     overlay.setAttribute('role', 'dialog');
@@ -2385,21 +2520,21 @@
     for (let y = 2200; y >= 1900; y -= 1) {
       yearOptions += '<option value="' + y + '"' + (y === current.y ? ' selected' : '') + '>' + y + ' 年</option>';
     }
-    let monthOptions = '';
-    for (let m = 1; m <= 12; m += 1) {
-      monthOptions += '<option value="' + m + '"' + (m === current.m ? ' selected' : '') + '>' + m + ' 月</option>';
-    }
 
     overlay.innerHTML =
       '<div class="expense-sheet settings-sheet">' +
       '<div class="expense-head"><div>' +
       '<p class="eyebrow">人生日历</p>' +
       '<h2 id="birthday-title">' + (firstUse ? '你的生日是哪一天？' : '修改生日') + '</h2>' +
-      '<p class="sub">日历从生日那天开始，共 100 年；已写下的记录不会受影响</p>' +
+      '<p class="sub">日历从生日那天开始，到 100 岁生日那年；已写下的记录不会受影响</p>' +
       '</div><button type="button" class="expense-close" aria-label="关闭">×</button></div>' +
+      '<div class="birthday-type" role="group" aria-label="生日历法">' +
+      '<button type="button" class="btn btn-sm" data-btype="solar">阳历生日</button>' +
+      '<button type="button" class="btn btn-sm" data-btype="lunar">阴历生日</button>' +
+      '</div>' +
       '<div class="birthday-form">' +
       '<label>年<select id="birthday-year" aria-label="出生年份">' + yearOptions + '</select></label>' +
-      '<label>月<select id="birthday-month" aria-label="出生月份">' + monthOptions + '</select></label>' +
+      '<label>月<select id="birthday-month" aria-label="出生月份"></select></label>' +
       '<label>日<select id="birthday-day" aria-label="出生日期"></select></label>' +
       '</div>' +
       '<p class="settings-hint" id="birthday-range-hint"></p>' +
@@ -2415,21 +2550,80 @@
     const monthSel = overlay.querySelector('#birthday-month');
     const daySel = overlay.querySelector('#birthday-day');
     const hint = overlay.querySelector('#birthday-range-hint');
+    const typeButtons = overlay.querySelectorAll('[data-btype]');
+
+    function refreshMonths(keepMonth) {
+      let options = '';
+      for (let m = 1; m <= 12; m += 1) {
+        const label = type === 'lunar' ? LUNAR_MONTH_CN[m - 1] + '月' : m + ' 月';
+        options += '<option value="' + m + '"' + (m === keepMonth ? ' selected' : '') + '>' + label + '</option>';
+      }
+      monthSel.innerHTML = options;
+    }
 
     function refreshDays() {
       const y = Number(yearSel.value);
       const m = Number(monthSel.value);
-      const total = daysInMonth(y, m);
+      const lunar = type === 'lunar' && lunarReady();
+      const total = lunar ? lunarMonthDays(y, m) : daysInMonth(y, m);
       const keep = Math.min(Number(daySel.value) || current.d, total);
       let options = '';
       for (let d = 1; d <= total; d += 1) {
-        options += '<option value="' + d + '"' + (d === keep ? ' selected' : '') + '>' + d + ' 日</option>';
+        const label = lunar ? LUNAR_DAY_CN[d - 1] : d + ' 日';
+        options += '<option value="' + d + '"' + (d === keep ? ' selected' : '') + '>' + label + '</option>';
       }
       daySel.innerHTML = options;
-      hint.textContent = '日历范围：' + y + ' 年 ' + m + ' 月 ' + Number(daySel.value) + ' 日 至 ' + (y + YEAR_SPAN - 1) + ' 年';
+      // 范围提示统一换算成阳历：阴历腊月生日可能落在阳历次年。
+      const d = Number(daySel.value);
+      let sy = y, sm = m, sd = d;
+      if (lunar) {
+        const s = window.Lunar.fromYmd(y, m, d).getSolar();
+        sy = s.getYear(); sm = s.getMonth(); sd = s.getDay();
+      }
+      hint.textContent = (lunar ? '阳历 ' + sy + ' 年 ' + sm + ' 月 ' + sd + ' 日 · ' : '') +
+        '日历范围：' + sy + ' 至 ' + (sy + YEAR_SPAN) + ' 年（到 100 岁生日）';
     }
+
+    function applyType(next) {
+      if (next === type) return;
+      // 切换历法时换算同一天，生日不变，只换记法。
+      const y = Number(yearSel.value);
+      const m = Number(monthSel.value);
+      const d = Math.min(Number(daySel.value) || 1,
+        type === 'lunar' && lunarReady() ? lunarMonthDays(y, m) : daysInMonth(y, m));
+      if (type && lunarReady()) {
+        if (next === 'lunar') {
+          const l = window.Solar.fromYmd(y, m, d).getLunar();
+          yearSel.value = String(l.getYear());
+          type = next;
+          refreshMonths(Math.abs(l.getMonth()));
+          daySel.innerHTML = '<option value="' + l.getDay() + '"></option>';
+        } else {
+          const s = window.Lunar.fromYmd(y, m, d).getSolar();
+          yearSel.value = String(s.getYear());
+          type = next;
+          refreshMonths(s.getMonth());
+          daySel.innerHTML = '<option value="' + s.getDay() + '"></option>';
+        }
+      } else {
+        type = next;
+        refreshMonths(m);
+      }
+      typeButtons.forEach(function (btn) {
+        const active = btn.getAttribute('data-btype') === type;
+        btn.classList.toggle('btn-primary', active);
+        btn.setAttribute('aria-pressed', String(active));
+      });
+      refreshDays();
+    }
+
+    typeButtons.forEach(function (btn) {
+      btn.addEventListener('click', function () { applyType(btn.getAttribute('data-btype')); });
+    });
+    refreshMonths(current.m);
     daySel.innerHTML = '<option value="' + current.d + '">' + current.d + '</option>';
-    refreshDays();
+    type = '';
+    applyType(state.birthdayType);
     yearSel.addEventListener('change', refreshDays);
     monthSel.addEventListener('change', refreshDays);
     daySel.addEventListener('change', refreshDays);
@@ -2457,17 +2651,18 @@
       const y = Number(yearSel.value);
       const m = Number(monthSel.value);
       const d = Number(daySel.value);
-      if (!validBirthday(y, m, d)) return;
+      if (!validBirthday(y, m, d, type)) return;
       const changed = !state.birthday || state.birthday.y !== y ||
-        state.birthday.m !== m || state.birthday.d !== d;
+        state.birthday.m !== m || state.birthday.d !== d || state.birthdayType !== type;
       state.birthday = { y: y, m: m, d: d };
+      state.birthdayType = type;
       close();
       if (changed) {
         // 只调整范围与展示，state.years 里的记录原样保留。
         markDirty();
         currentKey = '';
         render();
-        setNotice('生日已设为 ' + birthdayLabel() + ' · 日历范围 ' + rangeLabel(), false);
+        setNotice('生日已更新', false);
       }
     });
     yearSel.focus();
@@ -3113,7 +3308,7 @@
       const prev = shiftMonth(year, month, -1);
       if (!prev) {
         return '<aside class="review"><div class="review-head"><h3>没有更早的月份</h3></div>' +
-          '<p class="review-empty">' + minYear() + ' 年 ' + (state.birthday ? state.birthday.m : 1) +
+          '<p class="review-empty">' + minYear() + ' 年 ' + (birthSolar() ? birthSolar().m : 1) +
           ' 月是最早的一个月。</p></aside>';
       }
       const text = (monthPlanOf(prev.y, prev.m) || '').trim();
@@ -3254,9 +3449,7 @@
     app.innerHTML = '<section class="view">' +
       '<div class="home-head">' +
       '<div><p class="eyebrow">LIFE CALENDAR</p><h1>选择一年</h1>' +
-      '<p class="sub">' + rangeLabel() +
-      (state.birthday ? ' · 生日 ' + state.birthday.m + ' 月 ' + state.birthday.d + ' 日' : ' · 从任意一天开始记录') +
-      '</p></div>' +
+      '<p class="sub">' + rangeLabel() + '</p></div>' +
       '<a class="btn" href="' + todayHref + '">回到今天</a>' +
       '</div>' +
       '<div class="year-groups">' + sections + '</div>' +
@@ -3289,7 +3482,7 @@
       const has = monthHasContent(node);
       const isNow = today.getFullYear() === year && today.getMonth() + 1 === month;
       const allowed = monthAllowed(year, month);
-      const isBirthMonth = !!state.birthday && year === minYear() && month === state.birthday.m;
+      const isBirthMonth = !!birthSolar() && year === minYear() && month === birthSolar().m;
       if (!allowed && !has) {
         // 出生前的月份不可进入，也不展示为可选。
         months += '<span class="month-cell is-before-birth" aria-hidden="true">' +
@@ -3308,13 +3501,11 @@
 
     app.innerHTML = '<section class="view">' +
       '<header class="chapter"><div>' +
-      '<p class="eyebrow">年度</p>' +
       '<h1 class="display">' + year + '<span class="unit">年</span></h1>' +
       '<p class="sub">' + (leap ? '闰年' : '平年') + ' · ' + (leap ? 366 : 365) +
       ' 天 · 已记录 ' + recorded + ' 天' +
       (ageAt(year) !== null
-        ? ' · ' + (ageAt(year) === 0 ? '出生年 · 🎂 ' + state.birthday.m + ' 月 ' + birthdayDayIn(year) + ' 日'
-          : ageAt(year) + ' 岁 · 🎂 ' + state.birthday.m + ' 月 ' + birthdayDayIn(year) + ' 日生日')
+        ? ' · ' + (ageAt(year) === 0 ? '出生年' : ageAt(year) + ' 岁')
         : '') + '</p></div>' +
       '<div class="chapter-actions">' +
       '<a class="btn" href="#/years">全部年份</a>' +
@@ -3563,7 +3754,6 @@
       }
       if (weatherItem) {
         meta += '<span class="day-weather" title="天气：' + esc(weather) + '">' +
-          '<span class="day-weather-label">天气</span>' +
           weatherIcon(weatherItem.icon) + '</span>';
       }
       const has = hasDayContent(node);
@@ -3571,8 +3761,14 @@
         today.getDate() === day;
       const isBirth = isBirthdayDate(year, month, day);
       const weekday = weekdayName(year, month, day);
+      const lunar = lunarDayInfo(year, month, day);
       const moodText = mood ? '，心情' + mood : '';
       const weatherText = weather ? '，天气' + weather : '';
+      const lunarText = lunar ? '，农历' + lunar.monthCn + lunar.dayCn +
+        (lunar.isSpecial ? '，' + lunar.label : '') : '';
+      // 法定休 / 调休班角标：只在国务院安排覆盖到的年份出现。
+      const restTag = lunar && lunar.work === false ? '<span class="day-rest">休</span>'
+        : lunar && lunar.work === true ? '<span class="day-work">班</span>' : '';
 
       if (!dayAllowed(year, month, day) && !has) {
         // 出生前的日子不可选；若旧记录落在范围外仍保留入口，数据不丢。
@@ -3585,8 +3781,13 @@
         (isToday ? ' is-today' : '') + (isBirth ? ' is-birthday' : '') +
         '" href="#/' + year + '/' + month + '/' + day + '"' +
         ' aria-label="' + year + ' 年 ' + month + ' 月 ' + day + ' 日，星期' + weekday +
-        (isBirth ? '，生日' : '') + moodText + weatherText + (has ? '，有记录' : '') + '">' +
-        '<span class="day-num">' + day + (isBirth ? '<span class="birth-cake" aria-hidden="true">🎂</span>' : '') + '</span>' +
+        lunarText + (isBirth ? '，生日' : '') + moodText + weatherText + (has ? '，有记录' : '') + '">' +
+        '<span class="day-top">' +
+        '<span class="day-num">' + day + '</span>' + restTag +
+        (isBirth ? '<span class="birth-cake" aria-hidden="true">🎂</span>' : '') +
+        '</span>' +
+        (lunar ? '<span class="day-lunar' + (lunar.isSpecial ? ' is-festival' : '') + '">' +
+          esc(lunar.label) + '</span>' : '') +
         (meta ? '<span class="day-meta-mini">' + meta + '</span>' : '') +
         '</a>';
     }
@@ -3595,10 +3796,7 @@
       '<header class="chapter"><div>' +
       '<p class="eyebrow">' + year + ' 年</p>' +
       '<h1 class="display">' + month + '<span class="unit">月</span></h1>' +
-      '<p class="sub">' + total + ' 天 · 已记录 ' + recorded + ' 天' +
-      (state.birthday && month === state.birthday.m && year >= minYear() && year <= maxYear()
-        ? ' · 🎂 ' + birthdayDayIn(year) + ' 日' + (year === minYear() ? '出生' : ageAt(year) + ' 岁生日')
-        : '') + '</p></div>' +
+      '<p class="sub">' + total + ' 天 · 已记录 ' + recorded + ' 天</p></div>' +
       '<div class="chapter-actions">' +
       '<a class="btn" href="#/' + year + '">本年</a>' +
       watchedEntryMarkup('month', year, month) +
@@ -3654,6 +3852,7 @@
     const weather = node ? node.weather : '';
     const expenseTotal = node ? dayExpenseCents(node) : 0;
     const movies = libraryCounts();
+    const lunarInfo = lunarDayInfo(year, month, day);
 
     const moodButtons = MOODS.map(function (item) {
       const active = mood === item;
@@ -3673,9 +3872,10 @@
       '<p class="eyebrow">' + year + ' 年 ' + month + ' 月</p>' +
       '<h1 class="display">' + day + '<span class="unit">日</span></h1>' +
       '<p class="sub">星期' + weekdayName(year, month, day) + (isToday ? ' · 今天' : '') +
-      (isBirthdayDate(year, month, day)
-        ? ' · 🎂 ' + (year === minYear() ? '出生的日子' : ageAt(year) + ' 岁生日')
-        : '') + '</p></div>' +
+      (lunarInfo ? ' · 农历' + lunarInfo.monthCn + lunarInfo.dayCn +
+        (lunarInfo.isSpecial ? ' · ' + lunarInfo.label : '') : '') +
+      (isBirthdayDate(year, month, day) ? ' · 🎂 生日' : '') +
+      '</p></div>' +
       '<div class="chapter-actions">' +
       '<a class="btn" href="#/' + year + '/' + month + '">本月</a>' +
       '<button type="button" class="expense-entry film-entry' +
@@ -5738,13 +5938,14 @@
       '',
       '> 此文件由「人生日历」生成，可直接导入网站恢复记录。',
       '',
-      '- 格式版本：13',
+      '- 格式版本：14',
       '- 导出时间：' + nowStamp(),
       '- 主题色：' + state.color
     ];
     // 生日决定日历范围（出生年起 100 年），随文件走：换设备导入即恢复。
     if (state.birthday) {
       parts.push('- 生日：' + state.birthday.y + '-' + pad2(state.birthday.m) + '-' + pad2(state.birthday.d));
+      parts.push('- 生日历法：' + (state.birthdayType === 'lunar' ? '阴历' : '阳历'));
     }
 
     // TMDB Key 跟着日历文件走，换浏览器导入同一个 MD 就不用重填。
@@ -5843,6 +6044,7 @@
     state.library = { wish: [], watched: [] };
     let color = null;
     let birthday = null;
+    let birthdayType = null;
     let tmdbKey = null;
     let github = null;
     let year = null;
@@ -5947,9 +6149,11 @@
           match = /^-\s*主题色：\s*(#[0-9a-fA-F]{6})\s*$/.exec(line);
           if (match) color = match[1].toLowerCase();
           match = /^-\s*生日：\s*(\d{4})-(\d{1,2})-(\d{1,2})\s*$/.exec(line);
-          if (match && validBirthday(Number(match[1]), Number(match[2]), Number(match[3]))) {
+          if (match) {
             birthday = { y: Number(match[1]), m: Number(match[2]), d: Number(match[3]) };
           }
+          match = /^-\s*生日历法：\s*(阳历|阴历)\s*$/.exec(line);
+          if (match) birthdayType = match[1] === '阴历' ? 'lunar' : 'solar';
           match = /^-\s*TMDB\s*Key：\s*([A-Za-z0-9._-]{8,100})\s*$/i.exec(line);
           if (match) tmdbKey = match[1];
           if (!github) github = { full: '', branch: '', path: '', token: '' };
@@ -6156,6 +6360,7 @@
       years: years,
       color: color,
       birthday: birthday,
+      birthdayType: birthdayType,
       tmdbKey: tmdbKey,
       github: github && github.token && github.full ? github : null,
       warnings: warnings,
@@ -6289,8 +6494,9 @@
 
   function todayRoute() {
     const now = new Date();
-    if (state.birthday && now.getFullYear() < minYear()) {
-      return { level: 'day', y: minYear(), m: state.birthday.m, d: state.birthday.d };
+    const birth = birthSolar();
+    if (birth && now.getFullYear() < minYear()) {
+      return { level: 'day', y: minYear(), m: birth.m, d: birth.d };
     }
     const year = Math.min(maxYear(), Math.max(minYear(), now.getFullYear()));
     return { level: 'day', y: year, m: now.getMonth() + 1, d: now.getDate() };
@@ -6314,15 +6520,16 @@
     if (parts.length === 1) return { level: 'year', y: year };
     let month = Math.min(12, Math.max(1, parts[1]));
     // 出生年只开放生日当月及之后；范围外但已有记录的月份仍可进入。
-    if (state.birthday && year === minYear() && month < state.birthday.m &&
+    const birth = birthSolar();
+    if (birth && year === minYear() && month < birth.m &&
         !monthHasContent(monthNode(year, month))) {
-      month = state.birthday.m;
+      month = birth.m;
     }
     if (parts.length === 2) return { level: 'month', y: year, m: month };
     let day = Math.min(daysInMonth(year, month), Math.max(1, parts[2]));
-    if (state.birthday && year === minYear() && month === state.birthday.m &&
-        day < state.birthday.d && !hasDayContent(dayNode(year, month, day))) {
-      day = state.birthday.d;
+    if (birth && year === minYear() && month === birth.m &&
+        day < birth.d && !hasDayContent(dayNode(year, month, day))) {
+      day = birth.d;
     }
     return { level: 'day', y: year, m: month, d: day };
   }

@@ -255,17 +255,35 @@ input:focus-visible {
   transform: rotate(30deg);
 }
 
-/* ---------- 同步状态栏 ---------- */
+/* ---------- 状态提示（浮动 toast，平时隐藏） ---------- */
 
-.filebar {
-  max-width: 1120px;
-  margin: 6px auto 0;
-  padding: 0 24px;
+.status-toast {
+  position: fixed;
+  top: calc(14px + env(safe-area-inset-top, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1200;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 4px;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 10px 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  animation: status-toast-in 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes status-toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
 }
 
 .file-status {
@@ -1201,6 +1219,13 @@ textarea:focus {
   opacity: 0.38;
 }
 
+.day-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
 .day-num {
   font-family: var(--font-serif);
   font-size: 19px;
@@ -1213,11 +1238,43 @@ textarea:focus {
   font-weight: 600;
 }
 
+.day-rest,
+.day-work {
+  margin-left: auto;
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 3px;
+  border-radius: 4px;
+}
+
+.day-rest {
+  color: #3f8a5a;
+  background: rgba(90, 168, 118, 0.14);
+}
+
+.day-work {
+  color: #9a6a2e;
+  background: rgba(201, 134, 63, 0.14);
+}
+
+.day-lunar {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.day-lunar.is-festival {
+  color: var(--accent-ink);
+}
+
 .day-meta-mini {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
+  align-items: center;
+  gap: 6px;
   margin-top: auto;
   min-width: 0;
   max-width: 100%;
@@ -1239,13 +1296,6 @@ textarea:focus {
   flex-wrap: wrap;
   gap: 4px;
   color: var(--muted);
-}
-
-.day-weather-label {
-  font-size: 11px;
-  line-height: 1.2;
-  color: var(--muted);
-  white-space: nowrap;
 }
 
 .day-cell:hover .day-weather {
@@ -1278,9 +1328,15 @@ textarea:focus {
 }
 
 .birth-cake {
-  margin-left: 4px;
-  font-size: 13px;
-  vertical-align: 2px;
+  margin-left: auto;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.birthday-type {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 12px;
 }
 
 /* ---------- 日页面 ---------- */
@@ -1371,7 +1427,6 @@ textarea:focus {
 }
 
 .topbar,
-.filebar,
 main,
 .footer {
   position: relative;
@@ -2586,11 +2641,10 @@ body.modal-open {
     height: 24px;
   }
 
-  /* 状态栏：手机上字号收小 */
-  .filebar {
-    margin-top: 4px;
-    padding: 0 16px;
-    gap: 6px;
+  /* 状态提示：手机上字号收小 */
+  .status-toast {
+    padding: 8px 12px;
+    max-width: calc(100vw - 24px);
   }
 
   .file-status {
@@ -2765,7 +2819,7 @@ body.modal-open {
 
   .day-cell {
     gap: 3px;
-    min-height: 78px;
+    min-height: 84px;
     padding: 7px 6px;
     border-radius: 9px;
   }
@@ -2774,17 +2828,23 @@ body.modal-open {
     font-size: 17px;
   }
 
+  .day-lunar {
+    font-size: 10px;
+  }
+
+  .day-rest,
+  .day-work {
+    font-size: 9px;
+    padding: 1px 2px;
+  }
+
   .day-mood {
     font-size: 10.5px;
   }
 
-  .day-weather-label {
-    font-size: 10px;
-  }
-
   .day-weather svg {
-    width: 16px;
-    height: 16px;
+    width: 14px;
+    height: 14px;
   }
 
   /* 圆形入口与文字按钮同高 38px，视觉与触控都对齐 */
@@ -2817,8 +2877,12 @@ body.modal-open {
   }
 
   .day-cell {
-    min-height: 72px;
+    min-height: 76px;
     padding: 6px 5px;
+  }
+
+  .day-lunar {
+    font-size: 9.5px;
   }
 }
 
@@ -4421,14 +4485,6 @@ body.modal-open {
 
 /* ---------- 云端同步 ---------- */
 
-.file-status-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
 .cloud-status {
   display: flex;
   align-items: center;
@@ -4716,7 +4772,4 @@ body.modal-open {
     grid-template-columns: 1fr;
   }
 
-  .file-status-wrap {
-    flex-basis: 100%;
-  }
 }
