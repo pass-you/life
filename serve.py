@@ -276,7 +276,8 @@ class Handler(BaseHTTPRequestHandler):
         if not target.is_file():
             self.send_json(404, {"error": "not found"}, head_only)
             return
-        content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        content_type = IMAGE_MIME.get(target.suffix.lower()) or \
+            mimetypes.guess_type(str(target))[0] or "application/octet-stream"
         if content_type.startswith("text/") or content_type in ("application/javascript", "image/svg+xml"):
             if "charset" not in content_type:
                 content_type += "; charset=utf-8"

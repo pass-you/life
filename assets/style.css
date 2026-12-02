@@ -897,7 +897,7 @@ textarea:focus {
   background: rgba(255, 255, 255, 0.26);
 }
 
-/* 图片尺寸调节浮条：编辑器内点击图片后出现 */
+/* 图片尺寸调节浮条：编辑器内悬停图片即出现 */
 .img-size-bar {
   position: fixed;
   z-index: 1100;

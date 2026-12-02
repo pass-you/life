@@ -3583,7 +3583,15 @@
 
   // 插入时压缩：最长边 1600px、WebP 质量 0.8；动图（GIF / 动画 WebP / APNG）与
   // SVG 原样保留，压缩结果不比原图小也保留原图。小图（≤64KB）不动，保住截图文字清晰度。
+  const compressedBlobs = new WeakMap();
   async function compressImageBlob(blob) {
+    if (compressedBlobs.has(blob)) return blob;
+    const out = await compressImageBlobImpl(blob);
+    compressedBlobs.set(blob, true);
+    compressedBlobs.set(out, true);
+    return out;
+  }
+  async function compressImageBlobImpl(blob) {
     const type = (blob.type || '').toLowerCase();
     if (/^image\/(gif|svg\+xml|avif)$/.test(type) || blob.size <= 64 * 1024) return blob;
     const head = new Uint8Array(await blob.slice(0, 1024).arrayBuffer());
@@ -3849,7 +3857,12 @@
           if (type.indexOf('image/') === 0 || ASSET_REF_PATH_RE.test(ref)) {
             const blob = await resp.blob();
             if (blob.size <= ASSET_MAX_BYTES) {
-              return { bytes: new Uint8Array(await blob.arrayBuffer()), mime: type.split(';')[0] || blob.type };
+              const headerMime = type.split(';')[0];
+              return {
+                bytes: new Uint8Array(await blob.arrayBuffer()),
+                mime: headerMime.indexOf('image/') === 0 ? headerMime
+                  : (blob.type.indexOf('image/') === 0 ? blob.type : mimeForAssetRef(ref))
+              };
             }
           }
         }
@@ -4009,7 +4022,7 @@
 
   // 新图入库（粘贴 / 本机绝对路径 / 大内嵌图）：压缩 + 哈希去重后外置成附件引用；
   // 没有可写通道时回退压缩内嵌，图片数据绝不丢。只改 marker 源码，显示走 blob 短地址。
-  function persistEditorImage(img, src, notify, pasteQueue) {
+  function persistEditorImage(img, src, notify) {
     if (img.dataset.persistHandled) return;
     const isAbs = !!localAbsImagePath(src);
     const isData = /^data:image\//i.test(src);
@@ -4032,18 +4045,8 @@
         if (!resp.ok) throw new Error('blob 失效');
         return await resp.blob();
       } catch (err) {
-        // 跨文档失效的 blob 用同次粘贴携带的位图文件兜底；
-        // 位图转 data URI 是异步的，短暂等待队列就绪，避免位图在手仍误报失效。
-        let queued = pasteQueue && pasteQueue.length ? pasteQueue.shift() : null;
-        if (!queued && pasteQueue) {
-          for (let i = 0; i < 15 && !queued; i += 1) {
-            await new Promise(function (resolve) { setTimeout(resolve, 100); });
-            if (pasteQueue.length) queued = pasteQueue.shift();
-          }
-        }
-        if (!queued) return null;
-        const bytes = dataUrlToBytes(queued);
-        return bytes ? new Blob([bytes], { type: dataUrlMime(queued) }) : null;
+        // 跨文档失效的 blob 已在粘贴接管时用同次位图文件顶替；这里读不到即真失效。
+        return null;
       }
     })();
     ready.then(async function (blob) {
@@ -4076,9 +4079,8 @@
     });
   }
 
-  // 粘贴富文本带来的 blob: 图片：会话内能读就转成 data URI 写回源码（持久化）；
-  // 跨文档失效的 blob 用同次粘贴携带的位图文件兜底。
-  function upgradeEditorImages(pre, pasteQueue, notify, folding) {
+  // 粘贴富文本带来的 blob: 图片：会话内能读就转成 data URI 写回源码（持久化）。
+  function upgradeEditorImages(pre, notify, folding) {
     if (folding) folding.fold(pre);
     // 内嵌/粘贴回写 marker 后先折叠再取值，避免 MB 级文本进 getValue 重解析。
     const notifyFolded = function () {
@@ -4121,7 +4123,7 @@
       watchImage(img);
       if (src.indexOf('blob:') === 0 && blobUriCache.has(src)) return;
       upgradeImageSrc(img, src);
-      persistEditorImage(img, src, notifyFolded, pasteQueue);
+      persistEditorImage(img, src, notifyFolded);
     });
     // 行内 HTML <img>：IR 只展示源码，这里补一张真实渲染图（不动源码文本）。
     pre.querySelectorAll('[data-type="html-inline"], [data-type="html-block"]').forEach(function (node) {
@@ -4291,12 +4293,22 @@
     });
   }
 
-  /* ---- 尺寸调节浮条（仅编辑器内，点击图片后出现） ---- */
+  /* ---- 尺寸调节浮条（仅编辑器内，悬停图片即出现） ---- */
   let imageSizeBar = null;
+  let sizeBarCloseTimer = 0;
+  function cancelSizeBarClose() {
+    clearTimeout(sizeBarCloseTimer);
+    sizeBarCloseTimer = 0;
+  }
+  function scheduleSizeBarClose() {
+    cancelSizeBarClose();
+    sizeBarCloseTimer = setTimeout(closeImageSizeBar, 180);
+  }
   function onSizeBarDocClick(event) {
     if (imageSizeBar && !imageSizeBar.contains(event.target)) closeImageSizeBar();
   }
   function closeImageSizeBar() {
+    cancelSizeBarClose();
     if (!imageSizeBar) return;
     imageSizeBar.remove();
     imageSizeBar = null;
@@ -4323,6 +4335,9 @@
       '<output>' + current + '%</output>';
     document.body.appendChild(bar);
     imageSizeBar = bar;
+    bar.__forImg = img;
+    bar.addEventListener('mouseenter', cancelSizeBarClose);
+    bar.addEventListener('mouseleave', scheduleSizeBarClose);
     const rect = img.getBoundingClientRect();
     const barRect = bar.getBoundingClientRect();
     let top = rect.bottom + 8;
@@ -4359,10 +4374,40 @@
     }, 0);
   }
 
+  /* ---- 粘贴/拖入图片自动比例 ----
+   * 新图默认显示宽度约 480px：比这宽的大图按编辑器宽度折算成 w=NN%，
+   * 小图保持原始尺寸。比例以 Markdown title 语法随源码保存。 */
+  const PASTE_IMG_TARGET_PX = 480;
+  function autoSizeTitle(width, containerWidth) {
+    if (!width || !containerWidth || width <= PASTE_IMG_TARGET_PX) return '';
+    let pct = Math.round(PASTE_IMG_TARGET_PX / containerWidth * 100 / 5) * 5;
+    pct = Math.max(10, Math.min(100, pct));
+    return pct >= 100 ? '' : ' "w=' + pct + '%"';
+  }
+  async function imageNaturalWidth(blob) {
+    if (!blob) return 0;
+    try {
+      if (typeof createImageBitmap === 'function') {
+        const bmp = await createImageBitmap(blob);
+        const width = bmp.width;
+        bmp.close();
+        return width;
+      }
+    } catch (err) { /* 落到 Image 解码 */ }
+    return await new Promise(function (resolve) {
+      const url = URL.createObjectURL(blob);
+      const image = new Image();
+      image.onload = function () { URL.revokeObjectURL(url); resolve(image.naturalWidth); };
+      image.onerror = function () { URL.revokeObjectURL(url); resolve(0); };
+      image.src = url;
+    });
+  }
+
   let vditorInstances = [];
   let vditorFields = [];
 
   function destroyVditorEditors() {
+    closeImageSizeBar();
     vditorInstances.forEach(function (editor) {
       if (editor.__imgObserver) {
         try { editor.__imgObserver.disconnect(); } catch (err) { /* 忽略 */ }
@@ -4420,7 +4465,6 @@
     let ready = false;
     // spin 渲染是异步的：input 后稍等再补图片显示，避免每次都全量扫。
     let upgradeTimer = 0;
-    const pasteQueue = [];
     const folding = createImageFolding();
     function currentMarkdown() {
       let value;
@@ -4434,7 +4478,7 @@
         if (!pre) return;
         // 图片内嵌改写源码后直接取值写回：不派发 input 事件，
         // 编辑器无焦点/无选区时 Vditor 的事件处理会 getRangeAt 抛错。
-        upgradeEditorImages(pre, pasteQueue, function () {
+        upgradeEditorImages(pre, function () {
           if (!ready) return;
           const value = currentMarkdown();
           if (value === null) return;
@@ -4475,47 +4519,168 @@
           scheduleImageUpgrade();
         }
       });
-      // 粘贴的位图文件先转 data URI 排队：blob 失效的富文本 img 用它兜底。
-      host.addEventListener('paste', function (event) {
-        const items = event.clipboardData && event.clipboardData.items;
-        if (!items) return;
-        Array.prototype.forEach.call(items, function (item) {
-          if (item.kind !== 'file' || item.type.indexOf('image/') !== 0) return;
-          const file = item.getAsFile();
-          if (!file) return;
-          blobToDataUrl(file).then(function (dataUrl) {
-            pasteQueue.push(dataUrl);
-            // 队列只服务当前这次粘贴；压缩+写盘可能较慢，30 秒后清掉防止陈旧图顶替。
-            setTimeout(function () {
-              const i = pasteQueue.indexOf(dataUrl);
-              if (i >= 0) pasteQueue.splice(i, 1);
-            }, 30000);
-          }).catch(function () { /* 忽略 */ });
-        });
+      /* 粘贴/拖入图片一律在捕获阶段接管：Vditor 原生粘贴会把整段 MB 级
+       * base64 execCommand 进 contenteditable 再同步 spin，大图直接卡死页面。
+       * 这里先换成会话 blob 短地址（真实 data URI 只留在折叠缓存，取值时还原），
+       * 插入后走正常的压缩 + 外置入库链路。 */
+      function editorContainerWidth() {
+        const pre = host.querySelector('.vditor-ir .vditor-reset');
+        return (pre ? pre.clientWidth : host.clientWidth) || 600;
+      }
+      function insertMarkdownAtCaret(md) {
+        try {
+          editor.insertMD(md);
+        } catch (err) {
+          // 无选区时追加到末尾，内容绝不丢。
+          const value = currentMarkdown() || '';
+          editor.setValue((value ? value.replace(/\n+$/, '') + '\n\n' : '') + md);
+        }
+        if (!ready) return;
+        const value = currentMarkdown();
+        if (value === null) return;
+        setValue(value);
+        markDirty();
         scheduleImageUpgrade();
+      }
+      async function imageMarkdown(token, containerWidth) {
+        const width = await imageNaturalWidth(token.blob);
+        return '![粘贴图片](' + token.url + autoSizeTitle(width, containerWidth) + ')';
+      }
+      async function handleImagePaste(files, html, plain) {
+        const tokens = [];
+        for (let i = 0; i < files.length; i += 1) {
+          try {
+            const dataUrl = await blobToDataUrl(files[i]);
+            tokens.push({ blob: files[i], url: dataUriToBlobUrl(dataUrl) || dataUrl });
+          } catch (err) { /* 忽略读不出的文件 */ }
+        }
+        const containerWidth = editorContainerWidth();
+        let md = '';
+        if (html) {
+          const box = document.createElement('div');
+          box.innerHTML = html;
+          // 剪贴板 HTML 不可信：去掉脚本类节点与内联事件，防 onerror 之类在解析时执行。
+          box.querySelectorAll('script,style,iframe,object,embed,link,meta').forEach(function (n) { n.remove(); });
+          box.querySelectorAll('*').forEach(function (el) {
+            Array.prototype.slice.call(el.attributes).forEach(function (attr) {
+              if (/^on/i.test(attr.name)) el.removeAttribute(attr.name);
+            });
+          });
+          // 飞书等把图片写成 [无法显示](data:image/…) 链接：先修回 <img>。
+          box.querySelectorAll('a[href^="data:image/"]').forEach(function (a) {
+            const img = document.createElement('img');
+            img.alt = a.textContent || '';
+            img.src = a.getAttribute('href');
+            a.replaceWith(img);
+          });
+          let next = 0;
+          const imgs = Array.prototype.slice.call(box.querySelectorAll('img'));
+          for (let i = 0; i < imgs.length; i += 1) {
+            const img = imgs[i];
+            const src = img.getAttribute('src') || '';
+            let token = null;
+            if (/^data:image\//i.test(src)) {
+              token = { blob: null, url: dataUriToBlobUrl(src) || src, dataUrl: src };
+            } else if ((src.indexOf('blob:') === 0 && !blobUriCache.has(src)) ||
+                       /^file:\/\//i.test(src)) {
+              // 跨文档失效的 blob / 本机 file:// 地址：用同次粘贴携带的位图文件顶替。
+              token = tokens[next] || null;
+              next += 1;
+              if (!token) continue;
+            }
+            if (token) img.setAttribute('src', token.url);
+            if (token && !img.getAttribute('title')) {
+              let blob = token.blob;
+              if (!blob && token.dataUrl) {
+                const bytes = dataUrlToBytes(token.dataUrl);
+                if (bytes) blob = new Blob([bytes], { type: dataUrlMime(token.dataUrl) });
+              }
+              const title = autoSizeTitle(await imageNaturalWidth(blob), containerWidth);
+              // HTML title 属性值不带引号；带引号会被 HTML2Md 再包一层成 ""w=45%""。
+              if (title) img.setAttribute('title', title.trim().replace(/^"|"$/g, ''));
+            }
+          }
+          md = window.Lute ? normalizeImageLinks(window.Lute.New().HTML2Md(box.innerHTML)) : '';
+          // 富文本已带图时，剪贴板附带的位图文件是同一张图的另一种形态，不再重复追加；
+          // 只有富文本完全没有 <img>（如截图工具只给文件+空壳 HTML）才补插文件图。
+          if (!imgs.length) {
+            for (let i = 0; i < tokens.length; i += 1) {
+              md += (md ? '\n' : '') + await imageMarkdown(tokens[i], containerWidth);
+            }
+          }
+        } else if (tokens.length) {
+          for (let i = 0; i < tokens.length; i += 1) {
+            md += (md ? '\n' : '') + await imageMarkdown(tokens[i], containerWidth);
+          }
+        } else if (plain) {
+          md = swapDataUrisForRender(normalizeImageLinks(plain));
+        }
+        if (md) insertMarkdownAtCaret(md);
+      }
+      function interceptImageTransfer(event, data) {
+        if (!data) return;
+        const files = Array.prototype.filter.call(data.files || [], function (f) {
+          return f && f.type.indexOf('image/') === 0;
+        });
+        const html = data.getData('text/html') || '';
+        const plain = data.getData('text/plain') || '';
+        const risky = files.length || /(?:src|href)\s*=\s*["']?(?:data:image\/|blob:)/i.test(html) ||
+          /data:image\/[^\s)"']{4096,}/.test(plain);
+        if (!risky) return;
+        event.preventDefault();
+        event.stopPropagation();
+        handleImagePaste(files, html, plain).catch(function () {
+          setNotice('粘贴图片失败，请重试', true);
+        });
+      }
+      host.addEventListener('paste', function (event) {
+        interceptImageTransfer(event, event.clipboardData);
       }, true);
-      // 点击图片 = 放大查看 + 调尺寸，不让 IR 展开节点：
+      host.addEventListener('drop', function (event) {
+        interceptImageTransfer(event, event.dataTransfer);
+      }, true);
+      // 尺寸浮条：鼠标悬停图片即出现（移开稍作停留后收起）；
+      // 点击图片仍是全屏放大，触屏没有悬停，关闭灯箱后补出浮条。
+      function openEditorSizeBar(img) {
+        const node = img.closest('.vditor-ir__node');
+        if (!node || !img.isConnected) return;
+        showImageSizeBar(img, imageSizePercent(editorImageTitle(node)), function (pct) {
+          setEditorImageSize(node, img, pct, function () {
+            if (!ready) return;
+            const value = currentMarkdown();
+            if (value === null) return;
+            setValue(value);
+            markDirty();
+          });
+        });
+      }
+      host.addEventListener('mouseover', function (event) {
+        if (document.querySelector('.img-lightbox')) return;
+        const img = event.target.closest ? event.target.closest('img') : null;
+        if (img && host.contains(img) && img.closest('.vditor-ir__node')) {
+          cancelSizeBarClose();
+          if (imageSizeBar && imageSizeBar.__forImg === img) return;
+          openEditorSizeBar(img);
+        } else if (imageSizeBar) {
+          scheduleSizeBarClose();
+        }
+      });
+      host.addEventListener('mouseout', function (event) {
+        const img = event.target.closest ? event.target.closest('img') : null;
+        if (img && imageSizeBar && imageSizeBar.__forImg === img) scheduleSizeBarClose();
+      });
+      // 点击图片 = 放大查看，不让 IR 展开节点：
       // MB 级 base64 进 contenteditable 后每次按键重解析都会卡秒级。
       host.addEventListener('click', function (event) {
         const img = event.target.closest ? event.target.closest('img') : null;
         if (!img || !host.contains(img)) return;
         event.preventDefault();
         event.stopPropagation();
-        const node = img.closest('.vditor-ir__node');
         closeImageSizeBar();
         openImageLightbox(folding.expandToken(img.getAttribute('src') || ''),
-          img.getAttribute('alt') || '', node && img.isConnected ? function () {
-            if (!img.isConnected) return;
-            showImageSizeBar(img, imageSizePercent(editorImageTitle(node)), function (pct) {
-              setEditorImageSize(node, img, pct, function () {
-                if (!ready) return;
-                const value = currentMarkdown();
-                if (value === null) return;
-                setValue(value);
-                markDirty();
-              });
-            });
-          } : null);
+          img.getAttribute('alt') || '', function () {
+            openEditorSizeBar(img);
+          });
       }, true);
       // spin 会整段重建 DOM（连 pre 元素一起换）：观察始终存在的 host 容器，
       // 否则初次渲染/重建后折叠与失效占位都不会执行。
