@@ -26,6 +26,7 @@ import socket
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,6 +36,12 @@ BASE_DIR = Path(__file__).resolve().parent
 USER_AGENT = "LifeCalendar/3.0"
 
 LOCAL_ORIGIN = re.compile(r"^(?:null|https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?)$", re.I)
+
+IMAGE_MIME = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    ".svg": "image/svg+xml", ".avif": "image/avif", ".ico": "image/x-icon",
+}
 
 
 def health_url(host: str, port: int) -> str:
@@ -101,10 +108,57 @@ class Handler(BaseHTTPRequestHandler):
             # 「停止人生日历.vbs」请求的就是这个短路径（无 Origin 头的本机脚本）。
             self.handle_stop(head_only)
             return
+        if path == "/api/image":
+            self.handle_image(head_only)
+            return
         try:
             self.handle_static(path, head_only)
         except BrokenPipeError:
             pass
+
+    def handle_image(self, head_only: bool) -> None:
+        """按绝对路径读本机图片：MD 里写了 C:\\… 这类路径时网页也能显示。
+
+        只认本机回环客户端 + 本机页面 Origin；只读图片扩展名、上限 8 MB。"""
+        remote = self.client_address[0] if self.client_address else ""
+        if remote not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            self.send_json(403, {"error": "只允许本机读取图片"}, head_only)
+            return
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not LOCAL_ORIGIN.match(origin):
+            self.send_json(403, {"error": "只允许本机页面读取图片"}, head_only)
+            return
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        raw = (query.get("path") or [""])[0].strip().strip('"').strip("'")
+        if not raw:
+            self.send_json(400, {"error": "缺少图片路径"}, head_only)
+            return
+        target = Path(raw.replace("/", os.sep))
+        if not target.is_absolute():
+            self.send_json(400, {"error": "只支持绝对路径"}, head_only)
+            return
+        mime = IMAGE_MIME.get(target.suffix.lower())
+        if not mime:
+            self.send_json(400, {"error": "不支持的图片类型"}, head_only)
+            return
+        try:
+            stat = target.stat()
+            if not target.is_file() or stat.st_size > 8 * 1024 * 1024:
+                self.send_json(404, {"error": "找不到图片文件或超过 8 MB"}, head_only)
+                return
+            body = target.read_bytes()
+        except OSError:
+            self.send_json(404, {"error": "找不到图片文件"}, head_only)
+            return
+        etag = '"img-%x-%x"' % (int(stat.st_mtime * 1000), stat.st_size)
+        if (self.headers.get("If-None-Match") or "").strip() == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "private, max-age=300")
+            self.end_headers()
+            return
+        self.send_bytes(200, body, mime, "private, max-age=300", head_only,
+                        extra={"ETag": etag})
 
     def handle_stop(self, head_only: bool) -> None:
         """无控制台启动（pythonw）时，用这个接口优雅停掉本地服务。"""

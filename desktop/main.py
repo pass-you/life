@@ -296,16 +296,19 @@ class Bridge:
         if not isinstance(raw, str) or not raw.strip():
             return result(False, error="图片路径为空")
         if raw.startswith(("http://", "https://", "data:")):
-            return result(False, error="只支持本地相对路径")
+            return result(False, error="只支持本地图片路径")
         base = Path(self.saved_path).parent if self.saved_path else Path.cwd()
-        target = (base / raw).resolve()
-        # 只允许读 MD 同目录及其子目录内的图片，防目录穿越。
-        try:
-            inside = os.path.commonpath([str(base.resolve()), str(target)]) == str(base.resolve())
-        except ValueError:
-            inside = False
-        if not inside:
-            return result(False, error="图片不在日历文件目录内")
+        normalized = raw.replace("/", os.sep)
+        target = Path(normalized)
+        if not target.is_absolute():
+            target = (base / target).resolve()
+            # 相对路径只允许读 MD 同目录及其子目录内的图片，防目录穿越。
+            try:
+                inside = os.path.commonpath([str(base.resolve()), str(target)]) == str(base.resolve())
+            except ValueError:
+                inside = False
+            if not inside:
+                return result(False, error="图片不在日历文件目录内")
         suffix = target.suffix.lower()
         mime = {
             ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",

@@ -3076,8 +3076,9 @@
       const image = images[Number(index)];
       const url = String(image.url || '');
       const safe = /^(https?:\/\/|data:image\/)/i.test(url) ? url : '';
-      // 相对路径图片保留原 src，decorateMarkdown 再按目录解析。
-      const src = safe || (!/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : '');
+      // 相对路径与本机绝对路径保留原 src，decorateMarkdown 再解析显示。
+      const src = safe || localAbsImagePath(url) ||
+        (!/^[a-z][a-z0-9+.-]*:/i.test(unquoteImageSrc(url)) ? unquoteImageSrc(url) : '');
       if (!src) return esc(image.alt || '');
       return '<img src="' + esc(src) + '" alt="' + esc(image.alt) + '">';
     });
@@ -3274,14 +3275,34 @@
     return out.join('');
   }
 
-  /* ---- 图片显示：相对路径解析 / 粘贴 blob 内嵌 / 失效占位 ----
+  /* ---- 图片显示：本地路径解析 / 粘贴 blob 内嵌 / 失效占位 ----
    * 编辑器里只改 img.src 与节点 class/data 属性（不动 marker 文本），
-   * getValue 仍返回用户原始 Markdown；blob 内嵌是唯一改写源码的场景。 */
+   * getValue 仍返回用户原始 Markdown；blob 与本机绝对路径内嵌是改写源码的场景。 */
   const IMG_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)(\?|#|$)/i;
   const imageSrcCache = new Map();
 
   function isInlineOrRemoteSrc(src) {
     return /^(data:|https?:|blob:)/i.test(src || '');
+  }
+
+  function unquoteImageSrc(src) {
+    let value = String(src || '').trim();
+    // Lute 渲染会把地址整体百分号编码（%22C:%5C…%22），先还原再剥引号。
+    if (/%[0-9a-f]{2}/i.test(value)) {
+      try { value = decodeURIComponent(value); } catch (err) { /* 保留原样 */ }
+    }
+    return /^"[^"]*"$/.test(value) || /^'[^']*'$/.test(value) ? value.slice(1, -1) : value;
+  }
+
+  // 本机绝对路径（C:\…、C:/…、\\server\…、file:///…），可带成对引号。
+  function localAbsImagePath(src) {
+    let value = unquoteImageSrc(src);
+    if (/^file:\/\/\//i.test(value)) {
+      try { value = decodeURIComponent(value.replace(/^file:\/\/\//i, '')); }
+      catch (err) { return ''; }
+    }
+    value = value.replace(/\\/g, '/');
+    return /^[a-z]:\//i.test(value) || /^\/\//.test(value) ? value : '';
   }
 
   function blobToDataUrl(blob) {
@@ -3293,29 +3314,53 @@
     });
   }
 
-  // 相对路径图片：桌面/安卓壳走原生桥按 MD 所在目录读；浏览器按页面同源 fetch。
+  // 图片解析：本机绝对路径走原生桥/本机服务；相对路径桌面/安卓按 MD 目录、浏览器按同源。
   function resolveLocalImage(src) {
-    if (imageSrcCache.has(src)) return imageSrcCache.get(src);
+    const abs = localAbsImagePath(src);
+    const key = abs || unquoteImageSrc(src);
+    if (imageSrcCache.has(key)) return imageSrcCache.get(key);
     const task = (async function () {
+      if (abs) {
+        if (bridgeReady() && window.LifeBridgeClient) {
+          try {
+            const res = await window.LifeBridgeClient.readImage(abs);
+            if (res && res.ok && res.dataUrl) return res.dataUrl;
+          } catch (err) { /* 落到本机服务 */ }
+        }
+        // 网页版由本机服务按绝对路径读图（仅回环地址页面可用，接口也只认本机）。
+        if (/^https?:$/.test(location.protocol) &&
+            /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname)) {
+          try {
+            const resp = await fetch('/api/image?path=' + encodeURIComponent(abs));
+            if (!resp.ok) return null;
+            const type = resp.headers.get('content-type') || '';
+            if (type.indexOf('image/') !== 0) return null;
+            return await blobToDataUrl(await resp.blob());
+          } catch (err) {
+            return null;
+          }
+        }
+        return null;
+      }
       if (bridgeReady() && window.LifeBridgeClient) {
         try {
-          const res = await window.LifeBridgeClient.readImage(src);
+          const res = await window.LifeBridgeClient.readImage(key);
           if (res && res.ok && res.dataUrl) return res.dataUrl;
         } catch (err) { /* 落到同源 fetch */ }
       }
       try {
-        const url = new URL(src, document.baseURI);
+        const url = new URL(key, document.baseURI);
         if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
         const resp = await fetch(url.href);
         if (!resp.ok) return null;
         const type = resp.headers.get('content-type') || '';
-        if (type && type.indexOf('image/') !== 0 && !IMG_EXT_RE.test(src)) return null;
+        if (type && type.indexOf('image/') !== 0 && !IMG_EXT_RE.test(key)) return null;
         return await blobToDataUrl(await resp.blob());
       } catch (err) {
         return null;
       }
     })();
-    imageSrcCache.set(src, task);
+    imageSrcCache.set(key, task);
     return task;
   }
 
@@ -3345,61 +3390,92 @@
     if (img.dataset.imgWatched) return;
     img.dataset.imgWatched = '1';
     img.addEventListener('error', function () {
+      if (img.dataset.imgResolving) return;
       markImageBroken(img, img.getAttribute('src') || '', '图片无法加载');
     });
     img.addEventListener('load', function () {
       const node = img.closest('.vditor-ir__node');
       if (node) node.classList.remove('md-img-broken');
     });
-    if (img.complete && img.naturalWidth === 0 && img.getAttribute('src')) {
+    if (img.complete && img.naturalWidth === 0 && img.getAttribute('src') &&
+        !img.dataset.imgResolving) {
       markImageBroken(img, img.getAttribute('src'), '图片无法加载');
     }
   }
 
+  // IR 对带引号/反斜杠的地址会把 img.src 解析坏（变空或吞成杂属性）；
+  // marker 文本才是源码里的真实地址，以它为准修正显示 src。
+  function editorImageSrc(img) {
+    const node = img.closest('.vditor-ir__node');
+    const marker = node && node.querySelector('.vditor-ir__marker--link');
+    const raw = marker ? marker.textContent.trim() : (img.getAttribute('src') || '');
+    return unquoteImageSrc(raw);
+  }
+
   // 相对路径只改显示 src，Markdown 源码保持相对路径（文件可携带迁移）。
-  function upgradeImageSrc(img) {
-    const src = img.getAttribute('src') || '';
+  function upgradeImageSrc(img, forcedSrc) {
+    const src = forcedSrc || img.getAttribute('src') || '';
     if (!src || isInlineOrRemoteSrc(src) || img.dataset.srcUpgraded) return;
     img.dataset.srcUpgraded = '1';
+    // 解析期间 error 事件不算失效，避免先裂图/占位再也换不回来。
+    img.dataset.imgResolving = '1';
     resolveLocalImage(src).then(function (dataUrl) {
+      delete img.dataset.imgResolving;
       if (!img.isConnected) return;
       if (dataUrl) {
-        img.src = dataUrl;
+        if (img.getAttribute('src') !== dataUrl) img.src = dataUrl;
       } else {
-        markImageBroken(img, src, bridgeReady() ? '找不到图片文件' : '需与网页同目录或改用外链');
+        markImageBroken(img, src, localAbsImagePath(src) ? '找不到本地图片文件'
+          : bridgeReady() ? '找不到图片文件' : '需与网页同目录或改用外链');
       }
+    });
+  }
+
+  // 本机绝对路径图片不可携带：读到后内嵌进源码（≤2MB），换设备/浏览器不丢。
+  function embedLocalAbsImage(pre, img, src, notify) {
+    if (!localAbsImagePath(src) || img.dataset.absEmbedded) return;
+    img.dataset.absEmbedded = '1';
+    resolveLocalImage(src).then(function (dataUrl) {
+      if (!dataUrl || !img.isConnected || dataUrl.length > 2 * 1024 * 1024) return;
+      const node = img.closest('.vditor-ir__node');
+      const marker = node && node.querySelector('.vditor-ir__marker--link');
+      if (!marker) return;
+      marker.textContent = dataUrl;
+      notify();
     });
   }
 
   // 粘贴富文本带来的 blob: 图片：会话内能读就转成 data URI 写回源码（持久化）；
   // 跨文档失效的 blob 用同次粘贴携带的位图文件兜底。
-  function upgradeEditorImages(pre, pasteQueue) {
+  function upgradeEditorImages(pre, pasteQueue, notify) {
     const imgs = Array.prototype.slice.call(pre.querySelectorAll('img'));
     imgs.forEach(function (img) {
-      watchImage(img);
-      const src = img.getAttribute('src') || '';
-      if (src.indexOf('blob:') === 0) {
-        if (img.dataset.blobHandled) return;
-        img.dataset.blobHandled = '1';
-        fetch(src).then(function (r) {
-          if (!r.ok) throw new Error('blob 失效');
-          return r.blob();
-        }).then(blobToDataUrl).catch(function () {
-          return pasteQueue && pasteQueue.length ? pasteQueue.shift() : null;
-        }).then(function (dataUrl) {
-          if (!dataUrl || !img.isConnected) {
-            if (!dataUrl) markImageBroken(img, src, '粘贴的图片已失效，请重新粘贴截图');
-            return;
-          }
-          const node = img.closest('.vditor-ir__node');
-          const marker = node && node.querySelector('.vditor-ir__marker--link');
-          if (marker) marker.textContent = dataUrl;
-          img.src = dataUrl;
-          pre.dispatchEvent(new InputEvent('input', { bubbles: true }));
-        });
+      const src = editorImageSrc(img);
+      if (src.indexOf('blob:') !== 0) {
+        upgradeImageSrc(img, src);
+        watchImage(img);
+        embedLocalAbsImage(pre, img, src, notify);
         return;
       }
-      upgradeImageSrc(img);
+      watchImage(img);
+      if (img.dataset.blobHandled) return;
+      img.dataset.blobHandled = '1';
+      fetch(src).then(function (r) {
+        if (!r.ok) throw new Error('blob 失效');
+        return r.blob();
+      }).then(blobToDataUrl).catch(function () {
+        return pasteQueue && pasteQueue.length ? pasteQueue.shift() : null;
+      }).then(function (dataUrl) {
+        if (!dataUrl || !img.isConnected) {
+          if (!dataUrl) markImageBroken(img, src, '粘贴的图片已失效，请重新粘贴截图');
+          return;
+        }
+        const node = img.closest('.vditor-ir__node');
+        const marker = node && node.querySelector('.vditor-ir__marker--link');
+        if (marker) marker.textContent = dataUrl;
+        img.src = dataUrl;
+        notify();
+      });
     });
     // 行内 HTML <img>：IR 只展示源码，这里补一张真实渲染图（不动源码文本）。
     pre.querySelectorAll('[data-type="html-inline"], [data-type="html-block"]').forEach(function (node) {
@@ -3484,7 +3560,17 @@
       clearTimeout(upgradeTimer);
       upgradeTimer = setTimeout(function () {
         const pre = host.querySelector('.vditor-ir .vditor-reset');
-        if (pre) upgradeEditorImages(pre, pasteQueue);
+        if (!pre) return;
+        // 图片内嵌改写源码后直接取值写回：不派发 input 事件，
+        // 编辑器无焦点/无选区时 Vditor 的事件处理会 getRangeAt 抛错。
+        upgradeEditorImages(pre, pasteQueue, function () {
+          if (!ready) return;
+          let value;
+          try { value = editor.getValue(); } catch (err) { return; }
+          if (typeof value !== 'string') return;
+          setValue(value);
+          markDirty();
+        });
       }, 120);
     }
     try {
