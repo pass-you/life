@@ -841,6 +841,112 @@ textarea:focus {
   border-radius: 8px;
 }
 
+.md-zoomable {
+  cursor: zoom-in;
+}
+
+/* 图片放大查看：全屏灯箱，点图切换原尺寸/适应窗口 */
+.img-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(24, 18, 21, 0.82);
+  overflow: auto;
+  cursor: zoom-out;
+}
+
+.img-lightbox img {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 6px;
+  box-shadow: 0 18px 60px -12px rgba(0, 0, 0, 0.55);
+  cursor: zoom-in;
+}
+
+.img-lightbox.is-actual {
+  display: block;
+  text-align: center;
+}
+
+.img-lightbox.is-actual img {
+  max-width: none;
+  max-height: none;
+  cursor: zoom-out;
+}
+
+.img-lightbox-close {
+  position: fixed;
+  top: 14px;
+  right: 16px;
+  width: 40px;
+  height: 40px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.img-lightbox-close:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+/* 图片尺寸调节浮条：编辑器内点击图片后出现 */
+.img-size-bar {
+  position: fixed;
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  max-width: calc(100vw - 16px);
+  flex-wrap: wrap;
+}
+
+.img-size-bar .img-size-label {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.img-size-bar button {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  padding: 3px 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.img-size-bar button.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.img-size-bar input[type="range"] {
+  width: 90px;
+  accent-color: var(--accent);
+}
+
+.img-size-bar output {
+  min-width: 38px;
+  text-align: right;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
 /* 失效图片：编辑器内隐藏裂图，用占位胶囊提示（纯 CSS，不污染 Markdown 源码） */
 .md-field .vditor-ir .vditor-reset .md-img-broken img {
   display: none;

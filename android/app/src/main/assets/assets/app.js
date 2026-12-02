@@ -3052,8 +3052,8 @@
       codes.push(code);
       return '\u0000C' + (codes.length - 1) + '\u0000';
     });
-    source = source.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, function (match, alt, url) {
-      images.push({ alt: alt, url: url });
+    source = source.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, function (match, alt, url, title) {
+      images.push({ alt: alt, url: url, title: title || '' });
       return '\u0000I' + (images.length - 1) + '\u0000';
     });
     source = source.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (match, label, url) {
@@ -3075,12 +3075,13 @@
     text = text.replace(/\u0000I(\d+)\u0000/g, function (match, index) {
       const image = images[Number(index)];
       const url = String(image.url || '');
-      const safe = /^(https?:\/\/|data:image\/)/i.test(url) ? url : '';
+      const safe = /^(https?:\/\/|data:image\/|blob:)/i.test(url) ? url : '';
       // 相对路径与本机绝对路径保留原 src，decorateMarkdown 再解析显示。
       const src = safe || localAbsImagePath(url) ||
         (!/^[a-z][a-z0-9+.-]*:/i.test(unquoteImageSrc(url)) ? unquoteImageSrc(url) : '');
       if (!src) return esc(image.alt || '');
-      return '<img src="' + esc(src) + '" alt="' + esc(image.alt) + '">';
+      return '<img src="' + esc(src) + '" alt="' + esc(image.alt) + '"' +
+        (image.title ? ' title="' + esc(image.title) + '"' : '') + '>';
     });
     text = text.replace(/\u0000L(\d+)\u0000/g, function (match, index) {
       const link = links[Number(index)];
@@ -3093,7 +3094,7 @@
   }
 
   function renderMarkdown(source) {
-    const text = String(source || '');
+    const text = swapDataUrisForRender(normalizeImageLinks(source));
     // 首选 Vditor 自带的 Lute：高亮、公式、mermaid、任务列表、脚注与编辑器同一套解析。
     if (window.Lute && typeof window.Lute.New === 'function') {
       try {
@@ -3108,7 +3109,9 @@
           ? window.DOMPurify.sanitize(html, {
             USE_PROFILES: { html: true },
             FORBID_TAGS: ['style', 'iframe', 'form', 'object', 'embed'],
-            FORBID_ATTR: ['style']
+            FORBID_ATTR: ['style'],
+            // blob: 仅限本页面自建的会话图片替身（长 base64 的显示短地址）。
+            ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|blob):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
           })
           : html;
       } catch (err) {
@@ -3122,7 +3125,8 @@
         return window.DOMPurify.sanitize(html, {
           USE_PROFILES: { html: true },
           FORBID_TAGS: ['style', 'iframe', 'form', 'object', 'embed'],
-          FORBID_ATTR: ['style']
+          FORBID_ATTR: ['style'],
+          ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|blob):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
         });
       } catch (err) {
         /* fall through to the local renderer */
@@ -3162,6 +3166,8 @@
       img.decoding = 'async';
       upgradeImageSrc(img);
       watchImage(img);
+      applyImageSize(img, imageSizePercent(img.getAttribute('title')));
+      bindImageZoom(img);
     });
     renderPreviewExtras(root);
   }
@@ -3283,6 +3289,44 @@
 
   function isInlineOrRemoteSrc(src) {
     return /^(data:|https?:|blob:)/i.test(src || '');
+  }
+
+  // 长 base64 只留在 MD 源码与折叠闭包里：DOM 显示与 Lute 解析一律用会话级 blob 短地址。
+  // 否则 MB 级字符串进 innerHTML / spin / Md2HTML，每次按键与每次预览都重解析卡秒级。
+  const dataUriBlobCache = new Map();
+  const blobUriCache = new Map();
+  function dataUriToBlobUrl(uri) {
+    if (!/^data:image\//i.test(uri)) return '';
+    const hit = dataUriBlobCache.get(uri);
+    if (hit) return hit;
+    const comma = uri.indexOf(',');
+    if (comma < 0 || !/;base64$/i.test(uri.slice(0, comma))) return '';
+    try {
+      const bin = atob(uri.slice(comma + 1));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const mime = uri.slice(5, comma).replace(/;base64$/i, '');
+      const url = URL.createObjectURL(new Blob([bytes], { type: mime || 'image/png' }));
+      dataUriBlobCache.set(uri, url);
+      blobUriCache.set(url, uri);
+      return url;
+    } catch (err) {
+      return '';
+    }
+  }
+
+  // 飞书等粘贴产物会把图片写成 [无法显示](data:image/…) 链接形态：
+  // 编辑器铺出整段 base64 原文、点击也不显示图。统一修回图片语法。
+  function normalizeImageLinks(source) {
+    return String(source || '').replace(/(^|[^!\\])\[([^\]\n]*)\]\((data:image\/[^)\s]+)\)/g,
+      function (match, head, label, uri) { return head + '![' + label + '](' + uri + ')'; });
+  }
+
+  const LONG_DATA_URI_RE = /(!\[[^\]\n]*\]\()(data:image\/[^\s)"'<>]{4096,})/g;
+  function swapDataUrisForRender(source) {
+    return source.replace(LONG_DATA_URI_RE, function (match, head, uri) {
+      return head + (dataUriToBlobUrl(uri) || uri);
+    });
   }
 
   function unquoteImageSrc(src) {
@@ -3423,7 +3467,10 @@
       delete img.dataset.imgResolving;
       if (!img.isConnected) return;
       if (dataUrl) {
-        if (img.getAttribute('src') !== dataUrl) img.src = dataUrl;
+        if (img.getAttribute('src') !== dataUrl) {
+          // 显示用会话 blob 短地址：MB 级 data URI 留在 DOM 属性里会拖慢每次取值。
+          img.src = dataUrl.length >= IMG_FOLD_MIN ? (dataUriToBlobUrl(dataUrl) || dataUrl) : dataUrl;
+        }
       } else {
         markImageBroken(img, src, localAbsImagePath(src) ? '找不到本地图片文件'
           : bridgeReady() ? '找不到图片文件' : '需与网页同目录或改用外链');
@@ -3447,19 +3494,57 @@
 
   // 粘贴富文本带来的 blob: 图片：会话内能读就转成 data URI 写回源码（持久化）；
   // 跨文档失效的 blob 用同次粘贴携带的位图文件兜底。
-  function upgradeEditorImages(pre, pasteQueue, notify) {
+  function upgradeEditorImages(pre, pasteQueue, notify, folding) {
+    if (folding) folding.fold(pre);
+    // 内嵌/粘贴回写 marker 后先折叠再取值，避免 MB 级文本进 getValue 重解析。
+    const notifyFolded = function () {
+      if (folding) folding.fold(pre);
+      notify();
+    };
+    // 飞书等富文本粘贴会把图片落成 [无法显示](data:image/…) 链接节点：
+    // 编辑器铺 base64 原文、点击也不出图。fold 已把 marker 折成 token，
+    // 这里用 Lute 按图片语法重建节点（token 形态 spin，毫秒级），源码随取值一起修正。
+    let linkFixed = false;
+    if (window.Lute) {
+      pre.querySelectorAll('.vditor-ir__node[data-type="a"]').forEach(function (node) {
+        const marker = node.querySelector('.vditor-ir__marker--link');
+        const dest = marker ? marker.textContent : '';
+        if (dest.indexOf('data:image/') !== 0 && !blobUriCache.has(dest)) return;
+        const label = node.querySelector('.vditor-ir__link');
+        const alt = (label ? label.textContent : '').replace(/[\[\]\n]/g, '');
+        try {
+          const tmp = document.createElement('div');
+          tmp.innerHTML = window.Lute.New().SpinVditorIRDOM('![' + alt + '](' + dest + ')');
+          const imgNode = tmp.querySelector('.vditor-ir__node[data-type="img"]');
+          if (!imgNode) return;
+          node.replaceWith(imgNode);
+          linkFixed = true;
+        } catch (err) { /* 重建失败保持原样 */ }
+      });
+    }
+    if (linkFixed) notifyFolded();
     const imgs = Array.prototype.slice.call(pre.querySelectorAll('img'));
     imgs.forEach(function (img) {
-      const src = editorImageSrc(img);
+      const raw = editorImageSrc(img);
+      const src = folding ? folding.expandToken(raw) : raw;
+      // spin 重建后 img.src 可能还是占位 token：显示一律换成 blob 短地址。
+      // img.src 若直接铺 MB 级 data URI，getValue 的 innerHTML 序列化每次都要重扫大字符串。
+      if (/^data:image\//i.test(src)) {
+        const want = src.length >= IMG_FOLD_MIN ? (dataUriToBlobUrl(src) || src) : src;
+        if (img.getAttribute('src') !== want) img.src = want;
+      }
+      applyEditorImageSize(img);
       if (src.indexOf('blob:') !== 0) {
         upgradeImageSrc(img, src);
         watchImage(img);
-        embedLocalAbsImage(pre, img, src, notify);
+        embedLocalAbsImage(pre, img, src, notifyFolded);
         return;
       }
       watchImage(img);
       if (img.dataset.blobHandled) return;
       img.dataset.blobHandled = '1';
+      // 本应用自建的长效 blob（长 base64 的显示替身）：源码已完整，不必回读。
+      if (blobUriCache.has(src)) return;
       fetch(src).then(function (r) {
         if (!r.ok) throw new Error('blob 失效');
         return r.blob();
@@ -3473,8 +3558,8 @@
         const node = img.closest('.vditor-ir__node');
         const marker = node && node.querySelector('.vditor-ir__marker--link');
         if (marker) marker.textContent = dataUrl;
-        img.src = dataUrl;
-        notify();
+        img.src = dataUrl.length >= IMG_FOLD_MIN ? (dataUriToBlobUrl(dataUrl) || dataUrl) : dataUrl;
+        notifyFolded();
       });
     });
     // 行内 HTML <img>：IR 只展示源码，这里补一张真实渲染图（不动源码文本）。
@@ -3494,6 +3579,223 @@
       watchImage(img);
       upgradeImageSrc(img);
     });
+  }
+
+  /* ---- 大图占位折叠 ----
+   * IR 是 contenteditable：MB 级 base64 直接铺进文本会让每次 spin 重解析、
+   * 每次选区布局都卡秒级。源码里的长 data URI 一律换成会话 blob 短地址
+   * （marker 与 img.src 都是它，合法可加载、不发网络请求），真实 URI 只留在
+   * blobUriCache；getValue 时还原，Markdown 源码与落盘文件始终完整。 */
+  const IMG_FOLD_MIN = 4096;
+
+  function createImageFolding() {
+    return {
+      fold: function (pre) {
+        pre.querySelectorAll('.vditor-ir__marker--link').forEach(function (marker) {
+          const uri = marker.textContent;
+          if (blobUriCache.has(uri)) {
+            marker.setAttribute('contenteditable', 'false');
+            return;
+          }
+          if (uri.length >= IMG_FOLD_MIN && uri.indexOf('data:image/') === 0) {
+            const url = dataUriToBlobUrl(uri);
+            if (!url) return;
+            marker.textContent = url;
+            // 占位地址不可编辑：防止光标进入后删掉半截地址丢失图片数据；
+            // 删除整个图片节点仍由 Vditor 正常处理。
+            marker.setAttribute('contenteditable', 'false');
+            return;
+          }
+          // blob 地址被光标编辑坏了：img.src 属性里还留着有效地址，据此恢复。
+          if (uri.indexOf('blob:') !== 0) return;
+          const node = marker.closest('.vditor-ir__node');
+          if (!node || node.getAttribute('data-type') !== 'img') return;
+          const img = node.querySelector('img');
+          const shown = img && img.getAttribute('src') || '';
+          if (!blobUriCache.has(shown)) return;
+          marker.textContent = shown;
+          marker.setAttribute('contenteditable', 'false');
+        });
+      },
+      // 初始值也先折叠：Vditor 首次 spin 不必同步解析 MB 级 base64，
+      // 且 img.src 一开始就是可加载的 blob，没有裂图闪烁。
+      foldSource: function (text) {
+        return swapDataUrisForRender(normalizeImageLinks(text));
+      },
+      expandToken: function (value) {
+        const text = String(value || '');
+        return blobUriCache.get(text) || text;
+      },
+      expand: function (value) {
+        const text = String(value || '');
+        if (text.indexOf('blob:') < 0) return text;
+        return text.replace(/blob:[^\s)"'<>]+/g, function (url) {
+          return blobUriCache.get(url) || url;
+        });
+      }
+    };
+  }
+
+  /* ---- 图片显示尺寸：Markdown title 语法 ![alt](src "w=50%") ----
+   * 尺寸随源码进 MD 文件，导入后编辑器与预览一起还原。 */
+  function imageSizePercent(title) {
+    const m = /^w=(\d{1,3})%$/.exec(unquoteImageSrc(title || ''));
+    if (!m) return 0;
+    const n = Number(m[1]);
+    return n >= 10 && n <= 100 ? n : 0;
+  }
+
+  function applyImageSize(img, pct) {
+    if (pct) img.style.width = pct + '%';
+    else img.style.removeProperty('width');
+  }
+
+  function editorImageTitle(node) {
+    const marker = node && node.querySelector('.vditor-ir__marker--title');
+    return marker ? marker.textContent : '';
+  }
+
+  function applyEditorImageSize(img) {
+    const node = img.closest('.vditor-ir__node');
+    if (node) applyImageSize(img, imageSizePercent(editorImageTitle(node)));
+  }
+
+  // 尺寸写回 IR 源码的 title marker，getValue 即得标准 Markdown。
+  function setEditorImageSize(node, img, pct, notify) {
+    const titleText = '"w=' + pct + '%"';
+    let marker = node.querySelector('.vditor-ir__marker--title');
+    if (marker) {
+      marker.textContent = titleText;
+    } else {
+      const link = node.querySelector('.vditor-ir__marker--link');
+      const parens = node.querySelectorAll('.vditor-ir__marker--paren');
+      const close = parens[parens.length - 1];
+      if (!link || !close) return;
+      marker = document.createElement('span');
+      marker.className = 'vditor-ir__marker vditor-ir__marker--title';
+      marker.textContent = titleText;
+      close.before(document.createTextNode(' '), marker);
+    }
+    applyImageSize(img, pct);
+    notify();
+  }
+
+  /* ---- 点击图片放大查看 ---- */
+  function openImageLightbox(src, alt, onClosed) {
+    if (!src || document.querySelector('.img-lightbox')) return;
+    const overlay = document.createElement('div');
+    overlay.className = 'img-lightbox';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', alt || '图片放大查看');
+    overlay.innerHTML =
+      '<img alt="" title="点击图片切换原尺寸 / 适应窗口">' +
+      '<button type="button" class="img-lightbox-close" aria-label="关闭放大查看">×</button>';
+    const img = overlay.querySelector('img');
+    img.src = src;
+    img.alt = alt || '';
+    document.body.appendChild(overlay);
+    document.body.classList.add('modal-open');
+    function close() {
+      if (!overlay.isConnected) return;
+      overlay.remove();
+      if (!document.querySelector('.expense-modal')) {
+        document.body.classList.remove('modal-open');
+      }
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('hashchange', close);
+      // 关闭灯箱的这次点击不能顺带杀掉尺寸浮条：关完再弹。
+      if (onClosed) setTimeout(onClosed, 0);
+    }
+    function onKey(event) {
+      if (event.key === 'Escape') close();
+    }
+    img.addEventListener('click', function (event) {
+      event.stopPropagation();
+      overlay.classList.toggle('is-actual');
+    });
+    overlay.addEventListener('click', close);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('hashchange', close);
+    overlay.querySelector('.img-lightbox-close').focus();
+  }
+
+  function bindImageZoom(img) {
+    if (img.dataset.zoomBound) return;
+    img.dataset.zoomBound = '1';
+    img.classList.add('md-zoomable');
+    img.addEventListener('click', function () {
+      openImageLightbox(img.currentSrc || img.getAttribute('src') || '',
+        img.getAttribute('alt') || '');
+    });
+  }
+
+  /* ---- 尺寸调节浮条（仅编辑器内，点击图片后出现） ---- */
+  let imageSizeBar = null;
+  function onSizeBarDocClick(event) {
+    if (imageSizeBar && !imageSizeBar.contains(event.target)) closeImageSizeBar();
+  }
+  function closeImageSizeBar() {
+    if (!imageSizeBar) return;
+    imageSizeBar.remove();
+    imageSizeBar = null;
+    document.removeEventListener('click', onSizeBarDocClick, true);
+    window.removeEventListener('scroll', closeImageSizeBar, true);
+    window.removeEventListener('resize', closeImageSizeBar);
+  }
+  function showImageSizeBar(img, pct, onChange) {
+    closeImageSizeBar();
+    const current = pct || 100;
+    const bar = document.createElement('div');
+    bar.className = 'img-size-bar';
+    bar.setAttribute('role', 'group');
+    bar.setAttribute('aria-label', '调整图片显示大小');
+    bar.innerHTML =
+      '<span class="img-size-label">显示大小</span>' +
+      [25, 50, 75, 100].map(function (p) {
+        return '<button type="button" data-w="' + p + '"' +
+          (p === current ? ' class="is-on" aria-pressed="true"' : ' aria-pressed="false"') +
+          '>' + p + '%</button>';
+      }).join('') +
+      '<input type="range" min="10" max="100" step="5" value="' + current +
+      '" aria-label="图片显示大小百分比">' +
+      '<output>' + current + '%</output>';
+    document.body.appendChild(bar);
+    imageSizeBar = bar;
+    const rect = img.getBoundingClientRect();
+    const barRect = bar.getBoundingClientRect();
+    let top = rect.bottom + 8;
+    if (top + barRect.height > window.innerHeight - 8) {
+      top = rect.top - barRect.height - 8;
+    }
+    // 图片可能在视口外：最终位置必须完整落在视口内。
+    top = Math.max(8, Math.min(top, window.innerHeight - barRect.height - 8));
+    bar.style.top = top + 'px';
+    bar.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - barRect.width - 8)) + 'px';
+    const range = bar.querySelector('input');
+    const out = bar.querySelector('output');
+    function commit(p) {
+      out.textContent = p + '%';
+      range.value = String(p);
+      bar.querySelectorAll('button').forEach(function (btn) {
+        const on = Number(btn.dataset.w) === p;
+        btn.classList.toggle('is-on', on);
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+      onChange(p);
+    }
+    bar.addEventListener('click', function (event) {
+      const btn = event.target.closest('button[data-w]');
+      if (btn) commit(Number(btn.dataset.w));
+    });
+    range.addEventListener('input', function () { commit(Number(range.value)); });
+    // 延后一拍再挂外部点击关闭，避免吞掉打开浮条的这次点击。
+    setTimeout(function () {
+      if (imageSizeBar !== bar) return;
+      document.addEventListener('click', onSizeBarDocClick, true);
+      window.addEventListener('scroll', closeImageSizeBar, true);
+      window.addEventListener('resize', closeImageSizeBar);
+    }, 0);
   }
 
   let vditorInstances = [];
@@ -3519,7 +3821,9 @@
       if (!entry.isReady()) return;
       let value;
       try { value = entry.editor.getValue(); } catch (err) { return; }
-      if (typeof value !== 'string' || value === entry.lastValue) return;
+      if (typeof value !== 'string') return;
+      value = entry.expand ? entry.expand(value) : value;
+      if (value === entry.lastValue) return;
       entry.lastValue = value;
       entry.setValue(value);
       changed = true;
@@ -3556,6 +3860,12 @@
     // spin 渲染是异步的：input 后稍等再补图片显示，避免每次都全量扫。
     let upgradeTimer = 0;
     const pasteQueue = [];
+    const folding = createImageFolding();
+    function currentMarkdown() {
+      let value;
+      try { value = editor.getValue(); } catch (err) { return null; }
+      return typeof value === 'string' ? folding.expand(value) : null;
+    }
     function scheduleImageUpgrade() {
       clearTimeout(upgradeTimer);
       upgradeTimer = setTimeout(function () {
@@ -3565,18 +3875,17 @@
         // 编辑器无焦点/无选区时 Vditor 的事件处理会 getRangeAt 抛错。
         upgradeEditorImages(pre, pasteQueue, function () {
           if (!ready) return;
-          let value;
-          try { value = editor.getValue(); } catch (err) { return; }
-          if (typeof value !== 'string') return;
+          const value = currentMarkdown();
+          if (value === null) return;
           setValue(value);
           markDirty();
-        });
+        }, folding);
       }, 120);
     }
     try {
       const editor = new window.Vditor(host, {
         mode: 'ir',
-        value: initial,
+        value: folding.foldSource(initial),
         height: height,
         placeholder: placeholder,
         cdn: 'assets/vendor/vditor',
@@ -3595,7 +3904,7 @@
         },
         input: function (value) {
           if (!ready) return;
-          setValue(value);
+          setValue(folding.expand(value));
           markDirty();
           scheduleImageUpgrade();
         },
@@ -3624,20 +3933,42 @@
         });
         scheduleImageUpgrade();
       }, true);
-      // spin 会整段重建 DOM：观察节点变化即时补图片处理，
-      // 否则 error 事件先于监听发生，失效图永远不显示占位。
-      // IR 的 DOM 在 after 之后才建好，observer 放到 after 里挂。
+      // 点击图片 = 放大查看 + 调尺寸，不让 IR 展开节点：
+      // MB 级 base64 进 contenteditable 后每次按键重解析都会卡秒级。
+      host.addEventListener('click', function (event) {
+        const img = event.target.closest ? event.target.closest('img') : null;
+        if (!img || !host.contains(img)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const node = img.closest('.vditor-ir__node');
+        closeImageSizeBar();
+        openImageLightbox(folding.expandToken(img.getAttribute('src') || ''),
+          img.getAttribute('alt') || '', node && img.isConnected ? function () {
+            if (!img.isConnected) return;
+            showImageSizeBar(img, imageSizePercent(editorImageTitle(node)), function (pct) {
+              setEditorImageSize(node, img, pct, function () {
+                if (!ready) return;
+                const value = currentMarkdown();
+                if (value === null) return;
+                setValue(value);
+                markDirty();
+              });
+            });
+          } : null);
+      }, true);
+      // spin 会整段重建 DOM（连 pre 元素一起换）：观察始终存在的 host 容器，
+      // 否则初次渲染/重建后折叠与失效占位都不会执行。
       function attachImgObserver() {
-        const irPre = host.querySelector('.vditor-ir .vditor-reset');
-        if (!irPre || editor.__imgObserver || typeof MutationObserver !== 'function') return;
+        if (editor.__imgObserver || typeof MutationObserver !== 'function') return;
         const observer = new MutationObserver(function () { scheduleImageUpgrade(); });
-        observer.observe(irPre, { childList: true, subtree: true });
+        observer.observe(host, { childList: true, subtree: true });
         editor.__imgObserver = observer;
       }
       const field = {
         editor: editor,
         setValue: setValue,
         lastValue: initial,
+        expand: folding.expand,
         isReady: function () { return ready; }
       };
       vditorFields.push(field);
