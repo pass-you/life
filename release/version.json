@@ -1,16 +1,16 @@
 {
-  "version": "1.2.15",
-  "notes": "v1.2.15 月历格子只保留天气图标，不再显示心情文字，格子更清爽",
+  "version": "1.2.16",
+  "notes": "v1.2.16 Markdown 编辑器全面升级：Typora 式全语法实时渲染（图片全形态/高亮/公式/mermaid/代码高亮/任务列表/脚注）；本机路径图片可显示并自动内嵌进 MD；点击图片全屏放大、可调显示大小并随 MD 保存；大内嵌图不再卡顿；日页面三块笔记同宽同高纵向排列",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 17014048,
-    "sha256": "49c853df8e49ea1d0e831b42a5d5ec72cbf1595d11d3bc02b3c3dd826bf71523"
+    "size": 19450581,
+    "sha256": "bbd47605b44ae6a905e8dd25cbaea79df52fe3f7246f3e06f38ceeabd972520d"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 3517786,
-    "sha256": "d3e80f6ae89757f63f92a17883d6afc5d37aefddeff12fa565ae8dcbed961d0d"
+    "size": 5944903,
+    "sha256": "60b1ad91a79809ccb946a00e45aae37b0ac51d8ddc988eec2605bf9b649004f0"
   }
 }
