@@ -147,6 +147,13 @@
     restoreSavedFile: function () { return call('restore_saved_file', {}); },
     clearSavedFile: function () { return call('clear_saved_file', {}); },
     readImage: function (path) { return call('read_image', { path: path || '' }); },
+    /* 图片外置附件：写入 MD 同目录的 <base>.assets/（内容哈希命名）。 */
+    saveAsset: function (dir, name, dataUrl) {
+      return call('save_asset', { dir: dir, name: name, dataUrl: dataUrl });
+    },
+    /* 安卓 SAF 需要目录树授权才能写附件文件夹。 */
+    hasAssetsDir: function () { return call('has_assets_dir', {}); },
+    pickAssetsDir: function () { return call('pick_assets_dir', {}); },
     checkUpdate: function () { return call('check_update', {}); },
     applyUpdate: function () { return call('apply_update', {}); },
     /* 安卓壳导出副本（SAF 选位置）；桌面 / 浏览器仍走 <a download>。 */

@@ -10,6 +10,9 @@
  *   LifeGithubSync.push(cfg, text, sha)      -> {ok, sha} | {conflict, remote...}
  *   LifeGithubSync.digest(text)              -> 正文摘要（剔除导出时间戳）
  *   LifeGithubSync.describe(result)          -> 中文错误文案
+ *   LifeGithubSync.fetchAsset(cfg, path)     -> {ok, exists, bytes:Uint8Array} 二进制读附件
+ *   LifeGithubSync.pushAssets(cfg, files)    -> {ok, commit} git data API 单提交批量传附件
+ *   LifeGithubSync.assetExists(cfg, path)    -> {ok, exists, size} 上传前判重
  *
  * token 存在本机浏览器的 IndexedDB，同时随日历 md 头部行导出（换设备导入可恢复，明文），
  * 也不进 URL。请求只用 api.github.com（有 CORS），不经过任何第三方中转。
@@ -242,8 +245,12 @@
 
     var data = null;
     var text = '';
+    var bytes = null;
     try {
-      if (opts.raw) {
+      if (opts.binary && response.ok) {
+        // 二进制响应不能过 text/json（会破坏字节）；错误响应仍按 JSON 读原因。
+        bytes = new Uint8Array(await response.arrayBuffer());
+      } else if (opts.raw) {
         text = await response.text();
       } else {
         data = await response.json();
@@ -253,7 +260,9 @@
     }
 
     if (response.ok) {
-      return { ok: true, status: response.status, data: data, text: text, headers: response.headers };
+      var okResult = { ok: true, status: response.status, data: data, text: text, headers: response.headers };
+      if (bytes) okResult.bytes = bytes;
+      return okResult;
     }
 
     var message = (data && data.message) || '';
@@ -523,6 +532,91 @@
     return res;
   }
 
+  /* ---------------- 图片附件（<base>.assets 目录，内容哈希命名） ---------------- */
+
+  // 二进制安全读取：contents 的 raw 媒体类型上限 100MB，覆盖 8MB 附件绰绰有余。
+  async function fetchAsset(input, path) {
+    var cfg = normalize(input);
+    if (!validConfig(cfg)) return { ok: false, error: '请先填写 token 和仓库' };
+    var res = await api(cfg, repoPath(cfg) + '/contents/' + encodePath(path) + branchQuery(cfg), {
+      accept: 'application/vnd.github.raw',
+      binary: true
+    });
+    if (res.ok) return { ok: true, exists: true, bytes: res.bytes };
+    if (res.status === 404) return { ok: true, exists: false };
+    return res;
+  }
+
+  // 上传前判重：只取 contents 元数据（size），避免为已存在的附件重复建 blob。
+  async function assetExists(input, path) {
+    var cfg = normalize(input);
+    if (!validConfig(cfg)) return { ok: false, error: '请先填写 token 和仓库' };
+    var res = await api(cfg, repoPath(cfg) + '/contents/' + encodePath(path) + branchQuery(cfg));
+    if (res.ok) return { ok: true, exists: true, size: (res.data && res.data.size) || 0 };
+    if (res.status === 404) return { ok: true, exists: false };
+    return res;
+  }
+
+  // git data API 单提交批量上传：blob → tree → commit → ref，附件再多也只产生一个提交。
+  async function pushAssets(input, files) {
+    var cfg = normalize(input);
+    if (!validConfig(cfg)) return { ok: false, error: '请先填写 token 和仓库' };
+    var list = Array.isArray(files) ? files : [];
+    if (!list.length) return { ok: true, skipped: true };
+
+    var git = repoPath(cfg) + '/git';
+    var branch = encodeURIComponent(cfg.branch);
+    var ref = await api(cfg, git + '/ref/heads/' + branch);
+    var empty = false;
+    var commitSha = null;
+    var baseTree = null;
+    if (ref.ok) {
+      commitSha = ref.data && ref.data.object && ref.data.object.sha;
+      var head = await api(cfg, git + '/commits/' + commitSha);
+      if (!head.ok) return head;
+      baseTree = head.data && head.data.tree && head.data.tree.sha;
+    } else if (ref.status === 404) {
+      // 空仓库：分支还不存在，最后用 POST /git/refs 建出来。
+      empty = true;
+    } else {
+      return ref;
+    }
+
+    var entries = [];
+    for (var i = 0; i < list.length; i += 1) {
+      var blob = await api(cfg, git + '/blobs', {
+        method: 'POST',
+        body: { content: list[i].base64, encoding: 'base64' }
+      });
+      if (!blob.ok) return blob;
+      entries.push({ path: String(list[i].path), mode: '100644', type: 'blob', sha: blob.data.sha });
+    }
+
+    var treeBody = { tree: entries };
+    if (!empty) treeBody.base_tree = baseTree;
+    var tree = await api(cfg, git + '/trees', { method: 'POST', body: treeBody });
+    if (!tree.ok) return tree;
+
+    var commit = await api(cfg, git + '/commits', {
+      method: 'POST',
+      body: { message: '同步日历图片附件', tree: tree.data.sha, parents: empty ? [] : [commitSha] }
+    });
+    if (!commit.ok) return commit;
+    var sha = commit.data.sha;
+
+    var update = empty
+      ? await api(cfg, git + '/refs', { method: 'POST', body: { ref: 'refs/heads/' + cfg.branch, sha: sha } })
+      : await api(cfg, git + '/refs/heads/' + branch, { method: 'PATCH', body: { sha: sha, force: false } });
+    if (!update.ok) {
+      // PATCH 422 = non-fast-forward：别的设备刚推过，调用方需要先拉再重试。
+      if (!empty && update.status === 422) {
+        return { ok: false, conflict: true, error: '云端分支已被其他设备改动' };
+      }
+      return update;
+    }
+    return { ok: true, commit: sha };
+  }
+
   /* ---------------- 摘要与文案 ---------------- */
 
   // 导出时间每次都会变，比对正文时必须剔除，否则会不停产生空提交。
@@ -571,6 +665,9 @@
     probe: probe,
     pull: pull,
     push: push,
+    fetchAsset: fetchAsset,
+    pushAssets: pushAssets,
+    assetExists: assetExists,
     digest: digest,
     describe: describe
   };

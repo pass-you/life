@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.util.Log
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -54,6 +55,9 @@ class MainActivity : AppCompatActivity() {
         const val PICK_SAVE = 1001
         const val PICK_OPEN = 1002
         const val PICK_EXPORT = 1003
+        const val PICK_ASSETS_TREE = 1004
+        const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
+        val ASSET_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(png|jpg|jpeg|gif|webp|bmp|svg|avif|ico)$")
         const val TAG = "LifeCalendar"
         const val VERSION_URL = "https://pass-you.github.io/life/release/version.json"
     }
@@ -232,6 +236,19 @@ class MainActivity : AppCompatActivity() {
                 }
                 resolvePending(resultJson)
             }
+            PICK_ASSETS_TREE -> {
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    )
+                } catch (e: SecurityException) {
+                    resolvePending("{\"ok\":false,\"error\":\"无法持久化文件夹授权：${e.message}\"}")
+                    return
+                }
+                prefs().edit().putString("assetsTreeUri", uri.toString()).apply()
+                resolvePending("{\"ok\":true}")
+            }
         }
     }
 
@@ -314,6 +331,9 @@ class MainActivity : AppCompatActivity() {
                 "restore_saved_file" -> restoreFile()
                 "clear_saved_file" -> clearFile()
                 "read_image" -> readImage(args)
+                "save_asset" -> saveAsset(args)
+                "pick_assets_dir" -> pickAssetsDir(callId)
+                "has_assets_dir" -> hasAssetsDir()
                 "check_update" -> checkUpdate(callId)
                 "apply_update" -> applyUpdate(callId)
                 else -> "{\"ok\":false,\"error\":\"unknown method $method\"}"
@@ -366,47 +386,242 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 相对路径图片：尝试按 MD 同目录的兄弟文档读取（SAF 授权可能只覆盖 MD 本身，
-     *  失败时网页显示占位提示；粘贴/内嵌图片不受影响）。 */
+    /** 图片扩展名 → MIME 白名单；readImage 与 saveAsset 共用。 */
+    private fun imageMime(ext: String): String? = when (ext.lowercase()) {
+        "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"; "gif" -> "image/gif"
+        "webp" -> "image/webp"; "bmp" -> "image/bmp"; "svg" -> "image/svg+xml"
+        "avif" -> "image/avif"; "ico" -> "image/x-icon"
+        else -> null
+    }
+
+    private class ImageTooLarge : Exception("图片超过 8 MB")
+
+    /** 相对路径图片：有持久化目录树授权时优先按树逐级解析（dir/name 形式），
+     *  失败再落回 MD 同目录的兄弟文档读取（SAF 单文件授权可能只覆盖 MD 本身）。 */
     private fun readImage(args: JSONObject): String {
         val raw = args.optString("path").trim()
         if (raw.isEmpty() || raw.startsWith("http") || raw.startsWith("data:")) {
             return "{\"ok\":false,\"error\":\"只支持本地相对路径\"}"
         }
         if (raw.contains("..")) return "{\"ok\":false,\"error\":\"图片路径不合法\"}"
-        val uri = savedUri ?: return "{\"ok\":false,\"error\":\"尚未选择保存位置\"}"
-        val mime = when (raw.substringAfterLast('.', "").lowercase()) {
-            "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"; "gif" -> "image/gif"
-            "webp" -> "image/webp"; "bmp" -> "image/bmp"; "svg" -> "image/svg+xml"
-            "avif" -> "image/avif"; "ico" -> "image/x-icon"
-            else -> return "{\"ok\":false,\"error\":\"不支持的图片类型\"}"
+        val mime = imageMime(raw.substringAfterLast('.', ""))
+            ?: return "{\"ok\":false,\"error\":\"不支持的图片类型\"}"
+        val tree = assetsTreeUri()
+        if (tree != null && raw.contains('/') && !raw.contains('\\')) {
+            try {
+                val doc = resolveTreePath(tree, raw)
+                if (doc != null) {
+                    val bytes = readCapped(doc)
+                        ?: return "{\"ok\":false,\"error\":\"找不到图片文件\"}"
+                    return imageJson(mime, bytes)
+                }
+            } catch (e: ImageTooLarge) {
+                return "{\"ok\":false,\"error\":\"图片超过 8 MB\"}"
+            } catch (e: Exception) {
+                Log.w(TAG, "目录树读图失败，落回兄弟文档: ${e.message}")
+            }
         }
+        val uri = savedUri ?: return "{\"ok\":false,\"error\":\"尚未选择保存位置\"}"
         return try {
-            val docId = android.provider.DocumentsContract.getDocumentId(uri)
+            val docId = DocumentsContract.getDocumentId(uri)
             val sep = docId.lastIndexOf(':')
             val slash = docId.lastIndexOf('/')
             if (slash < 0 || slash < sep) return "{\"ok\":false,\"error\":\"找不到图片文件\"}"
             val siblingId = docId.substring(0, slash + 1) + raw
-            val sibling = android.provider.DocumentsContract.buildDocumentUri(uri.authority, siblingId)
-            val bytes = contentResolver.openInputStream(sibling)?.use { input ->
-                val buf = java.io.ByteArrayOutputStream()
-                val chunk = ByteArray(64 * 1024)
-                var total = 0
-                while (true) {
-                    val n = input.read(chunk)
-                    if (n <= 0) break
-                    total += n
-                    if (total > 8 * 1024 * 1024) return "{\"ok\":false,\"error\":\"图片超过 8 MB\"}"
-                    buf.write(chunk, 0, n)
-                }
-                buf.toByteArray()
-            } ?: return "{\"ok\":false,\"error\":\"找不到图片文件\"}"
-            val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-            "{\"ok\":true,\"dataUrl\":\"data:$mime;base64,$b64\"}"
+            val sibling = DocumentsContract.buildDocumentUri(uri.authority, siblingId)
+            val bytes = readCapped(sibling)
+                ?: return "{\"ok\":false,\"error\":\"找不到图片文件\"}"
+            imageJson(mime, bytes)
+        } catch (e: ImageTooLarge) {
+            "{\"ok\":false,\"error\":\"图片超过 8 MB\"}"
         } catch (e: SecurityException) {
             "{\"ok\":false,\"error\":\"系统未授权读取图片文件\"}"
         } catch (e: Exception) {
             "{\"ok\":false,\"error\":\"找不到图片文件\"}"
+        }
+    }
+
+    /** 读取字节，超过 8MB 抛 ImageTooLarge；流打不开返回 null。 */
+    private fun readCapped(uri: Uri): ByteArray? {
+        return contentResolver.openInputStream(uri)?.use { input ->
+            val buf = java.io.ByteArrayOutputStream()
+            val chunk = ByteArray(64 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(chunk)
+                if (n <= 0) break
+                total += n
+                if (total > MAX_IMAGE_BYTES) throw ImageTooLarge()
+                buf.write(chunk, 0, n)
+            }
+            buf.toByteArray()
+        }
+    }
+
+    private fun imageJson(mime: String, bytes: ByteArray): String {
+        val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+        return "{\"ok\":true,\"dataUrl\":\"data:$mime;base64,$b64\"}"
+    }
+
+    // ---------------- 图片外置附件（持久化目录树授权） ----------------
+
+    /** 单文件 SAF 授权写不了 .assets 文件夹，附件能力需要整个文件夹的持久化授权。 */
+    private fun pickAssetsDir(callId: String): String {
+        pendingCallId = callId
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
+        }
+        startActivityForResult(intent, PICK_ASSETS_TREE)
+        return "{\"__async\":true}"
+    }
+
+    private fun hasAssetsDir(): String =
+        "{\"ok\":true,\"ready\":${assetsTreeUri() != null}}"
+
+    /** 授权仍在系统 persistedUriPermissions 里才可用；被撤销时按未授权处理。
+     *  独立于 calendarUri：换 MD 文件（clear_saved_file）不影响树授权。 */
+    private fun assetsTreeUri(): Uri? {
+        val raw = prefs().getString("assetsTreeUri", null) ?: return null
+        return try {
+            val uri = Uri.parse(raw)
+            val held = contentResolver.persistedUriPermissions.any {
+                it.uri == uri && it.isReadPermission && it.isWritePermission
+            }
+            if (held) uri else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** 按目录树逐级解析相对路径；任一段缺失返回 null。 */
+    private fun resolveTreePath(tree: Uri, path: String): Uri? {
+        var cur = DocumentsContract.buildDocumentUriUsingTree(
+            tree, DocumentsContract.getTreeDocumentId(tree))
+        val segments = path.split('/').filter { it.isNotEmpty() && it != "." }
+        if (segments.isEmpty()) return null
+        for (seg in segments) {
+            cur = findTreeChild(tree, cur, seg) ?: return null
+        }
+        return cur
+    }
+
+    /** 在树内父目录下按 displayName 精确查找子文档。 */
+    private fun findTreeChild(tree: Uri, parent: Uri, name: String): Uri? {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(
+            tree, DocumentsContract.getDocumentId(parent))
+        contentResolver.query(
+            children,
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME
+            ),
+            null, null, null
+        )?.use { c ->
+            val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            if (idIdx < 0 || nameIdx < 0) return null
+            while (c.moveToNext()) {
+                if (c.getString(nameIdx) == name) {
+                    return DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(idIdx))
+                }
+            }
+        }
+        return null
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = try {
+        contentResolver.query(
+            uri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null
+        )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun querySize(uri: Uri): Long = try {
+        contentResolver.query(
+            uri, arrayOf(DocumentsContract.Document.COLUMN_SIZE), null, null, null
+        )?.use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L } ?: -1L
+    } catch (e: Exception) {
+        -1L
+    }
+
+    /** 保存外置附件：<base>.assets/<sha256前16位>.<ext>，内容哈希命名天然去重。 */
+    private fun saveAsset(args: JSONObject): String {
+        val dir = args.optString("dir")
+        val name = args.optString("name")
+        if (dir.length <= ".assets".length || !dir.endsWith(".assets") ||
+            dir.contains('/') || dir.contains('\\') || dir.contains("..")) {
+            return "{\"ok\":false,\"error\":\"附件目录名不合法\"}"
+        }
+        if (!ASSET_NAME_REGEX.matches(name)) {
+            return "{\"ok\":false,\"error\":\"附件文件名不合法\"}"
+        }
+        val mime = imageMime(name.substringAfterLast('.', ""))
+            ?: return "{\"ok\":false,\"error\":\"不支持的图片类型\"}"
+        val dataUrl = args.optString("dataUrl")
+        val marker = ";base64,"
+        val markerAt = dataUrl.indexOf(marker)
+        if (!dataUrl.startsWith("data:image/") || markerAt < 0) {
+            return "{\"ok\":false,\"error\":\"图片数据格式不合法\"}"
+        }
+        val b64 = dataUrl.substring(markerAt + marker.length)
+        // base64 长度粗检，避免超限数据先解码占内存。
+        if (b64.length > (MAX_IMAGE_BYTES / 3 + 1) * 4 + 4) {
+            return "{\"ok\":false,\"error\":\"图片超过 8 MB\"}"
+        }
+        val bytes = try {
+            android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+        } catch (e: IllegalArgumentException) {
+            return "{\"ok\":false,\"error\":\"图片数据解码失败\"}"
+        }
+        if (bytes.size > MAX_IMAGE_BYTES) return "{\"ok\":false,\"error\":\"图片超过 8 MB\"}"
+        val tree = assetsTreeUri()
+            ?: return "{\"ok\":false,\"needTree\":true,\"error\":\"需要选择日历文件所在文件夹\"}"
+        return try {
+            val root = DocumentsContract.buildDocumentUriUsingTree(
+                tree, DocumentsContract.getTreeDocumentId(tree))
+            val dirDoc = findTreeChild(tree, root, dir)
+                ?: DocumentsContract.createDocument(
+                    contentResolver, root, DocumentsContract.Document.MIME_TYPE_DIR, dir)
+                ?: return "{\"ok\":false,\"error\":\"无法创建附件文件夹\"}"
+            val existing = findTreeChild(tree, dirDoc, name)
+            val fileDoc: Uri
+            if (existing != null) {
+                // 内容哈希命名：同名且同长度即同一内容，幂等返回。
+                if (querySize(existing) == bytes.size.toLong()) return "{\"ok\":true}"
+                fileDoc = existing
+            } else {
+                var doc = DocumentsContract.createDocument(contentResolver, dirDoc, mime, name)
+                    ?: return "{\"ok\":false,\"error\":\"无法创建附件文件\"}"
+                // SAF 可能自动改名（如 abc (1).webp）：rename 兜底，仍不一致则清理并报错。
+                if (queryDisplayName(doc) != name) {
+                    doc = try {
+                        DocumentsContract.renameDocument(contentResolver, doc, name) ?: doc
+                    } catch (e: Exception) {
+                        doc
+                    }
+                    if (queryDisplayName(doc) != name) {
+                        try {
+                            DocumentsContract.deleteDocument(contentResolver, doc)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "清理改名失败的附件失败: ${e.message}")
+                        }
+                        return "{\"ok\":false,\"error\":\"附件文件名被系统更改，无法保存\"}"
+                    }
+                }
+                fileDoc = doc
+            }
+            contentResolver.openOutputStream(fileDoc, "wt")?.use { out ->
+                out.write(bytes)
+                out.flush()
+            } ?: return "{\"ok\":false,\"error\":\"无法写入附件文件\"}"
+            "{\"ok\":true}"
+        } catch (e: Exception) {
+            "{\"ok\":false,\"error\":\"保存附件失败：${e.message}\"}"
         }
     }
 

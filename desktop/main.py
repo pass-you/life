@@ -256,8 +256,8 @@ class Bridge:
             data = Path(path).read_bytes()
         except OSError as exc:
             return result(False, error="读取失败：" + str(exc))
-        if len(data) > 5 * 1024 * 1024:
-            return result(False, error="文件超过 5 MB")
+        if len(data) > 20 * 1024 * 1024:
+            return result(False, error="文件超过 20 MB")
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
@@ -328,6 +328,54 @@ class Bridge:
         import base64
         return result(dataUrl="data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii")))
 
+    def op_save_asset(self, args) -> str:
+        """把图片字节写入 MD 同目录的 <MD文件名>.assets/ 附件目录（内容哈希命名）。"""
+        if not self.saved_path:
+            return result(False, error="尚未选择保存位置")
+        import base64
+        import re
+        expected_dir = Path(self.saved_path).stem + ".assets"
+        dir_name = args.get("dir")
+        if (not isinstance(dir_name, str) or dir_name != expected_dir
+                or "/" in dir_name or "\\" in dir_name or ".." in dir_name):
+            return result(False, error="附件目录名不合法")
+        name = args.get("name")
+        if not isinstance(name, str) or not re.fullmatch(
+                r"[0-9a-f]{16}\.(png|jpg|jpeg|gif|webp|bmp|svg|avif|ico)", name):
+            return result(False, error="附件文件名不合法")
+        data_url = args.get("dataUrl")
+        if not isinstance(data_url, str):
+            return result(False, error="图片数据为空")
+        m = re.match(r"data:image/[\w.+-]+;base64,", data_url)
+        if not m:
+            return result(False, error="图片数据格式不正确")
+        try:
+            data = base64.b64decode(data_url[m.end():], validate=True)
+        except ValueError:
+            return result(False, error="图片数据不是合法的 base64")
+        if len(data) > 8 * 1024 * 1024:
+            return result(False, error="图片超过 8 MB")
+        target = Path(self.saved_path).parent / dir_name / name
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # 内容哈希命名天然去重：已存在且字节数相同直接成功。
+            if target.is_file() and target.stat().st_size == len(data):
+                return result()
+        except OSError as exc:
+            return result(False, error="写入失败：" + str(exc))
+        tmp = str(target) + ".tmp"
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, target)
+        except OSError as exc:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return result(False, error="写入失败：" + str(exc))
+        return result()
+
     def _release_url(self, relative_or_url: str) -> str:
         if relative_or_url.startswith("http"):
             return urllib.parse.quote(relative_or_url, safe=":/?#[]@!$&'()*+,;=%")
@@ -342,7 +390,7 @@ class Bridge:
             data = Path(path).read_bytes()
         except OSError:
             return result(none=True)
-        if len(data) > 5 * 1024 * 1024:
+        if len(data) > 20 * 1024 * 1024:
             return result(none=True)
         self.saved_path = path
         try:

@@ -1566,7 +1566,7 @@
     fileStatus.classList.toggle('is-error', hasError);
     fileStatus.classList.toggle('is-dirty', !hasError && dirty);
 
-    if (!supportsFsa && !bridgeFile()) {
+    if (!supportsFsa && !bridgeReady()) {
       fileBaseText = '当前浏览器不支持自动同步 · 请用「导出副本」保存';
     } else if (fileHandle) {
       if (syncState === 'saving') {
@@ -1809,6 +1809,8 @@
         CLOUD.status = 'idle';
         refreshCloudStatus();
       }
+      // 正文没变但上次有附件没推上去（断网等）：补推。
+      pushCloudAssets(text);
       return;
     }
 
@@ -1832,6 +1834,7 @@
       CLOUD.retryDelay = 0;
       LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: digest });
       refreshCloudStatus();
+      pushCloudAssets(text);
     } else if (res.conflict) {
       CLOUD.status = 'conflict';
       CLOUD.lastError = LifeGithubSync.describe(res);
@@ -1845,6 +1848,59 @@
     if (CLOUD.queued) {
       CLOUD.queued = false;
       if (CLOUD.status === 'idle') pushCloud();
+    }
+  }
+
+  /* ---- 云端附件同步 ----
+   * 正文推送成功后，把 MD 引用到、云端还没有的附件补传（哈希命名天然增量）；
+   * 拉取应用云端正文后，把本地缺失的附件补下载，离线也能显示。 */
+  const cloudAssetConfirmed = new Set();
+  let cloudAssetsInflight = false;
+
+  async function pushCloudAssets(text) {
+    if (!CLOUD.cfg || cloudAssetsInflight || !window.LifeGithubSync || !LifeGithubSync.pushAssets) return;
+    const refs = collectAssetRefs(text).filter(function (ref) {
+      return !cloudAssetConfirmed.has(ref);
+    });
+    if (!refs.length) return;
+    cloudAssetsInflight = true;
+    try {
+      const files = [];
+      for (let i = 0; i < refs.length; i += 1) {
+        const ref = refs[i];
+        const exists = await LifeGithubSync.assetExists(CLOUD.cfg, ref);
+        if (!exists.ok) return; // 网络/权限问题：留在待推清单，下次推送再补
+        if (exists.exists) {
+          cloudAssetConfirmed.add(ref);
+          continue;
+        }
+        const local = await readLocalAssetBytes(ref);
+        if (!local) continue; // 本地也没有字节（只导入了 MD）：无法补传
+        files.push({ path: ref, base64: bytesToBase64(local.bytes) });
+      }
+      if (!files.length) return;
+      const res = await LifeGithubSync.pushAssets(CLOUD.cfg, files);
+      if (res && res.ok) {
+        files.forEach(function (file) { cloudAssetConfirmed.add(file.path); });
+      }
+    } finally {
+      cloudAssetsInflight = false;
+    }
+  }
+
+  async function hydrateCloudAssets(text) {
+    if (!CLOUD.cfg) return;
+    const refs = collectAssetRefs(text);
+    for (let i = 0; i < refs.length; i += 1) {
+      const ref = refs[i];
+      if (imageSrcCache.has(ref)) continue;
+      const local = await readLocalAssetBytes(ref);
+      if (local) continue;
+      const remote = await fetchCloudAssetBytes(ref);
+      if (!remote) continue;
+      cloudAssetConfirmed.add(ref);
+      const name = ref.slice(ref.lastIndexOf('/') + 1);
+      await writeAssetBytes(name, remote.bytes, remote.mime, false);
     }
   }
 
@@ -1877,6 +1933,11 @@
     refreshMovieEntry();
     if (fileHandle) syncToFile();
     refreshCloudStatus();
+    // 云端正文引用到的附件本地缺失时补下载（无手势流程），补完刷新当前页显示。
+    hydrateCloudAssets(text).then(function () {
+      currentKey = '';
+      render();
+    }).catch(function () { /* 忽略 */ });
     const stats = countData();
     setNotice('已读取云端内容 · ' + stats.years + ' 年 · ' + stats.days + ' 天记录', false);
   }
@@ -2353,6 +2414,14 @@
       '<p class="settings-hint">选好保存位置后，编辑会自动写入该 MD 文件；也可以把 .md 文件直接拖进页面导入。</p>' +
       '</section>' +
       '<section class="settings-section">' +
+      '<h3>图片附件</h3>' +
+      '<p class="settings-status" id="settings-assets-status"></p>' +
+      '<div class="settings-actions">' +
+      '<button type="button" class="btn btn-sm" id="settings-assets-migrate">外置内嵌图片</button>' +
+      '</div>' +
+      '<p class="settings-hint">新插入的图片自动压缩后存进「' + esc(assetsDirName()) + '」附件文件夹，MD 里只留引用；旧文件里的大内嵌图可一键外置瘦身。导出副本仍是自包含单文件。</p>' +
+      '</section>' +
+      '<section class="settings-section">' +
       '<h3>生日与日历范围</h3>' +
       '<p class="settings-status" id="settings-birthday-status"></p>' +
       '<div class="settings-actions">' +
@@ -2413,6 +2482,14 @@
     overlay.querySelector('#settings-saveas').addEventListener('click', function () { run(chooseSaveLocation); });
     overlay.querySelector('#settings-open').addEventListener('click', function () { run(openCalendarFile); });
     overlay.querySelector('#settings-export').addEventListener('click', function () { run(exportMarkdown); });
+    overlay.querySelector('#settings-assets-migrate').addEventListener('click', function () { run(migrateInlineImages); });
+    const assetsStatus = overlay.querySelector('#settings-assets-status');
+    if (assetsStatus) {
+      const info = inlineImageStats();
+      assetsStatus.textContent = info.count
+        ? 'MD 里有 ' + info.count + ' 张大内嵌图片（约 ' + Math.max(1, Math.round(info.chars / 1024)) + ' KB 文本），可外置瘦身'
+        : '图片均以外置附件保存 · MD 本体只有纯文本';
+    }
     overlay.querySelector('#settings-reconnect').addEventListener('click', function () { run(reconnectHandle); });
     overlay.querySelector('#settings-cloud').addEventListener('click', function () { run(openCloudPanel); });
     overlay.querySelector('#settings-birthday').addEventListener('click', function () {
@@ -2474,6 +2551,8 @@
   let birthdayPromptShown = false;
 
   function applyParsedContent(parsed) {
+    // 换文件即换图片世界：释放旧会话的 blob 替身与解析缓存（调用方随后 render）。
+    resetImageCaches();
     state.years = parsed.years;
     // 电影清单同样是文件内容的一部分，恢复文件时必须一起读回来，
     // 否则重开页面后清单为空，下一次写入会把文件里的收藏覆盖掉。
@@ -2680,7 +2759,7 @@
       } else {
         const file = await handle.getFile();
         if (file.size > MD_MAX_BYTES) {
-          throw new Error('文件超过 5 MB，无法打开');
+          throw new Error('文件超过 20 MB，无法打开');
         }
         text = await file.text();
       }
@@ -3315,6 +3394,17 @@
     }
   }
 
+  // 换文件 / 导入新内容时释放旧会话的图片替身：base64 双份驻留与 blob 句柄
+  // 若不回收，长会话内存无界增长。调用后必须紧接着 render() 重建显示。
+  function resetImageCaches() {
+    blobUriCache.forEach(function (uri, url) {
+      try { URL.revokeObjectURL(url); } catch (err) { /* 忽略 */ }
+    });
+    blobUriCache.clear();
+    dataUriBlobCache.clear();
+    imageSrcCache.clear();
+  }
+
   // 飞书等粘贴产物会把图片写成 [无法显示](data:image/…) 链接形态：
   // 编辑器铺出整段 base64 原文、点击也不显示图。统一修回图片语法。
   function normalizeImageLinks(source) {
@@ -3358,7 +3448,448 @@
     });
   }
 
+  /* ---- 图片外置附件 ----
+   * MD 里只存相对路径 ![alt](<base>.assets/<sha256前16位>.<ext>)，字节写进 MD 同目录
+   * 的附件文件夹：内容哈希命名天然去重，插入时压缩，MD 本体永远只有纯文本。
+   * 写入通道按环境选择：桌面/安卓原生桥 → 浏览器目录句柄 → 本机服务 /api/asset
+   * → 云端仓库（静态托管）；都不可用时回退压缩内嵌，图片绝不丢。 */
+  const ASSET_MAX_BYTES = 8 * 1024 * 1024;
+  const ASSET_EXT_MIME = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+    webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml',
+    avif: 'image/avif', ico: 'image/x-icon'
+  };
+  const ASSET_MIME_EXT = {
+    'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp',
+    'image/bmp': 'bmp', 'image/svg+xml': 'svg', 'image/avif': 'avif', 'image/x-icon': 'ico'
+  };
+  const ASSET_REF_PATH_RE = /^[^/\\]+\.assets\/[0-9a-f]{16}\.(?:png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i;
+  // 目录段排除 Markdown 图片语法字符（![]() 等），避免把 ![](xx.assets/… 整段吞进路径。
+  const ASSET_SCAN_RE = /[^\s()"'<>\[\]!\\]+\.assets\/[0-9a-f]{16}\.(?:png|jpe?g|gif|webp|bmp|svg|avif|ico)/gi;
+  const INLINE_MIGRATE_MIN = 100 * 1024;
+
+  function assetsDirName() {
+    return (fileName || '人生日历.md').replace(/\.(md|markdown)$/i, '') + '.assets';
+  }
+
+  function isAssetRef(src) {
+    return ASSET_REF_PATH_RE.test(unquoteImageSrc(src));
+  }
+
+  function collectAssetRefs(text) {
+    const out = [];
+    const re = new RegExp(ASSET_SCAN_RE.source, 'gi');
+    let match;
+    while ((match = re.exec(String(text || '')))) {
+      if (out.indexOf(match[0]) < 0) out.push(match[0]);
+    }
+    return out;
+  }
+
+  function localServerAvailable() {
+    return /^https?:$/.test(location.protocol) &&
+      /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname);
+  }
+
+  function bytesToBase64(bytes) {
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function bytesToDataUrl(bytes, mime) {
+    return 'data:' + (mime || 'image/png') + ';base64,' + bytesToBase64(bytes);
+  }
+
+  function dataUrlToBytes(uri) {
+    const comma = uri.indexOf(',');
+    if (comma < 0) return null;
+    try {
+      const bin = atob(uri.slice(comma + 1));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function dataUrlMime(uri) {
+    const comma = uri.indexOf(',');
+    return comma > 5 ? uri.slice(5, comma).replace(/;base64$/i, '') : 'image/png';
+  }
+
+  // crypto.subtle 在非安全上下文（局域网 http）不可用：备一份纯 JS SHA-256。
+  function sha256HexSync(bytes) {
+    const K = [
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ];
+    const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    const len = bytes.length;
+    const padded = new Uint8Array(((len + 8) >> 6 << 6) + 64);
+    padded.set(bytes);
+    padded[len] = 0x80;
+    const view = new DataView(padded.buffer);
+    view.setUint32(padded.length - 4, len << 3, false);
+    view.setUint32(padded.length - 8, Math.floor(len / 536870912), false);
+    const w = new Uint32Array(64);
+    for (let off = 0; off < padded.length; off += 64) {
+      for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i += 1) {
+        const a = w[i - 15]; const b = w[i - 2];
+        const s0 = ((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3);
+        const s1 = ((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let a = H[0]; let b = H[1]; let c = H[2]; let d = H[3];
+      let e = H[4]; let f = H[5]; let g = H[6]; let h = H[7];
+      for (let i = 0; i < 64; i += 1) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0;
+        d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+      H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+    }
+    return H.map(function (n) { return n.toString(16).padStart(8, '0'); }).join('');
+  }
+
+  async function sha256Hex(bytes) {
+    if (window.crypto && window.crypto.subtle && window.crypto.subtle.digest) {
+      try {
+        const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+        return Array.prototype.map.call(new Uint8Array(digest), function (b) {
+          return b.toString(16).padStart(2, '0');
+        }).join('');
+      } catch (err) { /* 落到纯 JS 实现 */ }
+    }
+    return sha256HexSync(bytes);
+  }
+
+  // 插入时压缩：最长边 1600px、WebP 质量 0.8；动图（GIF / 动画 WebP / APNG）与
+  // SVG 原样保留，压缩结果不比原图小也保留原图。小图（≤64KB）不动，保住截图文字清晰度。
+  async function compressImageBlob(blob) {
+    const type = (blob.type || '').toLowerCase();
+    if (/^image\/(gif|svg\+xml|avif)$/.test(type) || blob.size <= 64 * 1024) return blob;
+    const head = new Uint8Array(await blob.slice(0, 1024).arrayBuffer());
+    const headText = Array.prototype.map.call(head, function (b) {
+      return b >= 32 && b < 127 ? String.fromCharCode(b) : '.';
+    }).join('');
+    if (type === 'image/webp' && headText.indexOf('ANIM') >= 0) return blob;
+    if (type === 'image/png' && headText.indexOf('acTL') >= 0) return blob;
+    let source = null;
+    let width = 0;
+    let height = 0;
+    let objectUrl = '';
+    try {
+      if (typeof createImageBitmap === 'function') {
+        source = await createImageBitmap(blob);
+        width = source.width;
+        height = source.height;
+      }
+    } catch (err) {
+      source = null;
+    }
+    if (!source) {
+      try {
+        objectUrl = URL.createObjectURL(blob);
+        source = await new Promise(function (resolve, reject) {
+          const image = new Image();
+          image.onload = function () { resolve(image); };
+          image.onerror = function () { reject(new Error('decode')); };
+          image.src = objectUrl;
+        });
+        width = source.naturalWidth;
+        height = source.naturalHeight;
+      } catch (err) {
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+        return blob;
+      }
+    }
+    try {
+      if (!width || !height) return blob;
+      const scale = Math.min(1, 1600 / Math.max(width, height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return blob;
+      ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+      const encoded = await new Promise(function (resolve) {
+        canvas.toBlob(function (result) { resolve(result); }, 'image/webp', 0.8);
+      });
+      if (encoded && encoded.size > 0 && encoded.size < blob.size) return encoded;
+      return blob;
+    } finally {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (source && typeof source.close === 'function') source.close();
+    }
+  }
+
+  /* 浏览器目录句柄：FSA 文件句柄拿不到父目录，首次外置时请用户选一次
+   * 「日历文件所在文件夹」，校验里面确有该 MD 后持久化，之后不再询问。 */
+  let assetsDirHandle = null;
+  let assetsDirFor = '';
+
+  async function storeAssetsDir(handle) {
+    try {
+      const db = await openHandleDb();
+      await new Promise(function (resolve, reject) {
+        const tx = db.transaction('handles', 'readwrite');
+        tx.objectStore('handles').put({ name: fileName, handle: handle }, 'assetsDir');
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+        tx.onabort = function () { reject(tx.error); };
+      });
+      db.close();
+    } catch (err) { /* 存不下只是下次再选一次 */ }
+  }
+
+  async function loadStoredAssetsDir() {
+    try {
+      const db = await openHandleDb();
+      const value = await new Promise(function (resolve, reject) {
+        const tx = db.transaction('handles', 'readonly');
+        const request = tx.objectStore('handles').get('assetsDir');
+        request.onsuccess = function () { resolve(request.result || null); };
+        request.onerror = function () { reject(request.error); };
+      });
+      db.close();
+      return value && value.handle ? value : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  async function dirPermission(handle, allowPrompt) {
+    try {
+      if (typeof handle.queryPermission !== 'function') return 'granted';
+      let permission = await handle.queryPermission({ mode: 'readwrite' });
+      if (permission !== 'granted' && allowPrompt && typeof handle.requestPermission === 'function') {
+        permission = await handle.requestPermission({ mode: 'readwrite' });
+      }
+      return permission;
+    } catch (err) {
+      return 'denied';
+    }
+  }
+
+  async function ensureAssetsDirHandle(allowPrompt) {
+    if (!supportsFsa || typeof window.showDirectoryPicker !== 'function') return null;
+    if (assetsDirHandle && assetsDirFor === fileName) {
+      if (await dirPermission(assetsDirHandle, allowPrompt) === 'granted') return assetsDirHandle;
+    }
+    const stored = await loadStoredAssetsDir();
+    if (stored && stored.name === fileName) {
+      assetsDirHandle = stored.handle;
+      assetsDirFor = fileName;
+      if (await dirPermission(assetsDirHandle, allowPrompt) === 'granted') return assetsDirHandle;
+    }
+    if (!allowPrompt) return null;
+    setNotice('图片将存进日历旁边的「' + assetsDirName() + '」附件文件夹，请选择日历文件所在文件夹', false);
+    let picked;
+    try {
+      picked = await window.showDirectoryPicker({ mode: 'readwrite', id: 'life-assets' });
+    } catch (err) {
+      return null;
+    }
+    if (fileName) {
+      try {
+        await picked.getFileHandle(fileName);
+      } catch (err) {
+        setNotice('所选文件夹里没有 ' + fileName + '，请选日历文件所在的文件夹', true);
+        return null;
+      }
+    }
+    assetsDirHandle = picked;
+    assetsDirFor = fileName;
+    await storeAssetsDir(picked);
+    return picked;
+  }
+
+  async function writeAssetViaDir(dirHandle, name, bytes) {
+    const folder = await dirHandle.getDirectoryHandle(assetsDirName(), { create: true });
+    let existing = null;
+    try { existing = await folder.getFileHandle(name); } catch (err) { existing = null; }
+    if (existing) {
+      const file = await existing.getFile();
+      if (file.size === bytes.length) return true;
+    }
+    const handle = await folder.getFileHandle(name, { create: true });
+    const writable = await handle.createWritable();
+    try {
+      await writable.write(bytes);
+      await writable.close();
+    } catch (err) {
+      try { await writable.abort(); } catch (ignored) { /* 忽略 */ }
+      throw err;
+    }
+    return true;
+  }
+
+  let inlineFallbackNoticed = false;
+  function noticeInlineFallback() {
+    if (inlineFallbackNoticed) return;
+    inlineFallbackNoticed = true;
+    setNotice('当前环境无法写入附件文件夹，图片已压缩内嵌进 MD（连接保存位置或云端后可外置）', false);
+  }
+
+  // 写入一张附件。allowPrompt=false 用于无用户手势的自动流程（云端拉取补图）。
+  // 通道优先级：原生桥 → 已授权目录句柄 → 本机服务（未连接 FSA 文件时）→
+  // 目录选择（有手势时问一次）→ 云端仓库；都不行由调用方回退压缩内嵌。
+  async function writeAssetBytes(name, bytes, mime, allowPrompt) {
+    if (!bytes || !bytes.length || bytes.length > ASSET_MAX_BYTES) return false;
+    const dir = assetsDirName();
+    if (bridgeFile()) {
+      const dataUrl = bytesToDataUrl(bytes, mime);
+      let res = await bridgeCallChecked(function () {
+        return LifeBridgeClient.saveAsset(dir, name, dataUrl);
+      });
+      if (res && res.needTree && allowPrompt) {
+        const pick = await bridgeCallChecked(function () {
+          return LifeBridgeClient.pickAssetsDir();
+        });
+        if (pick && pick.ok) {
+          res = await bridgeCallChecked(function () {
+            return LifeBridgeClient.saveAsset(dir, name, dataUrl);
+          });
+        }
+      }
+      return !!(res && res.ok);
+    }
+    const hasDirPicker = supportsFsa && typeof window.showDirectoryPicker === 'function';
+    if (hasDirPicker) {
+      const dirHandle = await ensureAssetsDirHandle(false);
+      if (dirHandle) {
+        try {
+          return await writeAssetViaDir(dirHandle, name, bytes);
+        } catch (err) { /* 落到其余通道 */ }
+      }
+    }
+    // 本机服务页且未用文件选择器连接别的文件：附件就写服务目录（MD 默认所在地）。
+    if (localServerAvailable() && !fileHandle) {
+      try {
+        const resp = await fetch('/api/asset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dir: dir, name: name, dataUrl: bytesToDataUrl(bytes, mime) })
+        });
+        const data = await resp.json();
+        if (data && data.ok) return true;
+      } catch (err) { /* 落到其余通道 */ }
+    }
+    if (hasDirPicker && allowPrompt) {
+      const dirHandle = await ensureAssetsDirHandle(true);
+      if (dirHandle) {
+        try {
+          return await writeAssetViaDir(dirHandle, name, bytes);
+        } catch (err) { /* 落到云端 */ }
+      }
+    }
+    if (CLOUD.cfg && window.LifeGithubSync && LifeGithubSync.pushAssets) {
+      // 静态托管（GitHub Pages 等）：附件直接进云端仓库，任何设备按引用拉取显示。
+      const path = dir + '/' + name;
+      const exists = await LifeGithubSync.assetExists(CLOUD.cfg, path);
+      if (!exists.ok) return false;
+      if (exists.exists) {
+        cloudAssetConfirmed.add(path);
+        return true;
+      }
+      const pushed = await LifeGithubSync.pushAssets(CLOUD.cfg, [{ path: path, base64: bytesToBase64(bytes) }]);
+      if (pushed && pushed.ok) cloudAssetConfirmed.add(path);
+      return !!(pushed && pushed.ok);
+    }
+    return false;
+  }
+
+  // 只探本地通道（桥 / 目录句柄 / 同源），不回源云端：云端补图与推送判重要用。
+  async function readLocalAssetBytes(ref) {
+    if (bridgeReady() && window.LifeBridgeClient) {
+      const res = await bridgeCallChecked(function () {
+        return LifeBridgeClient.readImage(ref);
+      });
+      if (res && res.ok && res.dataUrl) {
+        const bytes = dataUrlToBytes(res.dataUrl);
+        if (bytes) return { bytes: bytes, mime: dataUrlMime(res.dataUrl) };
+      }
+    }
+    if (assetsDirHandle && assetsDirFor === fileName &&
+        await dirPermission(assetsDirHandle, false) === 'granted') {
+      try {
+        const parts = ref.split('/');
+        const folder = await assetsDirHandle.getDirectoryHandle(parts[0]);
+        const handle = await folder.getFileHandle(parts[1]);
+        const file = await handle.getFile();
+        if (file.size <= ASSET_MAX_BYTES) {
+          return { bytes: new Uint8Array(await file.arrayBuffer()), mime: file.type || '' };
+        }
+      } catch (err) { /* 本地没有，继续 */ }
+    }
+    if (/^https?:$/.test(location.protocol)) {
+      try {
+        const url = new URL(ref, document.baseURI);
+        const resp = await fetch(url.href);
+        if (resp.ok) {
+          const type = resp.headers.get('content-type') || '';
+          if (type.indexOf('image/') === 0 || ASSET_REF_PATH_RE.test(ref)) {
+            const blob = await resp.blob();
+            if (blob.size <= ASSET_MAX_BYTES) {
+              return { bytes: new Uint8Array(await blob.arrayBuffer()), mime: type.split(';')[0] || blob.type };
+            }
+          }
+        }
+      } catch (err) { /* 继续 */ }
+    }
+    return null;
+  }
+
+  async function fetchCloudAssetBytes(ref) {
+    if (!CLOUD.cfg || !window.LifeGithubSync || !LifeGithubSync.fetchAsset) return null;
+    const res = await LifeGithubSync.fetchAsset(CLOUD.cfg, ref);
+    if (res && res.ok && res.exists && res.bytes) {
+      const ext = ref.slice(ref.lastIndexOf('.') + 1).toLowerCase();
+      return { bytes: res.bytes, mime: ASSET_EXT_MIME[ext] || 'image/png' };
+    }
+    return null;
+  }
+
+  // 新图入库：压缩 → 哈希命名 → 尝试外置；外置不成回退压缩内嵌。
+  async function ingestImageBlob(blob, allowPrompt) {
+    const prepared = await compressImageBlob(blob);
+    const bytes = new Uint8Array(await prepared.arrayBuffer());
+    const mime = prepared.type || blob.type || 'image/png';
+    const dataUrl = bytesToDataUrl(bytes, mime);
+    if (bytes.length > ASSET_MAX_BYTES) return { dataUrl: dataUrl };
+    const hash = await sha256Hex(bytes);
+    const ext = ASSET_MIME_EXT[mime.toLowerCase()] || 'png';
+    const name = hash.slice(0, 16) + '.' + ext;
+    const ok = await writeAssetBytes(name, bytes, mime, allowPrompt !== false);
+    if (ok) return { ref: assetsDirName() + '/' + name, dataUrl: dataUrl };
+    return { dataUrl: dataUrl };
+  }
+
+  function mimeForAssetRef(ref) {
+    const ext = ref.slice(ref.lastIndexOf('.') + 1).toLowerCase();
+    return ASSET_EXT_MIME[ext] || 'image/png';
+  }
+
   // 图片解析：本机绝对路径走原生桥/本机服务；相对路径桌面/安卓按 MD 目录、浏览器按同源。
+  // 附件引用（<base>.assets/哈希.ext）本地缺失时回源云端仓库，取回后顺手写回本地。
   function resolveLocalImage(src) {
     const abs = localAbsImagePath(src);
     const key = abs || unquoteImageSrc(src);
@@ -3372,8 +3903,7 @@
           } catch (err) { /* 落到本机服务 */ }
         }
         // 网页版由本机服务按绝对路径读图（仅回环地址页面可用，接口也只认本机）。
-        if (/^https?:$/.test(location.protocol) &&
-            /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname)) {
+        if (localServerAvailable()) {
           try {
             const resp = await fetch('/api/image?path=' + encodeURIComponent(abs));
             if (!resp.ok) return null;
@@ -3386,25 +3916,24 @@
         }
         return null;
       }
-      if (bridgeReady() && window.LifeBridgeClient) {
-        try {
-          const res = await window.LifeBridgeClient.readImage(key);
-          if (res && res.ok && res.dataUrl) return res.dataUrl;
-        } catch (err) { /* 落到同源 fetch */ }
+      const local = await readLocalAssetBytes(key);
+      if (local) return bytesToDataUrl(local.bytes, local.mime || mimeForAssetRef(key));
+      if (isAssetRef(key)) {
+        const remote = await fetchCloudAssetBytes(key);
+        if (remote) {
+          // 云端取回的附件写回本地（无手势流程，不弹目录选择），下次离线也能显示。
+          const name = key.slice(key.lastIndexOf('/') + 1);
+          writeAssetBytes(name, remote.bytes, remote.mime, false).catch(function () { /* 忽略 */ });
+          return bytesToDataUrl(remote.bytes, remote.mime);
+        }
       }
-      try {
-        const url = new URL(key, document.baseURI);
-        if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-        const resp = await fetch(url.href);
-        if (!resp.ok) return null;
-        const type = resp.headers.get('content-type') || '';
-        if (type && type.indexOf('image/') !== 0 && !IMG_EXT_RE.test(key)) return null;
-        return await blobToDataUrl(await resp.blob());
-      } catch (err) {
-        return null;
-      }
+      return null;
     })();
     imageSrcCache.set(key, task);
+    // 失败不长期缓存：云端稍后补上附件 / 用户连接目录后，重进页面即可再解析。
+    task.then(function (value) {
+      if (!value && imageSrcCache.get(key) === task) imageSrcCache.delete(key);
+    });
     return task;
   }
 
@@ -3478,16 +4007,71 @@
     });
   }
 
-  // 本机绝对路径图片不可携带：读到后内嵌进源码（≤2MB），换设备/浏览器不丢。
-  function embedLocalAbsImage(pre, img, src, notify) {
-    if (!localAbsImagePath(src) || img.dataset.absEmbedded) return;
-    img.dataset.absEmbedded = '1';
-    resolveLocalImage(src).then(function (dataUrl) {
-      if (!dataUrl || !img.isConnected || dataUrl.length > 2 * 1024 * 1024) return;
+  // 新图入库（粘贴 / 本机绝对路径 / 大内嵌图）：压缩 + 哈希去重后外置成附件引用；
+  // 没有可写通道时回退压缩内嵌，图片数据绝不丢。只改 marker 源码，显示走 blob 短地址。
+  function persistEditorImage(img, src, notify, pasteQueue) {
+    if (img.dataset.persistHandled) return;
+    const isAbs = !!localAbsImagePath(src);
+    const isData = /^data:image\//i.test(src);
+    const isBlob = src.indexOf('blob:') === 0 && !blobUriCache.has(src);
+    if (!isAbs && !isBlob && !(isData && src.length > INLINE_MIGRATE_MIN)) return;
+    img.dataset.persistHandled = '1';
+    const ready = (async function () {
+      if (isAbs) {
+        const dataUrl = await resolveLocalImage(src);
+        if (!dataUrl) return null;
+        const bytes = dataUrlToBytes(dataUrl);
+        return bytes ? new Blob([bytes], { type: dataUrlMime(dataUrl) }) : null;
+      }
+      if (isData) {
+        const bytes = dataUrlToBytes(src);
+        return bytes ? new Blob([bytes], { type: dataUrlMime(src) }) : null;
+      }
+      try {
+        const resp = await fetch(src);
+        if (!resp.ok) throw new Error('blob 失效');
+        return await resp.blob();
+      } catch (err) {
+        // 跨文档失效的 blob 用同次粘贴携带的位图文件兜底；
+        // 位图转 data URI 是异步的，短暂等待队列就绪，避免位图在手仍误报失效。
+        let queued = pasteQueue && pasteQueue.length ? pasteQueue.shift() : null;
+        if (!queued && pasteQueue) {
+          for (let i = 0; i < 15 && !queued; i += 1) {
+            await new Promise(function (resolve) { setTimeout(resolve, 100); });
+            if (pasteQueue.length) queued = pasteQueue.shift();
+          }
+        }
+        if (!queued) return null;
+        const bytes = dataUrlToBytes(queued);
+        return bytes ? new Blob([bytes], { type: dataUrlMime(queued) }) : null;
+      }
+    })();
+    ready.then(async function (blob) {
+      if (!img.isConnected) return;
+      if (!blob) {
+        if (isBlob) markImageBroken(img, src, '粘贴的图片已失效，请重新粘贴截图');
+        return;
+      }
+      let result;
+      try {
+        result = await ingestImageBlob(blob, true);
+      } catch (err) {
+        return;
+      }
+      if (!img.isConnected) return;
       const node = img.closest('.vditor-ir__node');
       const marker = node && node.querySelector('.vditor-ir__marker--link');
       if (!marker) return;
-      marker.textContent = dataUrl;
+      const value = result.ref || result.dataUrl;
+      if (value === src) return;
+      marker.textContent = value;
+      if (result.ref) {
+        img.src = dataUriToBlobUrl(result.dataUrl) || result.dataUrl;
+        delete img.dataset.srcUpgraded;
+      } else {
+        img.src = value.length >= IMG_FOLD_MIN ? (dataUriToBlobUrl(value) || value) : value;
+        if (!result.ref && !isData) noticeInlineFallback();
+      }
       notify();
     });
   }
@@ -3534,33 +4118,10 @@
         if (img.getAttribute('src') !== want) img.src = want;
       }
       applyEditorImageSize(img);
-      if (src.indexOf('blob:') !== 0) {
-        upgradeImageSrc(img, src);
-        watchImage(img);
-        embedLocalAbsImage(pre, img, src, notifyFolded);
-        return;
-      }
       watchImage(img);
-      if (img.dataset.blobHandled) return;
-      img.dataset.blobHandled = '1';
-      // 本应用自建的长效 blob（长 base64 的显示替身）：源码已完整，不必回读。
-      if (blobUriCache.has(src)) return;
-      fetch(src).then(function (r) {
-        if (!r.ok) throw new Error('blob 失效');
-        return r.blob();
-      }).then(blobToDataUrl).catch(function () {
-        return pasteQueue && pasteQueue.length ? pasteQueue.shift() : null;
-      }).then(function (dataUrl) {
-        if (!dataUrl || !img.isConnected) {
-          if (!dataUrl) markImageBroken(img, src, '粘贴的图片已失效，请重新粘贴截图');
-          return;
-        }
-        const node = img.closest('.vditor-ir__node');
-        const marker = node && node.querySelector('.vditor-ir__marker--link');
-        if (marker) marker.textContent = dataUrl;
-        img.src = dataUrl.length >= IMG_FOLD_MIN ? (dataUriToBlobUrl(dataUrl) || dataUrl) : dataUrl;
-        notifyFolded();
-      });
+      if (src.indexOf('blob:') === 0 && blobUriCache.has(src)) return;
+      upgradeImageSrc(img, src);
+      persistEditorImage(img, src, notifyFolded, pasteQueue);
     });
     // 行内 HTML <img>：IR 只展示源码，这里补一张真实渲染图（不动源码文本）。
     pre.querySelectorAll('[data-type="html-inline"], [data-type="html-block"]').forEach(function (node) {
@@ -3924,11 +4485,11 @@
           if (!file) return;
           blobToDataUrl(file).then(function (dataUrl) {
             pasteQueue.push(dataUrl);
-            // 队列只服务当前这次粘贴，10 秒后清掉防止陈旧图顶替。
+            // 队列只服务当前这次粘贴；压缩+写盘可能较慢，30 秒后清掉防止陈旧图顶替。
             setTimeout(function () {
               const i = pasteQueue.indexOf(dataUrl);
               if (i >= 0) pasteQueue.splice(i, 1);
-            }, 10000);
+            }, 30000);
           }).catch(function () { /* 忽略 */ });
         });
         scheduleImageUpgrade();
@@ -6570,7 +7131,8 @@
 
   /* ---------------- Markdown 导入 / 导出 ---------------- */
 
-  const MD_MAX_BYTES = 5 * 1024 * 1024;
+  // 图片外置后 MD 本体只有纯文本；上限放宽到 20 MB，兜底容纳未外置的内嵌图。
+  const MD_MAX_BYTES = 20 * 1024 * 1024;
 
   function pad2(value) {
     return String(value).padStart(2, '0');
@@ -6806,8 +7368,28 @@
       if (value.trim()) apply(value);
     }
 
+    // 代码围栏内的「##### …」是正文不是结构：跟踪 ``` / ~~~ 开合，
+    // 围栏期间所有行都归入当前字段（自产文件已转义 # 行，这里主要保护手写/外部 MD）。
+    let fence = '';
     lines.forEach(function (line) {
       let match;
+
+      // 廉价门槛：只有反引号/波浪线/缩进行或围栏已打开时才跑正则，正文行零开销。
+      const first = line.charCodeAt(0);
+      if (fence || first === 96 || first === 126 || first === 32) {
+        const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+        if (fenceMatch) {
+          const mark = fenceMatch[1].charAt(0);
+          if (!fence) fence = mark;
+          else if (mark === fence) fence = '';
+          if (target) target.lines.push(line);
+          return;
+        }
+        if (fence) {
+          if (target) target.lines.push(line);
+          return;
+        }
+      }
 
       // 快速通道：正文行远多于结构行。除电影清单的「-」条目外，所有结构行都以
       // 「#」开头，因此非 # 行可以直接归入当前字段，不必逐行跑十来条正则。
@@ -7059,7 +7641,7 @@
   function importTextFile(file) {
     if (!file) return;
     if (file.size > MD_MAX_BYTES) {
-      setNotice('文件超过 5 MB，无法导入', true);
+      setNotice('文件超过 20 MB，无法导入', true);
       return;
     }
     if (dirty && !window.confirm('导入会替换当前未同步的内容，继续吗？')) return;
@@ -7083,9 +7665,11 @@
       refreshMovieEntry();
       bridgeLibraryIds(4);
       const stats = countData();
+      const inlineInfo = inlineImageStats();
       setNotice('已导入 ' + file.name + ' · 未连接文件' +
         (supportsFsa ? '，点「选择保存位置」选中该文件即可自动同步' : '，修改需导出') +
-        (parsed.warnings ? '，跳过 ' + parsed.warnings + ' 处异常日期' : ''), false);
+        (parsed.warnings ? '，跳过 ' + parsed.warnings + ' 处异常日期' : '') +
+        (inlineInfo.count ? ' · 含 ' + inlineInfo.count + ' 张内嵌大图，可在设置里一键外置瘦身' : ''), false);
       if (CLOUD.cfg) scheduleCloudPush();
     }).catch(function (err) {
       setNotice(err && err.message ? err.message : '导入失败，请确认文件格式', true);
@@ -7133,7 +7717,34 @@
     });
   }
 
-  function exportMarkdown() {
+  // 导出自包含副本：把附件引用还原成内嵌 data URI，单文件即可分享 / 迁移。
+  async function inlineAssetsForExport(text) {
+    const refs = collectAssetRefs(text);
+    if (!refs.length) return { text: text, missing: 0 };
+    const replacements = new Map();
+    let missing = 0;
+    for (let i = 0; i < refs.length; i += 1) {
+      const ref = refs[i];
+      let data = await readLocalAssetBytes(ref);
+      if (!data) data = await fetchCloudAssetBytes(ref);
+      if (!data) {
+        const resolved = await resolveLocalImage(ref);
+        if (resolved) {
+          const bytes = dataUrlToBytes(resolved);
+          if (bytes) data = { bytes: bytes, mime: dataUrlMime(resolved) };
+        }
+      }
+      if (data) replacements.set(ref, bytesToDataUrl(data.bytes, data.mime || mimeForAssetRef(ref)));
+      else missing += 1;
+    }
+    let out = String(text);
+    replacements.forEach(function (dataUrl, ref) {
+      out = out.split(ref).join(dataUrl);
+    });
+    return { text: out, missing: missing };
+  }
+
+  async function exportMarkdown() {
     if (flushVditorEditors()) {
       dirty = true;
       editRevision += 1;
@@ -7142,9 +7753,20 @@
     const name = isCopy
       ? '人生日历-副本-' + dayStamp() + '.md'
       : (fileName || '人生日历-' + dayStamp() + '.md');
+    let content;
+    let missing = 0;
+    try {
+      const inlined = await inlineAssetsForExport(buildMarkdown());
+      content = inlined.text;
+      missing = inlined.missing;
+    } catch (err) {
+      setNotice('导出失败，请重试', true);
+      return;
+    }
+    const missingNote = missing ? ' · ' + missing + ' 张图片字节缺失，保留引用' : '';
     // 安卓 WebView 不支持 <a download>：导出副本走原生 SAF，让用户选导出位置。
     if (bridgeReady() && LifeBridgeClient.platform() === 'android') {
-      LifeBridgeClient.exportCopy(name, buildMarkdown()).then(function (res) {
+      LifeBridgeClient.exportCopy(name, content).then(function (res) {
         if (res && res.canceled) { setNotice('已取消导出', false); return; }
         if (!res || !res.ok) {
           setNotice('导出失败：' + ((res && res.error) || '未知错误'), true);
@@ -7152,12 +7774,13 @@
         }
         const stats = countData();
         setNotice('已导出 ' + (res.name || name) + ' · ' +
-          stats.years + ' 年 · ' + stats.days + ' 天记录', false);
+          stats.years + ' 年 · ' + stats.days + ' 天记录' + missingNote, false);
+      }).catch(function (err) {
+        setNotice('导出失败：' + describeFileError(err), true);
       });
       return;
     }
     try {
-      const content = buildMarkdown();
       const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -7172,10 +7795,93 @@
       if (!isCopy && !fileName) fileName = name;
       const stats = countData();
       setNotice((isCopy ? '已下载副本 ' : '已导出 ') + name + ' · ' +
-        stats.years + ' 年 · ' + stats.days + ' 天记录', false);
+        stats.years + ' 年 · ' + stats.days + ' 天记录' + missingNote, false);
     } catch (err) {
       setNotice('导出失败，请重试', true);
     }
+  }
+
+  /* ---- 存量内嵌图迁移：一键把 MD 里的大内嵌图外置成附件引用，文件立刻瘦身 ---- */
+  const INLINE_SCAN_RE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi;
+
+  function collectInlineImages(text) {
+    const out = [];
+    const re = new RegExp(INLINE_SCAN_RE.source, 'gi');
+    let match;
+    while ((match = re.exec(String(text || '')))) {
+      if (match[0].length > INLINE_MIGRATE_MIN && out.indexOf(match[0]) < 0) out.push(match[0]);
+    }
+    return out;
+  }
+
+  function inlineImageStats() {
+    const uris = collectInlineImages(buildMarkdown());
+    let bytes = 0;
+    uris.forEach(function (uri) { bytes += uri.length; });
+    return { count: uris.length, chars: bytes };
+  }
+
+  let migratingImages = false;
+  async function migrateInlineImages() {
+    if (migratingImages) return;
+    if (flushVditorEditors()) {
+      dirty = true;
+      editRevision += 1;
+    }
+    const uris = collectInlineImages(buildMarkdown());
+    if (!uris.length) {
+      setNotice('没有需要外置的内嵌图片', false);
+      return;
+    }
+    migratingImages = true;
+    setNotice('正在外置 ' + uris.length + ' 张内嵌图片…', false);
+    const replacements = new Map();
+    let failed = 0;
+    try {
+      for (let i = 0; i < uris.length; i += 1) {
+        const uri = uris[i];
+        const bytes = dataUrlToBytes(uri);
+        if (!bytes) { failed += 1; continue; }
+        const blob = new Blob([bytes], { type: dataUrlMime(uri) });
+        const result = await ingestImageBlob(blob, true);
+        if (result.ref) replacements.set(uri, result.ref);
+        else failed += 1;
+      }
+    } finally {
+      migratingImages = false;
+    }
+    if (replacements.size) {
+      const rewrite = function (value) {
+        let text = String(value || '');
+        replacements.forEach(function (ref, uri) { text = text.split(uri).join(ref); });
+        return text;
+      };
+      Object.keys(state.years).forEach(function (yearKey) {
+        const year = state.years[yearKey];
+        if (!year || typeof year !== 'object') return;
+        year.plan = rewrite(year.plan);
+        Object.keys(year.months || {}).forEach(function (monthKey) {
+          const month = year.months[monthKey];
+          if (!month || typeof month !== 'object') return;
+          month.plan = rewrite(month.plan);
+          Object.keys(month.days || {}).forEach(function (dayKey) {
+            const day = month.days[dayKey];
+            if (!day || typeof day !== 'object') return;
+            day.journal = rewrite(day.journal);
+            day.highlights = rewrite(day.highlights);
+            day.next = rewrite(day.next);
+          });
+        });
+      });
+      markDirty();
+      currentKey = '';
+      render();
+    }
+    const done = replacements.size;
+    setNotice(done
+      ? '已外置 ' + done + ' 张图片到「' + assetsDirName() + '」' +
+        (failed ? ' · ' + failed + ' 张未能外置，仍保留内嵌' : '')
+      : '图片未能外置：请先连接保存位置或云端同步', !done);
   }
 
   /* ---------------- 路由 ---------------- */

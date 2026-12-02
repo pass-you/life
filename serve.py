@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """人生日历 · 本地服务
 
-只做一件事：托管网站静态文件（index.html、assets/…），并提供一个本机停止接口。
+托管网站静态文件（index.html、assets/…），提供本机停止接口，
+以及图片附件的读（/api/image）写（/api/asset）接口——MD 外置图片就落在服务目录里。
 
 「找电影」的片源已经改成 TMDB，由浏览器直连官方接口（api.tmdb.org 国内可直连、
 返回 CORS 头），不再需要本机代理豆瓣，所以这里没有任何第三方请求。
@@ -17,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
 import json
 import mimetypes
@@ -25,6 +27,7 @@ import re
 import socket
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,6 +45,11 @@ IMAGE_MIME = {
     ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
     ".svg": "image/svg+xml", ".avif": "image/avif", ".ico": "image/x-icon",
 }
+
+ASSET_NAME_RE = re.compile(r"^[0-9a-f]{16}\.(?:png|jpe?g|gif|webp|bmp|svg|avif|ico)$")
+ASSET_DIR_RE = re.compile(r"^[^\\/]{1,80}\.assets$")
+ASSET_MAX_BYTES = 8 * 1024 * 1024
+DATA_URI_RE = re.compile(r"^data:image/[a-z0-9.+-]+;base64,", re.I)
 
 
 def health_url(host: str, port: int) -> str:
@@ -111,10 +119,84 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/image":
             self.handle_image(head_only)
             return
+        if path == "/api/asset":
+            self.send_json(405, {"error": "只支持 POST 写入附件"})
+            return
         try:
             self.handle_static(path, head_only)
         except BrokenPipeError:
             pass
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path != "/api/asset":
+            self.send_json(404, {"error": "not found"})
+            return
+        self.handle_asset_write()
+
+    def local_only(self, what: str) -> bool:
+        """图片/附件接口只认本机回环客户端 + 本机页面 Origin。"""
+        remote = self.client_address[0] if self.client_address else ""
+        if remote not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            self.send_json(403, {"error": "只允许本机" + what})
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not LOCAL_ORIGIN.match(origin):
+            self.send_json(403, {"error": "只允许本机页面" + what})
+            return False
+        return True
+
+    def handle_asset_write(self) -> None:
+        """把图片字节写进服务目录下的 <base>.assets/ 附件文件夹（内容哈希命名去重）。"""
+        if not self.local_only("写入图片"):
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        # base64 膨胀 4/3，再加 JSON 包装余量。
+        if length <= 0 or length > ASSET_MAX_BYTES * 4 // 3 + 65536:
+            self.send_json(400, {"error": "附件为空或超过 8 MB"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self.send_json(400, {"error": "请求格式不正确"})
+            return
+        directory = str(payload.get("dir") or "")
+        name = str(payload.get("name") or "")
+        data_url = str(payload.get("dataUrl") or "")
+        if not ASSET_DIR_RE.match(directory) or ".." in directory:
+            self.send_json(400, {"error": "附件目录名不合法"})
+            return
+        if not ASSET_NAME_RE.match(name):
+            self.send_json(400, {"error": "附件文件名不合法"})
+            return
+        if not DATA_URI_RE.match(data_url):
+            self.send_json(400, {"error": "只支持 base64 图片数据"})
+            return
+        try:
+            data = base64.b64decode(data_url.split(",", 1)[1], validate=True)
+        except (ValueError, IndexError):
+            self.send_json(400, {"error": "图片数据损坏"})
+            return
+        if not data or len(data) > ASSET_MAX_BYTES:
+            self.send_json(400, {"error": "附件为空或超过 8 MB"})
+            return
+        folder = BASE_DIR / directory
+        target = folder / name
+        try:
+            if target.is_file() and target.stat().st_size == len(data):
+                self.send_json(200, {"ok": True, "existing": True})
+                return
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp = folder / (name + ".tmp-%d" % int(time.time() * 1000))
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+        except OSError as exc:
+            self.send_json(500, {"error": "写入失败：" + str(exc)})
+            return
+        self.send_json(200, {"ok": True})
 
     def handle_image(self, head_only: bool) -> None:
         """按绝对路径读本机图片：MD 里写了 C:\\… 这类路径时网页也能显示。
@@ -176,7 +258,8 @@ class Handler(BaseHTTPRequestHandler):
     def handle_static(self, path: str, head_only: bool) -> None:
         if path == "/":
             path = "/index.html"
-        relative = path.lstrip("/")
+        # 浏览器对中文路径（如「人生日历.assets/…」）做百分号编码，先解码再落盘定位。
+        relative = urllib.parse.unquote(path.lstrip("/"))
         target = (BASE_DIR / relative).resolve()
         try:
             inside = os.path.commonpath([str(BASE_DIR), str(target)]) == str(BASE_DIR)
