@@ -1,16 +1,16 @@
 {
-  "version": "1.2.16",
-  "notes": "v1.2.16 Markdown 编辑器全面升级：Typora 式全语法实时渲染（图片全形态/高亮/公式/mermaid/代码高亮/任务列表/脚注）；本机路径图片可显示并自动内嵌进 MD；点击图片全屏放大、可调显示大小并随 MD 保存；大内嵌图不再卡顿；日页面三块笔记同宽同高纵向排列",
+  "version": "1.2.17",
+  "notes": "v1.2.17 图片外置附件与粘贴修复：MD 只存相对路径、图片压缩+SHA-256去重写入 assets 文件夹，设置可一键外置存量内嵌图，导出仍自包含；粘贴/拖入图片不再卡死（捕获阶段接管，4MB 截图实测 1ms）、新图自动调节显示比例、尺寸浮条悬停即显；GitHub 同步附件增量 push/pull；MD 上限 20MB",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 19450581,
-    "sha256": "bbd47605b44ae6a905e8dd25cbaea79df52fe3f7246f3e06f38ceeabd972520d"
+    "size": 19238975,
+    "sha256": "1ed60af8660c5d6e76df3bd0450f16a6f022ff515e8dea201f39cf713cdfc8e6"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 5944903,
-    "sha256": "60b1ad91a79809ccb946a00e45aae37b0ac51d8ddc988eec2605bf9b649004f0"
+    "size": 5741065,
+    "sha256": "abdfcdddad655ce2b8853d2febef925ff0970537f218542cf5790d38c95960b4"
   }
 }
