@@ -2054,7 +2054,7 @@ main,
 
 .day-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr;
   gap: 16px;
   margin-top: 16px;
 }
@@ -2064,7 +2064,7 @@ main,
 }
 
 .day-grid textarea {
-  min-height: 150px;
+  min-height: 260px;
 }
 
 /* ---------- 记账 ---------- */
@@ -2722,16 +2722,6 @@ body.modal-open {
 }
 
 /* ---------- 响应式 ---------- */
-
-@media (max-width: 860px) {
-  .day-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .day-grid textarea {
-    min-height: 140px;
-  }
-}
 
 @media (max-width: 720px) {
   /* 顶栏：品牌居左，主题 + 设置右列；面包屑独立一行 */

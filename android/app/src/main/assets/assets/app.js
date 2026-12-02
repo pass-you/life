@@ -4648,13 +4648,13 @@
       return node ? node.highlights : '';
     }, function (value) {
       dayNode(year, month, day, true).highlights = value;
-    }, 180, '每行一件，比如早起散步、读完一章书、和朋友吃饭。');
+    }, 300, '每行一件，比如早起散步、读完一章书、和朋友吃饭。');
 
     bindVditorField('#next-md-editor', function () {
       return node ? node.next : '';
     }, function (value) {
       dayNode(year, month, day, true).next = value;
-    }, 180, '明天想先做的一两件事……');
+    }, 300, '明天想先做的一两件事……');
 
     wireReview('day', year, month, day);
     wireExpenseEntry(year, month, day);
