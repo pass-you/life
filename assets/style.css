@@ -841,6 +841,55 @@ textarea:focus {
   border-radius: 8px;
 }
 
+/* 失效图片：编辑器内隐藏裂图，用占位胶囊提示（纯 CSS，不污染 Markdown 源码） */
+.md-field .vditor-ir .vditor-reset .md-img-broken img {
+  display: none;
+}
+
+.md-field .vditor-ir .vditor-reset .md-img-broken::after {
+  content: "🖼 " attr(data-img-label);
+  display: inline-block;
+  max-width: 100%;
+  margin: 2px 4px;
+  padding: 3px 10px;
+  border: 1px dashed var(--accent-line);
+  border-radius: 999px;
+  background: var(--accent-ghost);
+  color: var(--muted);
+  font-size: 0.85em;
+  vertical-align: middle;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-field .vditor-ir .vditor-reset img.md-html-img {
+  display: block;
+  margin: 6px 0;
+}
+
+.md-img-missing {
+  display: inline-block;
+  max-width: 100%;
+  margin: 2px 4px;
+  padding: 3px 10px;
+  border: 1px dashed var(--accent-line);
+  border-radius: 999px;
+  background: var(--accent-ghost);
+  color: var(--muted);
+  font-size: 0.85em;
+  vertical-align: middle;
+}
+
+.md-body mark,
+.md-rendered mark,
+.md-field .vditor-ir mark {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: inherit;
+}
+
 .md-field .vditor-panel {
   border-color: var(--line);
 }

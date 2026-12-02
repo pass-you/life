@@ -313,6 +313,7 @@ class MainActivity : AppCompatActivity() {
                 "write_file" -> writeFile(args)
                 "restore_saved_file" -> restoreFile()
                 "clear_saved_file" -> clearFile()
+                "read_image" -> readImage(args)
                 "check_update" -> checkUpdate(callId)
                 "apply_update" -> applyUpdate(callId)
                 else -> "{\"ok\":false,\"error\":\"unknown method $method\"}"
@@ -362,6 +363,50 @@ class MainActivity : AppCompatActivity() {
             "{\"ok\":true}"
         } catch (e: Exception) {
             "{\"ok\":false,\"error\":\"写入失败：${e.message}\"}"
+        }
+    }
+
+    /** 相对路径图片：尝试按 MD 同目录的兄弟文档读取（SAF 授权可能只覆盖 MD 本身，
+     *  失败时网页显示占位提示；粘贴/内嵌图片不受影响）。 */
+    private fun readImage(args: JSONObject): String {
+        val raw = args.optString("path").trim()
+        if (raw.isEmpty() || raw.startsWith("http") || raw.startsWith("data:")) {
+            return "{\"ok\":false,\"error\":\"只支持本地相对路径\"}"
+        }
+        if (raw.contains("..")) return "{\"ok\":false,\"error\":\"图片路径不合法\"}"
+        val uri = savedUri ?: return "{\"ok\":false,\"error\":\"尚未选择保存位置\"}"
+        val mime = when (raw.substringAfterLast('.', "").lowercase()) {
+            "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"; "gif" -> "image/gif"
+            "webp" -> "image/webp"; "bmp" -> "image/bmp"; "svg" -> "image/svg+xml"
+            "avif" -> "image/avif"; "ico" -> "image/x-icon"
+            else -> return "{\"ok\":false,\"error\":\"不支持的图片类型\"}"
+        }
+        return try {
+            val docId = android.provider.DocumentsContract.getDocumentId(uri)
+            val sep = docId.lastIndexOf(':')
+            val slash = docId.lastIndexOf('/')
+            if (slash < 0 || slash < sep) return "{\"ok\":false,\"error\":\"找不到图片文件\"}"
+            val siblingId = docId.substring(0, slash + 1) + raw
+            val sibling = android.provider.DocumentsContract.buildDocumentUri(uri.authority, siblingId)
+            val bytes = contentResolver.openInputStream(sibling)?.use { input ->
+                val buf = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(64 * 1024)
+                var total = 0
+                while (true) {
+                    val n = input.read(chunk)
+                    if (n <= 0) break
+                    total += n
+                    if (total > 8 * 1024 * 1024) return "{\"ok\":false,\"error\":\"图片超过 8 MB\"}"
+                    buf.write(chunk, 0, n)
+                }
+                buf.toByteArray()
+            } ?: return "{\"ok\":false,\"error\":\"找不到图片文件\"}"
+            val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            "{\"ok\":true,\"dataUrl\":\"data:$mime;base64,$b64\"}"
+        } catch (e: SecurityException) {
+            "{\"ok\":false,\"error\":\"系统未授权读取图片文件\"}"
+        } catch (e: Exception) {
+            "{\"ok\":false,\"error\":\"找不到图片文件\"}"
         }
     }
 

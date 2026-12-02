@@ -146,6 +146,7 @@
     writeFile: function (text) { return call('write_file', { text: text }); },
     restoreSavedFile: function () { return call('restore_saved_file', {}); },
     clearSavedFile: function () { return call('clear_saved_file', {}); },
+    readImage: function (path) { return call('read_image', { path: path || '' }); },
     checkUpdate: function () { return call('check_update', {}); },
     applyUpdate: function () { return call('apply_update', {}); },
     /* 安卓壳导出副本（SAF 选位置）；桌面 / 浏览器仍走 <a download>。 */

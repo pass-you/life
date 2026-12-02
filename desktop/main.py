@@ -290,6 +290,41 @@ class Bridge:
         save_config(cfg)
         return result()
 
+    def op_read_image(self, args) -> str:
+        """按 MD 文件所在目录解析相对路径图片，返回 data URL 给网页显示。"""
+        raw = args.get("path")
+        if not isinstance(raw, str) or not raw.strip():
+            return result(False, error="图片路径为空")
+        if raw.startswith(("http://", "https://", "data:")):
+            return result(False, error="只支持本地相对路径")
+        base = Path(self.saved_path).parent if self.saved_path else Path.cwd()
+        target = (base / raw).resolve()
+        # 只允许读 MD 同目录及其子目录内的图片，防目录穿越。
+        try:
+            inside = os.path.commonpath([str(base.resolve()), str(target)]) == str(base.resolve())
+        except ValueError:
+            inside = False
+        if not inside:
+            return result(False, error="图片不在日历文件目录内")
+        suffix = target.suffix.lower()
+        mime = {
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+            ".svg": "image/svg+xml", ".avif": "image/avif", ".ico": "image/x-icon",
+        }.get(suffix)
+        if not mime:
+            return result(False, error="不支持的图片类型")
+        if not target.is_file():
+            return result(False, error="找不到图片文件")
+        try:
+            data = target.read_bytes()
+        except OSError as exc:
+            return result(False, error="读取失败：" + str(exc))
+        if len(data) > 8 * 1024 * 1024:
+            return result(False, error="图片超过 8 MB")
+        import base64
+        return result(dataUrl="data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii")))
+
     def _release_url(self, relative_or_url: str) -> str:
         if relative_or_url.startswith("http"):
             return urllib.parse.quote(relative_or_url, safe=":/?#[]@!$&'()*+,;=%")

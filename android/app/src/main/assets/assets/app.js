@@ -3045,11 +3045,16 @@
   function renderInlineMarkdown(raw) {
     const codes = [];
     const links = [];
+    const images = [];
     let source = String(raw);
 
     source = source.replace(/`([^`\n]+)`/g, function (match, code) {
       codes.push(code);
       return '\u0000C' + (codes.length - 1) + '\u0000';
+    });
+    source = source.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, function (match, alt, url) {
+      images.push({ alt: alt, url: url });
+      return '\u0000I' + (images.length - 1) + '\u0000';
     });
     source = source.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (match, label, url) {
       links.push({ label: label, url: url });
@@ -3062,9 +3067,19 @@
     text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
     text = text.replace(/(^|[^_])_([^_\n]+)_/g, '$1<em>$2</em>');
     text = text.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+    text = text.replace(/==([^=\n]+)==/g, '<mark>$1</mark>');
 
     text = text.replace(/\u0000C(\d+)\u0000/g, function (match, index) {
       return '<code>' + esc(codes[Number(index)]) + '</code>';
+    });
+    text = text.replace(/\u0000I(\d+)\u0000/g, function (match, index) {
+      const image = images[Number(index)];
+      const url = String(image.url || '');
+      const safe = /^(https?:\/\/|data:image\/)/i.test(url) ? url : '';
+      // 相对路径图片保留原 src，decorateMarkdown 再按目录解析。
+      const src = safe || (!/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : '');
+      if (!src) return esc(image.alt || '');
+      return '<img src="' + esc(src) + '" alt="' + esc(image.alt) + '">';
     });
     text = text.replace(/\u0000L(\d+)\u0000/g, function (match, index) {
       const link = links[Number(index)];
@@ -3078,8 +3093,30 @@
 
   function renderMarkdown(source) {
     const text = String(source || '');
+    // 首选 Vditor 自带的 Lute：高亮、公式、mermaid、任务列表、脚注与编辑器同一套解析。
+    if (window.Lute && typeof window.Lute.New === 'function') {
+      try {
+        if (!previewLute) previewLute = window.Lute.New();
+        if (previewLute.SetMark) previewLute.SetMark(true);
+        // sub/sup 与编辑器保持一致关闭：Vditor IR 粘贴链路对 ~x~/^x^ 的往返
+        // 会写坏源码（保真优先，且 Typora 默认也不开启这两个扩展）。
+        if (previewLute.SetSanitize) previewLute.SetSanitize(true);
+        if (previewLute.SetGFMAutoLink) previewLute.SetGFMAutoLink(true);
+        const html = previewLute.Md2HTML(text);
+        return window.DOMPurify
+          ? window.DOMPurify.sanitize(html, {
+            USE_PROFILES: { html: true },
+            FORBID_TAGS: ['style', 'iframe', 'form', 'object', 'embed'],
+            FORBID_ATTR: ['style']
+          })
+          : html;
+      } catch (err) {
+        /* fall through */
+      }
+    }
     if (window.marked && typeof window.marked.parse === 'function' && window.DOMPurify) {
       try {
+        ensureMarkedExtensions();
         const html = window.marked.parse(text, { gfm: true, breaks: true });
         return window.DOMPurify.sanitize(html, {
           USE_PROFILES: { html: true },
@@ -3093,6 +3130,26 @@
     return renderMarkdownFallback(text);
   }
 
+  let previewLute = null;
+  let markedExtended = false;
+
+  function ensureMarkedExtensions() {
+    if (markedExtended || !window.marked || typeof window.marked.use !== 'function') return;
+    markedExtended = true;
+    // Typora 扩展语法：==高亮==（marked 默认不认）。sub/sup 不开，与编辑器一致。
+    window.marked.use({ extensions: [
+      {
+        name: 'mdMark', level: 'inline',
+        start: function (src) { return src.indexOf('=='); },
+        tokenizer: function (src) {
+          const m = /^==([^=\n]+)==/.exec(src);
+          if (m) return { type: 'mdMark', raw: m[0], text: m[1] };
+        },
+        renderer: function (token) { return '<mark>' + this.parser.parseInline(token.text) + '</mark>'; }
+      }
+    ] });
+  }
+
   function decorateMarkdown(root) {
     if (!root) return;
     root.querySelectorAll('a').forEach(function (link) {
@@ -3102,7 +3159,28 @@
     root.querySelectorAll('img').forEach(function (img) {
       img.loading = 'lazy';
       img.decoding = 'async';
+      upgradeImageSrc(img);
+      watchImage(img);
     });
+    renderPreviewExtras(root);
+  }
+
+  // Lute 输出里公式/图表是待渲染的占位；用 Vditor 的静态渲染器补齐（资源已内置本地）。
+  function renderPreviewExtras(root) {
+    if (!window.Vditor) return;
+    const opts = { cdn: 'assets/vendor/vditor', math: { engine: 'KaTeX' } };
+    try {
+      if (root.querySelector('.language-math') && window.Vditor.mathRender) {
+        window.Vditor.mathRender(root, opts);
+      }
+      if (root.querySelector('.language-mermaid') && window.Vditor.mermaidRender) {
+        window.Vditor.mermaidRender(root, 'assets/vendor/vditor', 'classic');
+      }
+      if (root.querySelector('pre code') && window.Vditor.highlightRender) {
+        window.Vditor.highlightRender({ enable: true, style: 'github', lineNumber: false },
+          root, 'assets/vendor/vditor');
+      }
+    } catch (err) { /* 渲染扩展失败不影响正文 */ }
   }
 
   function renderMarkdownFallback(source) {
@@ -3196,11 +3274,161 @@
     return out.join('');
   }
 
+  /* ---- 图片显示：相对路径解析 / 粘贴 blob 内嵌 / 失效占位 ----
+   * 编辑器里只改 img.src 与节点 class/data 属性（不动 marker 文本），
+   * getValue 仍返回用户原始 Markdown；blob 内嵌是唯一改写源码的场景。 */
+  const IMG_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)(\?|#|$)/i;
+  const imageSrcCache = new Map();
+
+  function isInlineOrRemoteSrc(src) {
+    return /^(data:|https?:|blob:)/i.test(src || '');
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise(function (resolve, reject) {
+      const reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result)); };
+      reader.onerror = function () { reject(reader.error || new Error('读取失败')); };
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  // 相对路径图片：桌面/安卓壳走原生桥按 MD 所在目录读；浏览器按页面同源 fetch。
+  function resolveLocalImage(src) {
+    if (imageSrcCache.has(src)) return imageSrcCache.get(src);
+    const task = (async function () {
+      if (bridgeReady() && window.LifeBridgeClient) {
+        try {
+          const res = await window.LifeBridgeClient.readImage(src);
+          if (res && res.ok && res.dataUrl) return res.dataUrl;
+        } catch (err) { /* 落到同源 fetch */ }
+      }
+      try {
+        const url = new URL(src, document.baseURI);
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+        const resp = await fetch(url.href);
+        if (!resp.ok) return null;
+        const type = resp.headers.get('content-type') || '';
+        if (type && type.indexOf('image/') !== 0 && !IMG_EXT_RE.test(src)) return null;
+        return await blobToDataUrl(await resp.blob());
+      } catch (err) {
+        return null;
+      }
+    })();
+    imageSrcCache.set(src, task);
+    return task;
+  }
+
+  function imageLabel(img, src) {
+    const alt = (img.getAttribute('alt') || '').trim();
+    const short = String(src || '').replace(/^data:[^,]+,/, '内嵌图片');
+    return alt || (short.length > 48 ? short.slice(0, 48) + '…' : short);
+  }
+
+  function markImageBroken(img, src, hint) {
+    const node = img.closest('.vditor-ir__node');
+    if (node) {
+      // 编辑器内：伪元素占位，不往 DOM 塞文本，避免污染 getValue。
+      node.classList.add('md-img-broken');
+      node.setAttribute('data-img-label', imageLabel(img, src) + (hint ? ' · ' + hint : ''));
+      return;
+    }
+    if (img.dataset.brokenHandled) return;
+    img.dataset.brokenHandled = '1';
+    const badge = document.createElement('span');
+    badge.className = 'md-img-missing';
+    badge.textContent = '🖼 ' + imageLabel(img, src) + (hint ? ' · ' + hint : '');
+    img.replaceWith(badge);
+  }
+
+  function watchImage(img) {
+    if (img.dataset.imgWatched) return;
+    img.dataset.imgWatched = '1';
+    img.addEventListener('error', function () {
+      markImageBroken(img, img.getAttribute('src') || '', '图片无法加载');
+    });
+    img.addEventListener('load', function () {
+      const node = img.closest('.vditor-ir__node');
+      if (node) node.classList.remove('md-img-broken');
+    });
+    if (img.complete && img.naturalWidth === 0 && img.getAttribute('src')) {
+      markImageBroken(img, img.getAttribute('src'), '图片无法加载');
+    }
+  }
+
+  // 相对路径只改显示 src，Markdown 源码保持相对路径（文件可携带迁移）。
+  function upgradeImageSrc(img) {
+    const src = img.getAttribute('src') || '';
+    if (!src || isInlineOrRemoteSrc(src) || img.dataset.srcUpgraded) return;
+    img.dataset.srcUpgraded = '1';
+    resolveLocalImage(src).then(function (dataUrl) {
+      if (!img.isConnected) return;
+      if (dataUrl) {
+        img.src = dataUrl;
+      } else {
+        markImageBroken(img, src, bridgeReady() ? '找不到图片文件' : '需与网页同目录或改用外链');
+      }
+    });
+  }
+
+  // 粘贴富文本带来的 blob: 图片：会话内能读就转成 data URI 写回源码（持久化）；
+  // 跨文档失效的 blob 用同次粘贴携带的位图文件兜底。
+  function upgradeEditorImages(pre, pasteQueue) {
+    const imgs = Array.prototype.slice.call(pre.querySelectorAll('img'));
+    imgs.forEach(function (img) {
+      watchImage(img);
+      const src = img.getAttribute('src') || '';
+      if (src.indexOf('blob:') === 0) {
+        if (img.dataset.blobHandled) return;
+        img.dataset.blobHandled = '1';
+        fetch(src).then(function (r) {
+          if (!r.ok) throw new Error('blob 失效');
+          return r.blob();
+        }).then(blobToDataUrl).catch(function () {
+          return pasteQueue && pasteQueue.length ? pasteQueue.shift() : null;
+        }).then(function (dataUrl) {
+          if (!dataUrl || !img.isConnected) {
+            if (!dataUrl) markImageBroken(img, src, '粘贴的图片已失效，请重新粘贴截图');
+            return;
+          }
+          const node = img.closest('.vditor-ir__node');
+          const marker = node && node.querySelector('.vditor-ir__marker--link');
+          if (marker) marker.textContent = dataUrl;
+          img.src = dataUrl;
+          pre.dispatchEvent(new InputEvent('input', { bubbles: true }));
+        });
+        return;
+      }
+      upgradeImageSrc(img);
+    });
+    // 行内 HTML <img>：IR 只展示源码，这里补一张真实渲染图（不动源码文本）。
+    pre.querySelectorAll('[data-type="html-inline"], [data-type="html-block"]').forEach(function (node) {
+      if (node.querySelector('img.md-html-img')) return;
+      const code = node.querySelector('code');
+      const text = code ? code.textContent : '';
+      const m = /<img\s[^>]*>/i.exec(text);
+      if (!m) return;
+      const tmp = document.createElement('div');
+      tmp.innerHTML = m[0];
+      const img = tmp.querySelector('img');
+      if (!img) return;
+      img.className = 'md-html-img';
+      img.setAttribute('contenteditable', 'false');
+      node.appendChild(img);
+      watchImage(img);
+      upgradeImageSrc(img);
+    });
+  }
+
   let vditorInstances = [];
   let vditorFields = [];
 
   function destroyVditorEditors() {
     vditorInstances.forEach(function (editor) {
+      if (editor.__imgObserver) {
+        try { editor.__imgObserver.disconnect(); } catch (err) { /* 忽略 */ }
+        editor.__imgObserver = null;
+      }
       try { editor.destroy(); } catch (err) { /* 忽略 */ }
     });
     vditorInstances = [];
@@ -3249,6 +3477,16 @@
     }
 
     let ready = false;
+    // spin 渲染是异步的：input 后稍等再补图片显示，避免每次都全量扫。
+    let upgradeTimer = 0;
+    const pasteQueue = [];
+    function scheduleImageUpgrade() {
+      clearTimeout(upgradeTimer);
+      upgradeTimer = setTimeout(function () {
+        const pre = host.querySelector('.vditor-ir .vditor-reset');
+        if (pre) upgradeEditorImages(pre, pasteQueue);
+      }, 120);
+    }
     try {
       const editor = new window.Vditor(host, {
         mode: 'ir',
@@ -3264,16 +3502,52 @@
         counter: { enable: false },
         outline: { enable: false },
         resize: { enable: false },
-        preview: { hljs: { enable: false } },
+        preview: {
+          hljs: { enable: true, style: 'github', lineNumber: false },
+          markdown: { mark: true },
+          math: { engine: 'KaTeX' }
+        },
         input: function (value) {
           if (!ready) return;
           setValue(value);
           markDirty();
+          scheduleImageUpgrade();
         },
         after: function () {
           ready = true;
+          attachImgObserver();
+          scheduleImageUpgrade();
         }
       });
+      // 粘贴的位图文件先转 data URI 排队：blob 失效的富文本 img 用它兜底。
+      host.addEventListener('paste', function (event) {
+        const items = event.clipboardData && event.clipboardData.items;
+        if (!items) return;
+        Array.prototype.forEach.call(items, function (item) {
+          if (item.kind !== 'file' || item.type.indexOf('image/') !== 0) return;
+          const file = item.getAsFile();
+          if (!file) return;
+          blobToDataUrl(file).then(function (dataUrl) {
+            pasteQueue.push(dataUrl);
+            // 队列只服务当前这次粘贴，10 秒后清掉防止陈旧图顶替。
+            setTimeout(function () {
+              const i = pasteQueue.indexOf(dataUrl);
+              if (i >= 0) pasteQueue.splice(i, 1);
+            }, 10000);
+          }).catch(function () { /* 忽略 */ });
+        });
+        scheduleImageUpgrade();
+      }, true);
+      // spin 会整段重建 DOM：观察节点变化即时补图片处理，
+      // 否则 error 事件先于监听发生，失效图永远不显示占位。
+      // IR 的 DOM 在 after 之后才建好，observer 放到 after 里挂。
+      function attachImgObserver() {
+        const irPre = host.querySelector('.vditor-ir .vditor-reset');
+        if (!irPre || editor.__imgObserver || typeof MutationObserver !== 'function') return;
+        const observer = new MutationObserver(function () { scheduleImageUpgrade(); });
+        observer.observe(irPre, { childList: true, subtree: true });
+        editor.__imgObserver = observer;
+      }
       const field = {
         editor: editor,
         setValue: setValue,
