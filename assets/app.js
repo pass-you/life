@@ -3191,12 +3191,15 @@
       }
       if (fenceChar || !line.trim()) continue;
       // bullet 后可直接跟 `[`（如 `-[]任务`），这类不规范写法也要进规范化分支。
-      const isListLine = /^\s*(?:>[ \t]?)*\s*(?:[-*+]|\d+[.)])(?:\s|$|\[)/.test(line);
+      // 标记前后容忍不可见字符（全角空格 \u3000、不换行空格 \u00a0、零宽空格 \u200b、
+      // BOM \ufeff 等，微信/网页复制粘贴常混入）：不清理会绕过容错正则，
+      // 任务行渲染成字面 [X] 并随写回永久污染 md。
+      const isListLine = /^\s*(?:>[ \t]?)*\s*(?:[-*+]|\d+[.)])(?:[\s​]|$|\[)/.test(line);
       const indent = (line.match(/^[ \t]*/)[0] || '').replace(/\t/g, '    ').length;
       if (isListLine && (indent < 4 || inList)) {
         inList = true;
         lines[i] = line.replace(
-          /^(\s*(?:>[ \t]?)*\s*)([-*+]|\d+[.)])([ \t]*)\[\s*([xX]?)\s*\](?!\()(?:[ \t]*)(.*)$/,
+          /^(\s*(?:>[ \t]?)*\s*)([-*+]|\d+[.)])([\s​]*)\[\s*([xX]?)\s*\](?!\()(?:[\s​]*)(.*)$/,
           function (match, prefix, bullet, gap, mark, rest) {
             return prefix + bullet + ' [' + (mark.toLowerCase() === 'x' ? 'x' : ' ') + '] ' +
               rest.replace(/[ \t]+$/, '');
@@ -3298,7 +3301,7 @@
    * 已是任务 li 的原样保留，[链接](url) 与行中 [文本] 不受影响。 */
   function normalizeTaskListHtml(html) {
     return String(html || '').replace(
-      /<li(\s[^>]*)?>((?:\s*<(?:wbr\s*\/?|p[^>]*)>)*)\s*\[\s*([xX]?)\s*\](?!\()(?:[ \t]*)/gi,
+      /<li(\s[^>]*)?>((?:\s*<(?:wbr\s*\/?|p[^>]*)>)*)[\s​]*\[\s*([xX]?)\s*\](?!\()(?:[\s​]*)/gi,
       function (match, attrs, lead, mark) {
         const a = attrs || '';
         if (a.indexOf('vditor-task') !== -1) return match;
