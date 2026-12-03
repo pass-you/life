@@ -3172,8 +3172,166 @@
     return text;
   }
 
+  /* ---- Markdown 输入容错 ----
+   * GFM 任务列表严格要求 `- [ ] 任务`（bullet 后、括号内、括号后各有空格），
+   * 手写常见 `-[]任务`、`-[x]任务`、`- [ ]任务` 等写法都解析不出复选框。
+   * 解析前统一规范化为标准写法；围栏代码块与缩进代码块内不动。 */
+  function normalizeTaskLists(source) {
+    const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
+    let fenceChar = '';
+    let inList = false;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+      if (fenceMatch) {
+        const ch = fenceMatch[1].charAt(0);
+        if (!fenceChar) fenceChar = ch;
+        else if (ch === fenceChar) fenceChar = '';
+        continue;
+      }
+      if (fenceChar || !line.trim()) continue;
+      // bullet 后可直接跟 `[`（如 `-[]任务`），这类不规范写法也要进规范化分支。
+      const isListLine = /^\s*(?:>[ \t]?)*\s*(?:[-*+]|\d+[.)])(?:\s|$|\[)/.test(line);
+      const indent = (line.match(/^[ \t]*/)[0] || '').replace(/\t/g, '    ').length;
+      if (isListLine && (indent < 4 || inList)) {
+        inList = true;
+        lines[i] = line.replace(
+          /^(\s*(?:>[ \t]?)*\s*)([-*+]|\d+[.)])([ \t]*)\[\s*([xX]?)\s*\](?!\()(?:[ \t]*)(.*)$/,
+          function (match, prefix, bullet, gap, mark, rest) {
+            return prefix + bullet + ' [' + (mark.toLowerCase() === 'x' ? 'x' : ' ') + '] ' +
+              rest.replace(/[ \t]+$/, '');
+          });
+      } else if (!isListLine) {
+        inList = false;
+      }
+    }
+    return lines.join('\n');
+  }
+
+  /* 定义列表（Markdown 扩展语法）：`术语` + `: 定义` 行渲染成 <dl>。
+   * 只在渲染层转换，编辑器与 md 文件保持源码原文，往返无损。 */
+  function normalizeDefLists(source) {
+    const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
+    const out = [];
+    let i = 0;
+    let fenceChar = '';
+    let blockStart = true;
+    while (i < lines.length) {
+      const line = lines[i];
+      const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+      if (fenceMatch) {
+        const ch = fenceMatch[1].charAt(0);
+        if (!fenceChar) fenceChar = ch;
+        else if (ch === fenceChar) fenceChar = '';
+        out.push(line);
+        i += 1;
+        blockStart = true;
+        continue;
+      }
+      if (fenceChar) {
+        out.push(line);
+        i += 1;
+        continue;
+      }
+      const term = line.trim();
+      const nextIsDef = i + 1 < lines.length && /^:[ \t]+\S/.test(lines[i + 1]);
+      // 术语必须是新块首行：段落中间的 `: ` 行是普通文本，不能误转定义列表。
+      const isTerm = term && nextIsDef && blockStart &&
+        !/^([-*+]|\d+[.)])(\s|$)/.test(term) &&
+        !/^[>#:|<]/.test(term) &&
+        !/^(-{3,}|\*{3,}|_{3,})$/.test(term);
+      if (!isTerm) {
+        out.push(line);
+        i += 1;
+        blockStart = !term;
+        continue;
+      }
+      const dds = [];
+      i += 1;
+      while (i < lines.length && /^:[ \t]+\S/.test(lines[i])) {
+        dds.push('<dd>' + renderInlineMarkdown(lines[i].replace(/^:[ \t]+/, '')) + '</dd>');
+        i += 1;
+      }
+      out.push('<dl><dt>' + renderInlineMarkdown(term) + '</dt>' + dds.join('') + '</dl>');
+      blockStart = true;
+    }
+    return out.join('\n');
+  }
+
+  /* Lute 的 HTML2Md 反推 li.vditor-task + input 时有序序号会写成 0 加 NUL 控制字符，
+   * 直接污染 md 文件。取值前把复选框预转为 [ ] / [x] 文本标记并摘掉任务类，
+   * 走普通 li 序列化路径，序号正确、GFM 语义不变。 */
+  function fixTaskListHtml(html) {
+    return String(html || '').replace(
+      /<li(\s[^>]*)?>(\s*)<input\b([^>]*\btype=["']?checkbox["']?[^>]*)>(\s*)/gi,
+      function (match, attrs, gap1, inputAttrs, gap2) {
+        const checked = /\bchecked\b/i.test(inputAttrs);
+        let a = attrs || '';
+        a = a.replace(/\sclass="([^"]*)"/, function (m, cls) {
+          const kept = cls.split(/\s+/).filter(function (n) {
+            return n && !/^vditor-task/.test(n);
+          }).join(' ');
+          return kept ? ' class="' + kept + '"' : '';
+        });
+        return '<li' + a + '>' + (checked ? '[x] ' : '[ ] ');
+      });
+  }
+
+  /* 编辑器 IR 的实时渲染走 Lute 的 spin/Md2HTML，统一包一层任务列表容错，
+   * 手写不规范的任务列表在编辑器里也能渲染出复选框。 */
+  function wrapLuteInstance(lute) {
+    if (!lute || lute.__taskLenient) return lute;
+    ['Md2HTML', 'SpinVditorIRDOM', 'SpinVditorDOM', 'Md2VditorIRDOM'].forEach(function (name) {
+      const orig = lute[name];
+      if (typeof orig !== 'function') return;
+      try {
+        lute[name] = function (text) {
+          return orig.call(lute, normalizeTaskLists(text));
+        };
+      } catch (err) { /* 只读方法跳过 */ }
+    });
+    // HTML2Md 反推是写 md 文件的取值来源，须绕开有序任务序号的 NUL 污染。
+    const origHtml2Md = lute.HTML2Md;
+    if (typeof origHtml2Md === 'function') {
+      try {
+        lute.HTML2Md = function (html) {
+          return origHtml2Md.call(lute, fixTaskListHtml(html));
+        };
+      } catch (err) { /* 只读方法跳过 */ }
+    }
+    // 标题 ID（### 标题 {#id}）是扩展语法，Lute 默认关；编辑器与预览统一开启。
+    try { if (typeof lute.SetHeadingID === 'function') lute.SetHeadingID(true); } catch (err) { /* 跳过 */ }
+    // 高亮（==文本==）与编辑器 preview.markdown.mark 配置保持一致。
+    try { if (typeof lute.SetMark === 'function') lute.SetMark(true); } catch (err) { /* 跳过 */ }
+    try { lute.__taskLenient = true; } catch (err) { /* 不可扩展对象跳过 */ }
+    return lute;
+  }
+
+  function hookLenientLute() {
+    const lute = window.Lute;
+    if (!lute || typeof lute.New !== 'function' || lute.__taskLenient) return;
+    const origNew = lute.New;
+    lute.New = function () {
+      return wrapLuteInstance(origNew.apply(lute, arguments));
+    };
+    try { lute.__taskLenient = true; } catch (err) { /* 跳过 */ }
+  }
+  /* lute.min.js 由 Vditor 在创建编辑器时才异步注入，顶层 hook 会错过赋值，
+   * 拦截 window.Lute 的 setter 保证脚本一落地就完成包装。 */
+  (function installLuteHook() {
+    hookLenientLute();
+    let luteValue = window.Lute;
+    try {
+      Object.defineProperty(window, 'Lute', {
+        configurable: true,
+        get: function () { return luteValue; },
+        set: function (value) { luteValue = value; hookLenientLute(); }
+      });
+    } catch (err) { /* 定义失败时依赖各调用点补 hook */ }
+  })();
+
   function renderMarkdown(source) {
-    const text = swapDataUrisForRender(normalizeImageLinks(source));
+    const text = normalizeDefLists(swapDataUrisForRender(normalizeImageLinks(normalizeTaskLists(source))));
     // 首选 Vditor 自带的 Lute：高亮、公式、mermaid、任务列表、脚注与编辑器同一套解析。
     if (window.Lute && typeof window.Lute.New === 'function') {
       try {
@@ -3334,7 +3492,7 @@
           const item = /^(\s*)([-*+]|\d+\.)\s+(.*)$/.exec(lines[i]);
           if (!item || /\d+\./.test(item[2]) !== ordered) break;
           let content = item[3];
-          const task = /^\[([ xX])\]\s+(.*)$/.exec(content);
+          const task = /^\[([ xX]?)\]\s*(.*)$/.exec(content);
           let prefix = '';
           if (task) {
             prefix = '<span class="md-task" aria-hidden="true">' +
@@ -4183,7 +4341,7 @@
       // 初始值也先折叠：Vditor 首次 spin 不必同步解析 MB 级 base64，
       // 且 img.src 一开始就是可加载的 blob，没有裂图闪烁。
       foldSource: function (text) {
-        return swapDataUrisForRender(normalizeImageLinks(text));
+        return swapDataUrisForRender(normalizeImageLinks(normalizeTaskLists(text)));
       },
       expandToken: function (value) {
         const text = String(value || '');
@@ -4452,7 +4610,7 @@
       textarea.style.minHeight = height + 'px';
       host.appendChild(textarea);
       textarea.addEventListener('input', function () {
-        setValue(textarea.value);
+        setValue(normalizeTaskLists(textarea.value));
         markDirty();
       });
     }
@@ -4469,7 +4627,10 @@
     function currentMarkdown() {
       let value;
       try { value = editor.getValue(); } catch (err) { return null; }
-      return typeof value === 'string' ? folding.expand(value) : null;
+      if (typeof value !== 'string') return null;
+      // 出口幂等规范化：IR 反推会产生 "[ ]  任务"（双空格）、"[X]"（大写）等
+      // 脏形态，统一规整，保证写回 md 文件的文本干净、可移植。
+      return normalizeTaskLists(folding.expand(value));
     }
     function scheduleImageUpgrade() {
       clearTimeout(upgradeTimer);
@@ -4509,7 +4670,7 @@
         },
         input: function (value) {
           if (!ready) return;
-          setValue(folding.expand(value));
+          setValue(normalizeTaskLists(folding.expand(value)));
           markDirty();
           scheduleImageUpgrade();
         },
@@ -4671,6 +4832,71 @@
       });
       // 点击图片 = 放大查看，不让 IR 展开节点：
       // MB 级 base64 进 contenteditable 后每次按键重解析都会卡秒级。
+      // 列表缩进：Vditor IR 模式禁用了内置 indent/outdent，Tab/Shift+Tab 自行
+      // 操作 li 结构（移入/移出前一兄弟的子列表），取值走正常反推链路写回。
+      function listIndentAt() {
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount) return null;
+        let node = sel.getRangeAt(0).startContainer;
+        if (node.nodeType !== 1) node = node.parentElement;
+        const li = node && node.closest ? node.closest('li') : null;
+        return li && host.contains(li) ? li : null;
+      }
+      host.addEventListener('keydown', function (event) {
+        if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey) return;
+        const li = listIndentAt();
+        if (!li) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const list = li.parentElement;
+        if (event.shiftKey) {
+          // 反缩进：移出到祖父 li 之后；子列表空了就删。
+          const grandLi = list.parentElement;
+          if (!grandLi || grandLi.tagName !== 'LI') return;
+          grandLi.insertAdjacentElement('afterend', li);
+          if (!list.children.length) list.remove();
+        } else {
+          // 缩进：并入前一兄弟 li 的子列表，没有就新建（marker 跟随父列表）。
+          const prev = li.previousElementSibling;
+          if (!prev || prev.tagName !== 'LI') return;
+          let sub = prev.querySelector(':scope > ul, :scope > ol');
+          if (!sub) {
+            sub = document.createElement(list.tagName);
+            ['data-tight', 'data-marker'].forEach(function (attr) {
+              const v = list.getAttribute(attr);
+              if (v !== null) sub.setAttribute(attr, v);
+            });
+            prev.appendChild(sub);
+          }
+          sub.appendChild(li);
+        }
+        // 光标回到项内末尾，随后取值写回（IR 取值从 DOM 反推，结构已更新）。
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(li);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        if (!ready) return;
+        const value = currentMarkdown();
+        if (value === null) return;
+        setValue(value);
+        markDirty();
+      }, true);
+      // 任务列表复选框：浏览器已在派发前翻转 checked，这里只拦截传播、
+      // 同步完成态样式并写回，不再 preventDefault/手动翻转（否则状态被翻回去）。
+      host.addEventListener('click', function (event) {
+        const box = event.target.closest ? event.target.closest('input[type="checkbox"]') : null;
+        if (!box || !host.contains(box) || !box.closest('.vditor-task')) return;
+        event.stopPropagation();
+        const li = box.closest('.vditor-task');
+        li.classList.toggle('vditor-task--done', box.checked);
+        if (!ready) return;
+        const value = currentMarkdown();
+        if (value === null) return;
+        setValue(value);
+        markDirty();
+      }, true);
       host.addEventListener('click', function (event) {
         const img = event.target.closest ? event.target.closest('img') : null;
         if (!img || !host.contains(img)) return;
@@ -7339,7 +7565,8 @@
 
   function pushField(parts, heading, text) {
     // 保留内容的首行缩进与末尾空行，避免破坏 Markdown 代码块；只用 trim 判断是否为空。
-    const raw = String(text == null ? '' : text).replace(/\r\n?/g, '\n');
+    // 落盘前规范化任务列表写法（-[]任务 / [X] 等脏形态），保证 md 文件可移植。
+    const raw = normalizeTaskLists(String(text == null ? '' : text).replace(/\r\n?/g, '\n'));
     if (!raw.trim()) return;
     const value = raw.replace(/\n+$/, '');
     parts.push(heading, '', escapeMdText(value), '');
