@@ -4587,7 +4587,7 @@
       close.before(document.createTextNode(' '), marker);
     }
     applyImageSize(img, pct);
-    notify();
+    if (notify) notify();
   }
 
   /* ---- 点击图片放大查看 ---- */
@@ -4649,7 +4649,10 @@
   }
   function scheduleSizeBarClose() {
     cancelSizeBarClose();
-    sizeBarCloseTimer = setTimeout(closeImageSizeBar, 180);
+    sizeBarCloseTimer = setTimeout(function () {
+      if (imageSizeBar && imageSizeBar.__dragging) return;
+      closeImageSizeBar();
+    }, 180);
   }
   function onSizeBarDocClick(event) {
     if (imageSizeBar && !imageSizeBar.contains(event.target)) closeImageSizeBar();
@@ -4657,13 +4660,15 @@
   function closeImageSizeBar() {
     cancelSizeBarClose();
     if (!imageSizeBar) return;
+    // 拖动滑杆期间图片缩放可能触发布局滚动，不能把浮条连带拖拽一起杀掉。
+    if (imageSizeBar.__dragging) return;
     imageSizeBar.remove();
     imageSizeBar = null;
     document.removeEventListener('click', onSizeBarDocClick, true);
     window.removeEventListener('scroll', closeImageSizeBar, true);
     window.removeEventListener('resize', closeImageSizeBar);
   }
-  function showImageSizeBar(img, pct, onChange) {
+  function showImageSizeBar(img, pct, onChange, onCommit) {
     closeImageSizeBar();
     const current = pct || 100;
     const bar = document.createElement('div');
@@ -4677,7 +4682,7 @@
           (p === current ? ' class="is-on" aria-pressed="true"' : ' aria-pressed="false"') +
           '>' + p + '%</button>';
       }).join('') +
-      '<input type="range" min="10" max="100" step="5" value="' + current +
+      '<input type="range" min="10" max="100" step="1" value="' + current +
       '" aria-label="图片显示大小百分比">' +
       '<output>' + current + '%</output>';
     document.body.appendChild(bar);
@@ -4697,7 +4702,10 @@
     bar.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - barRect.width - 8)) + 'px';
     const range = bar.querySelector('input');
     const out = bar.querySelector('output');
-    function commit(p) {
+    bar.__committed = current;
+    // 拖动中只做轻量更新（改 title marker + 图片宽度），实时连续预览；
+    // 松手才 getValue 全量反推 + 写回模型，避免每 1% 重解析整篇文档造成卡顿跳变。
+    function commit(p, persist) {
       out.textContent = p + '%';
       range.value = String(p);
       bar.querySelectorAll('button').forEach(function (btn) {
@@ -4706,12 +4714,33 @@
         btn.setAttribute('aria-pressed', on ? 'true' : 'false');
       });
       onChange(p);
+      if (persist && p !== bar.__committed) {
+        bar.__committed = p;
+        if (onCommit) onCommit(p);
+      }
     }
     bar.addEventListener('click', function (event) {
       const btn = event.target.closest('button[data-w]');
-      if (btn) commit(Number(btn.dataset.w));
+      if (btn) commit(Number(btn.dataset.w), true);
     });
-    range.addEventListener('input', function () { commit(Number(range.value)); });
+    range.addEventListener('pointerdown', function () {
+      bar.__dragging = true;
+      // 松手可能发生在滑杆外（甚至窗口外）：在 window 上收尾，浮条不会卡死在拖拽态。
+      const end = function () {
+        window.removeEventListener('pointerup', end, true);
+        window.removeEventListener('pointercancel', end, true);
+        bar.__dragging = false;
+        if (imageSizeBar === bar && !bar.matches(':hover')) scheduleSizeBarClose();
+      };
+      window.addEventListener('pointerup', end, true);
+      window.addEventListener('pointercancel', end, true);
+    });
+    range.addEventListener('input', function () { commit(Number(range.value), false); });
+    range.addEventListener('change', function () {
+      bar.__dragging = false;
+      commit(Number(range.value), true);
+      if (!bar.matches(':hover')) scheduleSizeBarClose();
+    });
     // 延后一拍再挂外部点击关闭，避免吞掉打开浮条的这次点击。
     setTimeout(function () {
       if (imageSizeBar !== bar) return;
@@ -4998,13 +5027,13 @@
         const node = img.closest('.vditor-ir__node');
         if (!node || !img.isConnected) return;
         showImageSizeBar(img, imageSizePercent(editorImageTitle(node)), function (pct) {
-          setEditorImageSize(node, img, pct, function () {
-            if (!ready) return;
-            const value = currentMarkdown();
-            if (value === null) return;
-            setValue(value);
-            markDirty();
-          });
+          setEditorImageSize(node, img, pct);
+        }, function () {
+          if (!ready) return;
+          const value = currentMarkdown();
+          if (value === null) return;
+          setValue(value);
+          markDirty();
         });
       }
       host.addEventListener('mouseover', function (event) {
