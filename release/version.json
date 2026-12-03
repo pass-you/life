@@ -1,16 +1,16 @@
 {
-  "version": "1.2.17",
-  "notes": "v1.2.17 图片外置附件与粘贴修复：MD 只存相对路径、图片压缩+SHA-256去重写入 assets 文件夹，设置可一键外置存量内嵌图，导出仍自包含；粘贴/拖入图片不再卡死（捕获阶段接管，4MB 截图实测 1ms）、新图自动调节显示比例、尺寸浮条悬停即显；GitHub 同步附件增量 push/pull；MD 上限 20MB",
+  "version": "1.2.18",
+  "notes": "v1.2.18 Markdown 语法容错与防污染修复：任务列表不规范写法（-[]任务 / - [ ]任务 / 1.[ ]任务）统一规范化渲染出复选框；修复有序任务列表写回 md 的 NUL 污染（序号写成 0 + 控制字符损坏文件），复选框写回幂等规整；扩展语法补齐（定义列表、标题 ID {#id}、==高亮==）；任务列表复选框点击切换勾选并写回，Tab/Shift+Tab 列表缩进，回车续行任务项",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 19238975,
-    "sha256": "1ed60af8660c5d6e76df3bd0450f16a6f022ff515e8dea201f39cf713cdfc8e6"
+    "size": 19241572,
+    "sha256": "c3839fd9b6ca5b625991637136cd94ad5c2655441f825c258fb78e46c8f48371"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 5741065,
-    "sha256": "abdfcdddad655ce2b8853d2febef925ff0970537f218542cf5790d38c95960b4"
+    "size": 5744485,
+    "sha256": "ce36100bf83309e154a3926d391eba1b01d371e165ab94c456a27b1d278cb8cc"
   }
 }
