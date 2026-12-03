@@ -4886,8 +4886,17 @@
           grandLi.insertAdjacentElement('afterend', li);
           if (!list.children.length) list.remove();
         } else {
-          // 缩进：并入前一兄弟 li 的子列表，没有就新建（marker 跟随父列表）。
-          const prev = li.previousElementSibling;
+          // 缩进：并入前一逻辑列表项的子列表，没有就新建（marker 跟随父列表）。
+          // 任务项与普通项混排时 Lute 会拆成相邻的多个 ul/ol，首项的
+          // previousElementSibling 为空也要能降级：接上紧邻前一个列表容器的末项。
+          let prev = li.previousElementSibling;
+          if (!prev || prev.tagName !== 'LI') {
+            const probe = list.previousElementSibling;
+            if (probe && (probe.tagName === 'UL' || probe.tagName === 'OL')) {
+              const last = probe.lastElementChild;
+              if (last && last.tagName === 'LI') prev = last;
+            }
+          }
           if (!prev || prev.tagName !== 'LI') return;
           let sub = prev.querySelector(':scope > ul, :scope > ol');
           if (!sub) {
@@ -4900,10 +4909,16 @@
           }
           sub.appendChild(li);
         }
-        // 光标回到项内末尾，随后取值写回（IR 取值从 DOM 反推，结构已更新）。
+        // 光标回到项自身文字末尾（子列表之前），随后取值写回（IR 取值从 DOM 反推）。
         const sel = window.getSelection();
         const range = document.createRange();
-        range.selectNodeContents(li);
+        const ownSub = li.querySelector(':scope > ul, :scope > ol');
+        if (ownSub) {
+          range.setStart(li, 0);
+          range.setEndBefore(ownSub);
+        } else {
+          range.selectNodeContents(li);
+        }
         range.collapse(false);
         sel.removeAllRanges();
         sel.addRange(range);
