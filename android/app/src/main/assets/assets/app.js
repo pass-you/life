@@ -3277,6 +3277,18 @@
       });
   }
 
+  /* 勾选只翻转 input.checked（IDL 属性），innerHTML 序列化只输出 HTML 特性，
+   * Lute DOM→md 反推与 fixTaskListHtml 读的都是特性：不同步则写回变 [ ]，
+   * spin 重建后勾选消失。取值前把特性与属性同步，勾选状态才能往返无损。 */
+  function syncTaskCheckboxState(root) {
+    const boxes = root.querySelectorAll('.vditor-task input[type="checkbox"]');
+    for (let i = 0; i < boxes.length; i += 1) {
+      const box = boxes[i];
+      if (box.checked) box.setAttribute('checked', '');
+      else box.removeAttribute('checked');
+    }
+  }
+
   /* Vditor IR 的 spin 链路（SpinVditorIRDOM/SpinVditorDOM）输入是 DOM 片段
    * （<li>[]任务</li>），不是 Markdown 行文本，normalizeTaskLists 管不到 li 内文本，
    * 手敲 - []任务 在编辑器里只渲染成普通 bullet。这里把 li 起始处的
@@ -3298,8 +3310,28 @@
           out += ' class="vditor-task"';
         }
         return '<li' + out + '>' + lead +
-          '<input type="checkbox"' + (checked ? ' checked' : '') + ' /> ';
+          '<input type="checkbox"' + (checked ? ' checked' : '') + ' />';
       });
+  }
+
+  /* 任务项勾选框与文字之间用 CSS margin 留白，不用文本空格：
+   * 空格会被完成态的删除线划出一截线头。spin 重建后统一修剪一次。 */
+  function normalizeTaskSpacing(root) {
+    const items = root.querySelectorAll('li.vditor-task');
+    for (let i = 0; i < items.length; i += 1) {
+      const nodes = items[i].childNodes;
+      for (let j = 0; j < nodes.length; j += 1) {
+        const node = nodes[j];
+        if (node.nodeType === 3) {
+          if (j > 0 && node.textContent.charAt(0) === ' ') {
+            node.textContent = node.textContent.slice(1);
+          }
+          break;
+        }
+        if (node.nodeType === 1 && node.tagName === 'INPUT') continue;
+        break;
+      }
+    }
   }
 
   /* 编辑器 IR 的实时渲染走 Lute 的 spin/Md2HTML，统一包一层任务列表容错，
@@ -4613,6 +4645,7 @@
     let changed = false;
     vditorFields.forEach(function (entry) {
       if (!entry.isReady()) return;
+      if (entry.sync) entry.sync();
       let value;
       try { value = entry.editor.getValue(); } catch (err) { return; }
       if (typeof value !== 'string') return;
@@ -4655,6 +4688,8 @@
     let upgradeTimer = 0;
     const folding = createImageFolding();
     function currentMarkdown() {
+      // 先把 checked 属性（IDL）同步到 HTML 特性，否则反推丢勾选状态。
+      syncTaskCheckboxState(host);
       let value;
       try { value = editor.getValue(); } catch (err) { return null; }
       if (typeof value !== 'string') return null;
@@ -4706,6 +4741,7 @@
         },
         after: function () {
           ready = true;
+          normalizeTaskSpacing(host);
           attachImgObserver();
           scheduleImageUpgrade();
         }
@@ -4934,8 +4970,10 @@
         const box = event.target.closest ? event.target.closest('input[type="checkbox"]') : null;
         if (!box || !host.contains(box) || !box.closest('.vditor-task')) return;
         event.stopPropagation();
-        const li = box.closest('.vditor-task');
-        li.classList.toggle('vditor-task--done', box.checked);
+        // 浏览器只翻转 IDL checked；立刻同步到 HTML 特性，
+        // Vditor 内部反推（input 事件取值）才能读到勾选状态。
+        if (box.checked) box.setAttribute('checked', '');
+        else box.removeAttribute('checked');
         if (!ready) return;
         const value = currentMarkdown();
         if (value === null) return;
@@ -4957,7 +4995,10 @@
       // 否则初次渲染/重建后折叠与失效占位都不会执行。
       function attachImgObserver() {
         if (editor.__imgObserver || typeof MutationObserver !== 'function') return;
-        const observer = new MutationObserver(function () { scheduleImageUpgrade(); });
+        const observer = new MutationObserver(function () {
+          normalizeTaskSpacing(host);
+          scheduleImageUpgrade();
+        });
         observer.observe(host, { childList: true, subtree: true });
         editor.__imgObserver = observer;
       }
@@ -4966,6 +5007,7 @@
         setValue: setValue,
         lastValue: initial,
         expand: folding.expand,
+        sync: function () { syncTaskCheckboxState(host); },
         isReady: function () { return ready; }
       };
       vditorFields.push(field);
