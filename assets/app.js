@@ -3282,6 +3282,11 @@
       });
   }
 
+  /* 空任务项 `- [ ]`（无内容）Lute 不认为是任务，Md2VditorIRDOM/spin 输出
+   * 字面 `[ ]` 文本的普通 li：导入含空待办的 md 会渲染成 bullet + 字面括号。
+   * 输出侧统一过 normalizeTaskListHtml 把 li 起始的 [ ]/[x] 还原成复选框；
+   * 该函数对已是任务 li、[链接](url)、行中 [文本] 均不动，幂等安全。 */
+
   /* 勾选只翻转 input.checked（IDL 属性），innerHTML 序列化只输出 HTML 特性，
    * Lute DOM→md 反推与 fixTaskListHtml 读的都是特性：不同步则写回变 [ ]，
    * spin 重建后勾选消失。取值前把特性与属性同步，勾选状态才能往返无损。 */
@@ -3435,6 +3440,19 @@
       /(<input\b[^>]*\btype=["']?checkbox["']?[^>]*>)[ \t]/gi, '$1');
   }
 
+  /* 软换行护尾：Chrome contenteditable 把块尾孤立 \n 当 filler，下次键入直接
+   * 替换掉（Shift+Enter 的换行因此丢失）。spin 会剥掉文本里的零宽空格，故在
+   * spin 输出侧给「有实际内容的 p/li 块尾换行」补回 ZWSP 护尾：非空文本挡住
+   * filler 判定，光标落在 ZWSP 之后续敲。ZWSP 不可见，且 Lute 反推/导出自动
+   * 剥离（实测 md 干净）；空块（<p>\n</p> 占位）不补，避免破坏空编辑器判定。 */
+  function guardSoftBreakTail(html) {
+    return String(html || '').replace(
+      /(<(?:p|li)\b[^>]*>)([\s\S]*?)\n((?:<wbr>)?<\/(?:p|li)>)/g,
+      function (match, open, body, tail) {
+        return /\S/.test(body) ? open + body + '\n​' + tail : match;
+      });
+  }
+
   /* 编辑器 IR 的实时渲染走 Lute 的 spin/Md2HTML，统一包一层任务列表容错，
    * 手写不规范的任务列表在编辑器里也能渲染出复选框。
    * Md2HTML/Md2VditorIRDOM 收 Markdown 源码，代码围栏内可能有字面 <li>，
@@ -3453,7 +3471,9 @@
           input = normalizeTaskLists(input);
           input = isDom ? mapLiLineStartText(input, protectTextRun)
                         : protectMdTaskContent(input);
-          return trimTaskMarkerSpace(stripPua(orig.call(lute, input)));
+          let out = trimTaskMarkerSpace(normalizeTaskListHtml(stripPua(orig.call(lute, input))));
+          if (isDom) out = guardSoftBreakTail(out);
+          return out;
         };
       } catch (err) { /* 只读方法跳过 */ }
     });
@@ -5014,6 +5034,122 @@
         const li = node && node.closest ? node.closest('li') : null;
         return li && host.contains(li) ? li : null;
       }
+      // 松散任务列表（li>p，条目间有空行）回车生成新项时，Vditor 把复选框
+      // 放在 p 外、li 内再留一个空 p：复选框占一行、空段落再占一行，视觉上
+      // 多出一整行空白（用户截图 bug）。Vditor 的 Enter 处理在 IR 元素上同步
+      // 执行，这里在 host 冒泡阶段（晚于它）删掉紧随复选框的空 p，让新项与
+      // 紧凑列表新项同构（input + 空格 + 光标），后续键入/再回车走已验证的
+      // 紧凑链路；光标若落在被删的 p 里则移回 li 末尾，避免漂移。
+      host.addEventListener('keydown', function (event) {
+        if (event.key !== 'Enter' || event.isComposing) return;
+        const boxes = host.querySelectorAll('li.vditor-task > input[type="checkbox"]');
+        for (let i = 0; i < boxes.length; i += 1) {
+          const li = boxes[i].parentElement;
+          let node = boxes[i].nextSibling;
+          while (node && node.nodeType === 3 && !node.textContent.trim()) node = node.nextSibling;
+          if (!node || node.nodeType !== 1 || node.tagName !== 'P' || node.textContent.trim()) continue;
+          const sel = window.getSelection();
+          const caretInside = sel && sel.rangeCount && node.contains(sel.getRangeAt(0).startContainer);
+          node.remove();
+          if (caretInside) {
+            const range = document.createRange();
+            range.selectNodeContents(li);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }
+      });
+      // Shift+Enter 软换行：Vditor IR 原生不处理该组合键，默认行为把两行文字
+      // 并成一行（换行丢失）。捕获阶段接管：插入文本换行 + 空 span 护尾——
+      // Chrome contenteditable 把块尾孤立 \n 当 filler，下次键入会替换掉它；
+      // 空 span 是真实元素节点挡住 filler 判定（ZWSP 文本护尾会被 spin 剥掉，
+      // 实测无效；空 span 实测续敲后换行存活、导出 md 干净）。光标落在 span
+      // 之后，续敲文字接在换行后；Lute 反推/导出自动丢弃空 span，md 无污染。
+      host.addEventListener('keydown', function (event) {
+        if (event.key !== 'Enter' || !event.shiftKey || event.ctrlKey ||
+            event.metaKey || event.altKey || event.isComposing) return;
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount || !host.contains(sel.getRangeAt(0).startContainer)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const range = sel.getRangeAt(0);
+        if (!range.collapsed) range.deleteContents();
+        const startEl = range.startContainer.nodeType === 1
+          ? range.startContainer : range.startContainer.parentElement;
+        const cell = startEl && startEl.closest ? startEl.closest('td,th') : null;
+        let caretNode;
+        if (cell) {
+          // 格内裸换行会破坏表格语法：用 <br>（Vditor 格内 Enter 同款，
+          // 反推成 <br />，往返无损），br 是真实元素不会被当 filler 吞。
+          caretNode = document.createElement('br');
+          range.insertNode(caretNode);
+        } else {
+          // 文本换行 + ZWSP 护尾；spin 输出侧 guardSoftBreakTail 会补回被
+          // Lute 剥掉的 ZWSP，保证块尾换行在续敲时不被 Chrome 当 filler 吞。
+          caretNode = document.createTextNode('\n​');
+          range.insertNode(caretNode);
+        }
+        // 光标落在护尾节点之后/护尾文本末尾：设进空元素内部会被 Chrome
+        // 连同元素一起当 filler 吞掉（实测）。
+        if (caretNode.nodeType === 3) range.setStart(caretNode, caretNode.length);
+        else range.setStartAfter(caretNode);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        const ir = host.querySelector('.vditor-ir .vditor-reset');
+        if (ir) ir.dispatchEvent(new Event('input', { bubbles: true }));
+      }, true);
+      // 全选删除后 Vditor 只清理「唯一空 P」：空引用块 / 空代码块壳会残留，
+      // 后续键入全部落进旧块（用户以为清空了却在往代码块里打字）。
+      // Ctrl/Cmd+A 记标记（代码块的 marker 不可编辑，选区只覆盖 code 正文，
+      // 几何判定漏判），选区几何覆盖全文作补充通道；Backspace/Delete keyup
+      // 后若只剩空块壳则重置为空段落；有实际内容的块不动，避免误伤正常编辑。
+      let wipeArmed = false;
+      let wipePending = false;
+      host.addEventListener('keydown', function (event) {
+        if ((event.ctrlKey || event.metaKey) && (event.key === 'a' || event.key === 'A')) {
+          wipeArmed = true;
+          return;
+        }
+        if (event.key !== 'Backspace' && event.key !== 'Delete') {
+          if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) wipeArmed = false;
+          return;
+        }
+        wipePending = wipeArmed;
+        wipeArmed = false;
+        if (wipePending) return;
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount || sel.isCollapsed) return;
+        const ir = host.querySelector('.vditor-ir .vditor-reset');
+        if (!ir) return;
+        const range = sel.getRangeAt(0);
+        if (!ir.contains(range.startContainer) || !ir.contains(range.endContainer)) return;
+        if (!sel.toString().replace(/\s/g, '')) return;
+        const probe = document.createRange();
+        probe.selectNodeContents(ir);
+        if (range.compareBoundaryPoints(Range.START_TO_START, probe) <= 0 &&
+            range.compareBoundaryPoints(Range.END_TO_END, probe) >= 0) wipePending = true;
+      }, true);
+      host.addEventListener('keyup', function (event) {
+        if (!wipePending || (event.key !== 'Backspace' && event.key !== 'Delete')) return;
+        wipePending = false;
+        const ir = host.querySelector('.vditor-ir .vditor-reset');
+        if (!ir || ir.children.length !== 1) return;
+        const block = ir.firstElementChild;
+        if (block.tagName === 'P' || block.querySelector('img,table,input')) return;
+        const code = block.querySelector('code');
+        const body = (code || block).textContent.replace(/[\s​﻿]/g, '');
+        if (body) return;
+        ir.innerHTML = '<p data-block="0">\n</p>';
+        const range = document.createRange();
+        range.setStart(ir.firstElementChild, 0);
+        range.collapse(true);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        ir.dispatchEvent(new Event('input', { bubbles: true }));
+      });
       host.addEventListener('keydown', function (event) {
         if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey) return;
         const li = listIndentAt();
