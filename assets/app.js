@@ -3319,24 +3319,120 @@
       });
   }
 
-  /* 任务项勾选框与文字之间用 CSS margin 留白，不用文本空格：
-   * 空格会被完成态的删除线划出一截线头。spin 重建后统一修剪一次。
-   * 复选框可能是 li 的直接子元素（紧凑列表），也可能包在 <p> 里（空行松散列表），
-   * 统一从复选框后找首个文本节点修剪，两种形态都覆盖。 */
-  function normalizeTaskSpacing(root) {
-    const items = root.querySelectorAll('li.vditor-task');
-    for (let i = 0; i < items.length; i += 1) {
-      const input = items[i].querySelector('input[type="checkbox"]');
-      if (!input) continue;
-      let node = input.nextSibling;
-      while (node && ((node.nodeType === 1 && node.tagName === 'WBR') ||
-          (node.nodeType === 3 && node.textContent === ''))) {
-        node = node.nextSibling;
+  /* ---- 任务/列表文本的块级标记保护 ----
+   * Lute 的 spin 是 HTML→md→解析 的往返：li 内容文本若以块级标记开头
+   * （- 、1. 、> 、#、``` 等），会被重新解析成嵌套列表/引用——任务结构
+   * 被打碎、文本丢失、wbr 光标标记丢失，表现为输入倒序、删除时光标漂移。
+   * 解析前在标记前顶一个哨兵字符 U+E000 挡住块级解析，输出侧统一摘掉，
+   * 对用户完全不可见；导出 md 时改用反斜杠转义，GitHub 渲染语义一致。
+   * 段落块（不在 li 里的 <p>）不保护：Vditor 打字时正靠这个把 "- " 转成列表。 */
+  const PUA = '';
+  const BLOCK_START = /^(?:[-*+]|\d+[.)]|>|#|~{3,}|`{3,}|-{3,}|\*{3,}|_{3,}|\||\[)/;
+  const MD_ESCAPE_START = /^(?:[-*+]|\d+[.)]|>|#|~{3,}|`{3,}|-{3,}|\*{3,}|_{3,}|\|)/;
+  const HTML_PART_RE = /<[^>]*>|[^<]+/g;
+  const LINE_START_TAGS = { li: true, wbr: true, br: true, p: true, input: true };
+
+  function protectTextRun(text) {
+    const m = /^(\s*)/.exec(text);
+    const head = m[1];
+    const rest = text.slice(head.length);
+    return BLOCK_START.test(rest) ? head + PUA + rest : text;
+  }
+
+  /* 对 HTML 里 li 内容行首的文本块运行 fn：行首 = <li>/<wbr>/<br>/<p>/<input>
+   * 之后紧跟的文本；li 嵌套与行内节点（<strong> 等）后的内容不处理。 */
+  function mapLiLineStartText(html, fn) {
+    const parts = String(html || '').match(HTML_PART_RE);
+    if (!parts) return String(html || '');
+    let liDepth = 0;
+    let lastTag = '';
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (part.charAt(0) === '<') {
+        const m = /^<\/?([a-zA-Z][a-zA-Z0-9-]*)/.exec(part);
+        if (m) {
+          if (m[1].toLowerCase() === 'li') liDepth += part.charAt(1) === '/' ? -1 : 1;
+          lastTag = part.charAt(1) === '/' ? '' : m[1].toLowerCase();
+        } else {
+          lastTag = '';
+        }
+        continue;
       }
-      if (node && node.nodeType === 3 && node.textContent.charAt(0) === ' ') {
-        node.textContent = node.textContent.slice(1);
+      if (liDepth > 0 && LINE_START_TAGS[lastTag]) parts[i] = fn(part);
+    }
+    return parts.join('');
+  }
+
+  /* md 源码侧的同类保护：列表行的内容以块级标记开头就顶哨兵；
+   * 以 \- 转义形式开头的（导出产物）摘掉反斜杠还原成纯文本，
+   * 用户在 md 里手写的 \- 与本工具导出的往返一致。围栏代码块内不动。 */
+  function protectMdTaskContent(source) {
+    const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
+    let fenceChar = '';
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+      if (fenceMatch) {
+        const ch = fenceMatch[1].charAt(0);
+        if (!fenceChar) fenceChar = ch;
+        else if (ch === fenceChar) fenceChar = '';
+        continue;
+      }
+      if (fenceChar) continue;
+      const m = /^(\s*(?:>[ \t]?)*\s*)([-*+]|\d+[.)])([ \t]+)(\[[ xX]\][ \t]+)?([\s\S]*)$/.exec(line);
+      if (!m) continue;
+      const content = m[5];
+      const esc = /^\\([-*+>#|`]|\d+[.)]|-{3,}|\*{3,}|_{3,}|~{3,}|`{3,})/.exec(content);
+      if (esc) {
+        lines[i] = line.slice(0, line.length - content.length) + PUA + content.slice(1);
+      } else if (BLOCK_START.test(content)) {
+        lines[i] = line.slice(0, line.length - content.length) + PUA + content;
       }
     }
+    return lines.join('\n');
+  }
+
+  function stripPua(text) {
+    return String(text || '').split(PUA).join('');
+  }
+
+  /* 导出 md：列表行内容以块级标记开头的补反斜杠转义（md 字符串层，
+   * 不能在 HTML 文本里加——html2md 会把反斜杠再转义成 \\ 双重污染）。
+   * GitHub 按 GFM 渲染 \- 为字面 "-"，与编辑器内文本一致；导入侧
+   * protectMdTaskContent 的 \- 还原路径把反斜杠摘掉，往返无损。 */
+  function escapeMdTaskContent(source) {
+    const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
+    let fenceChar = '';
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+      if (fenceMatch) {
+        const ch = fenceMatch[1].charAt(0);
+        if (!fenceChar) fenceChar = ch;
+        else if (ch === fenceChar) fenceChar = '';
+        continue;
+      }
+      if (fenceChar) continue;
+      const m = /^(\s*(?:>[ \t]?)*\s*)([-*+]|\d+[.)])([ \t]+)(\[[ xX]\][ \t]+)?([\s\S]*)$/.exec(line);
+      if (!m) continue;
+      const content = m[5];
+      if (MD_ESCAPE_START.test(content)) {
+        lines[i] = line.slice(0, line.length - content.length) + '\\' + content;
+      }
+    }
+    return lines.join('\n');
+  }
+
+  /* 任务项勾选框与文字之间用 CSS margin 留白，不用文本空格：
+   * 空格会被完成态的删除线划出一截线头。Lute 渲染任务标记会在
+   * <input> 后补一个空格（[ ] 标记的分隔空格），这里在 spin/Md2HTML 的
+   * 输出 HTML 上剪掉紧随复选框的这一个空格。
+   * 绝不能在 DOM 上做（MutationObserver 里改 textContent 会拖动光标：
+   * 逐字输入变倒序、删除文字时输入位置漂移），只能在 HTML 字符串层修。
+   * 只删复选框后紧跟的一个空格；用户文本的前导空格、<wbr> 光标标记不动。 */
+  function trimTaskMarkerSpace(html) {
+    return String(html || '').replace(
+      /(<input\b[^>]*\btype=["']?checkbox["']?[^>]*>)[ \t]/gi, '$1');
   }
 
   /* 编辑器 IR 的实时渲染走 Lute 的 spin/Md2HTML，统一包一层任务列表容错，
@@ -3352,17 +3448,23 @@
       if (typeof orig !== 'function') return;
       try {
         lute[name] = function (text) {
-          const fixed = DOM_SPIN_METHODS[name] ? normalizeTaskListHtml(text) : text;
-          return orig.call(lute, normalizeTaskLists(fixed));
+          const isDom = DOM_SPIN_METHODS[name];
+          let input = isDom ? normalizeTaskListHtml(text) : text;
+          input = normalizeTaskLists(input);
+          input = isDom ? mapLiLineStartText(input, protectTextRun)
+                        : protectMdTaskContent(input);
+          return trimTaskMarkerSpace(stripPua(orig.call(lute, input)));
         };
       } catch (err) { /* 只读方法跳过 */ }
     });
-    // HTML2Md 反推是写 md 文件的取值来源，须绕开有序任务序号的 NUL 污染。
+    // HTML2Md 反推是写 md 文件的取值来源，须绕开有序任务序号的 NUL 污染；
+    // 导出后在 md 字符串层给 li 内容行首的块级标记补反斜杠转义，
+    // GitHub 渲染语义一致，protectMdTaskContent 的 \- 还原路径再完美读回。
     const origHtml2Md = lute.HTML2Md;
     if (typeof origHtml2Md === 'function') {
       try {
         lute.HTML2Md = function (html) {
-          return origHtml2Md.call(lute, fixTaskListHtml(html));
+          return escapeMdTaskContent(stripPua(origHtml2Md.call(lute, fixTaskListHtml(html))));
         };
       } catch (err) { /* 只读方法跳过 */ }
     }
@@ -4746,7 +4848,6 @@
         },
         after: function () {
           ready = true;
-          normalizeTaskSpacing(host);
           attachImgObserver();
           scheduleImageUpgrade();
         }
@@ -5001,7 +5102,6 @@
       function attachImgObserver() {
         if (editor.__imgObserver || typeof MutationObserver !== 'function') return;
         const observer = new MutationObserver(function () {
-          normalizeTaskSpacing(host);
           scheduleImageUpgrade();
         });
         observer.observe(host, { childList: true, subtree: true });
