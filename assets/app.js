@@ -3260,11 +3260,13 @@
 
   /* Lute 的 HTML2Md 反推 li.vditor-task + input 时有序序号会写成 0 加 NUL 控制字符，
    * 直接污染 md 文件。取值前把复选框预转为 [ ] / [x] 文本标记并摘掉任务类，
-   * 走普通 li 序列化路径，序号正确、GFM 语义不变。 */
+   * 走普通 li 序列化路径，序号正确、GFM 语义不变。
+   * 复选框可能是 li 的直接子元素（紧凑列表），也可能包在 <p> 里（空行松散列表），
+   * 两种形态都要预转；<p>/<wbr> 前导标签原样保留，闭合标签仍在后面。 */
   function fixTaskListHtml(html) {
     return String(html || '').replace(
-      /<li(\s[^>]*)?>(\s*)<input\b([^>]*\btype=["']?checkbox["']?[^>]*)>(\s*)/gi,
-      function (match, attrs, gap1, inputAttrs, gap2) {
+      /<li(\s[^>]*)?>((?:\s*<(?:wbr\s*\/?|p[^>]*)>)*)\s*<input\b([^>]*\btype=["']?checkbox["']?[^>]*)>(\s*)/gi,
+      function (match, attrs, lead, inputAttrs, gap2) {
         const checked = /\bchecked\b/i.test(inputAttrs);
         let a = attrs || '';
         a = a.replace(/\sclass="([^"]*)"/, function (m, cls) {
@@ -3273,7 +3275,7 @@
           }).join(' ');
           return kept ? ' class="' + kept + '"' : '';
         });
-        return '<li' + a + '>' + (checked ? '[x] ' : '[ ] ');
+        return '<li' + a + '>' + lead + (checked ? '[x] ' : '[ ] ');
       });
   }
 
@@ -3315,21 +3317,21 @@
   }
 
   /* 任务项勾选框与文字之间用 CSS margin 留白，不用文本空格：
-   * 空格会被完成态的删除线划出一截线头。spin 重建后统一修剪一次。 */
+   * 空格会被完成态的删除线划出一截线头。spin 重建后统一修剪一次。
+   * 复选框可能是 li 的直接子元素（紧凑列表），也可能包在 <p> 里（空行松散列表），
+   * 统一从复选框后找首个文本节点修剪，两种形态都覆盖。 */
   function normalizeTaskSpacing(root) {
     const items = root.querySelectorAll('li.vditor-task');
     for (let i = 0; i < items.length; i += 1) {
-      const nodes = items[i].childNodes;
-      for (let j = 0; j < nodes.length; j += 1) {
-        const node = nodes[j];
-        if (node.nodeType === 3) {
-          if (j > 0 && node.textContent.charAt(0) === ' ') {
-            node.textContent = node.textContent.slice(1);
-          }
-          break;
-        }
-        if (node.nodeType === 1 && node.tagName === 'INPUT') continue;
-        break;
+      const input = items[i].querySelector('input[type="checkbox"]');
+      if (!input) continue;
+      let node = input.nextSibling;
+      while (node && ((node.nodeType === 1 && node.tagName === 'WBR') ||
+          (node.nodeType === 3 && node.textContent === ''))) {
+        node = node.nextSibling;
+      }
+      if (node && node.nodeType === 3 && node.textContent.charAt(0) === ' ') {
+        node.textContent = node.textContent.slice(1);
       }
     }
   }

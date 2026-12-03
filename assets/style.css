@@ -1271,16 +1271,23 @@ textarea:focus {
 }
 
 /* 已完成任务：文字淡化 + 细删除线，贴合 Typora 完成态。
- * 只认 li 自己的复选框（> input）：勾子任务不能把父任务划掉；
- * 勾主任务时 text-decoration 向下传播，子任务随之一并划线。 */
-.vditor-reset .vditor-task:has(> input:checked) {
+ * 复选框可能是 li 的直接子元素（紧凑列表），也可能包在 <p> 里（空行松散列表），
+ * 两种形态都要认；只认 li 自己的复选框：勾子任务不能把父任务划掉。
+ * 勾主任务时子任务一并划线（显式规则，不依赖 text-decoration 的向下传播）。 */
+.vditor-reset .vditor-task:has(> input:checked),
+.vditor-reset .vditor-task:has(> p > input:checked),
+.md-rendered li:has(> input:checked),
+.md-rendered li:has(> p > input:checked),
+.md-body li:has(> input:checked),
+.md-body li:has(> p > input:checked) {
   color: var(--muted);
   text-decoration: line-through;
   text-decoration-color: color-mix(in srgb, var(--muted) 55%, transparent);
 }
 
-.md-rendered li:has(> input:checked),
-.md-body li:has(> input:checked) {
+.vditor-reset li:has(> input:checked, > p > input:checked) li,
+.md-rendered li:has(> input:checked, > p > input:checked) li,
+.md-body li:has(> input:checked, > p > input:checked) li {
   color: var(--muted);
   text-decoration: line-through;
   text-decoration-color: color-mix(in srgb, var(--muted) 55%, transparent);
