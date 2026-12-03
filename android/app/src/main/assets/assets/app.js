@@ -3277,8 +3277,37 @@
       });
   }
 
+  /* Vditor IR 的 spin 链路（SpinVditorIRDOM/SpinVditorDOM）输入是 DOM 片段
+   * （<li>[]任务</li>），不是 Markdown 行文本，normalizeTaskLists 管不到 li 内文本，
+   * 手敲 - []任务 在编辑器里只渲染成普通 bullet。这里把 li 起始处的
+   * [] / [ ] / [x] 文本标记改写成任务 li（vditor-task + checkbox）再交给 Lute；
+   * 已是任务 li 的原样保留，[链接](url) 与行中 [文本] 不受影响。 */
+  function normalizeTaskListHtml(html) {
+    return String(html || '').replace(
+      /<li(\s[^>]*)?>((?:\s*<(?:wbr\s*\/?|p[^>]*)>)*)\s*\[\s*([xX]?)\s*\](?!\()(?:[ \t]*)/gi,
+      function (match, attrs, lead, mark) {
+        const a = attrs || '';
+        if (a.indexOf('vditor-task') !== -1) return match;
+        const checked = mark.toLowerCase() === 'x';
+        let out = a;
+        if (/\sclass=["'][^"']*["']/.test(out)) {
+          out = out.replace(/\sclass=["']([^"']*)["']/, function (m, cls) {
+            return ' class="' + cls + ' vditor-task"';
+          });
+        } else {
+          out += ' class="vditor-task"';
+        }
+        return '<li' + out + '>' + lead +
+          '<input type="checkbox"' + (checked ? ' checked' : '') + ' /> ';
+      });
+  }
+
   /* 编辑器 IR 的实时渲染走 Lute 的 spin/Md2HTML，统一包一层任务列表容错，
-   * 手写不规范的任务列表在编辑器里也能渲染出复选框。 */
+   * 手写不规范的任务列表在编辑器里也能渲染出复选框。
+   * Md2HTML/Md2VditorIRDOM 收 Markdown 源码，代码围栏内可能有字面 <li>，
+   * 只做行级规范化；SpinVditorIRDOM/SpinVditorDOM 收 DOM 片段（代码块内容
+   * 已转义成 &lt;li&gt;，不会误中），做 HTML 级改写。 */
+  const DOM_SPIN_METHODS = { SpinVditorIRDOM: true, SpinVditorDOM: true };
   function wrapLuteInstance(lute) {
     if (!lute || lute.__taskLenient) return lute;
     ['Md2HTML', 'SpinVditorIRDOM', 'SpinVditorDOM', 'Md2VditorIRDOM'].forEach(function (name) {
@@ -3286,7 +3315,8 @@
       if (typeof orig !== 'function') return;
       try {
         lute[name] = function (text) {
-          return orig.call(lute, normalizeTaskLists(text));
+          const fixed = DOM_SPIN_METHODS[name] ? normalizeTaskListHtml(text) : text;
+          return orig.call(lute, normalizeTaskLists(fixed));
         };
       } catch (err) { /* 只读方法跳过 */ }
     });
