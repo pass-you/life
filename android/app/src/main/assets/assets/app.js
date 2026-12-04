@@ -1839,10 +1839,28 @@
       refreshCloudStatus();
       pushCloudAssets(text);
     } else if (res.conflict) {
-      CLOUD.status = 'conflict';
-      CLOUD.lastError = LifeGithubSync.describe(res);
-      refreshCloudStatus();
-      openCloudConflict(res.remoteText, res.remoteSha);
+      // sha 过期但云端正文与本次推送一致（另一设备推了相同内容）：不是冲突，
+      // 直接吸收云端 sha 收敛，绝不弹窗。
+      if (res.remoteSha && LifeGithubSync.digest(res.remoteText || '') === digest) {
+        CLOUD.sha = res.remoteSha;
+        CLOUD.knownDigest = digest;
+        CLOUD.status = 'idle';
+        CLOUD.lastSync = Date.now();
+        CLOUD.lastError = '';
+        CLOUD.retryDelay = 0;
+        LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: digest });
+        refreshCloudStatus();
+        pushCloudAssets(text);
+      } else if (!res.remote || res.remote.ok === false) {
+        // 冲突后回读云端失败（断网等）：不能拿空内容弹「二选一」，按网络失败重试。
+        markCloudFailure({ offline: true, error: '云端文件已被改动，回读失败，稍后重试' });
+        retryCloudPush();
+      } else {
+        CLOUD.status = 'conflict';
+        CLOUD.lastError = LifeGithubSync.describe(res);
+        refreshCloudStatus();
+        openCloudConflict(res.remoteText, res.remoteSha);
+      }
     } else {
       markCloudFailure(res);
       if (res.offline || res.rateLimit) retryCloudPush();
@@ -2004,22 +2022,9 @@
       return;
     }
 
-    // 拉取期间用户又改了内容：不能用云端结果直接覆盖，交给二选一。
-    if (startRevision !== editRevision) {
-      CLOUD.status = 'conflict';
-      CLOUD.lastError = '拉取期间本地有新的改动';
-      refreshCloudStatus();
-      openCloudConflict(res.text, res.sha);
-      return;
-    }
-
-    // 本地还没有任何内容（新浏览器、刚刷新、文件权限丢失）：云端就是完整副本。
-    if (!hasLocalContent()) {
-      applyCloudContent(res.text, res.sha);
-      return;
-    }
-
     // 云端仍是上次同步的版本，只有本地改过：直接推送，不算冲突。
+    // 必须先于 revision 检查——编辑器后台渲染也会推进 revision，
+    // 云端没变时绝不能因此弹「发现冲突」。
     if (CLOUD.knownDigest && remoteDigest === CLOUD.knownDigest) {
       CLOUD.sha = res.sha;
       CLOUD.status = 'idle';
@@ -2032,6 +2037,22 @@
 
     // 本地没改过（与上次同步一致）：快进到云端。
     if (CLOUD.knownDigest && localDigest === CLOUD.knownDigest) {
+      applyCloudContent(res.text, res.sha);
+      return;
+    }
+
+    // 云端确有新内容、本地也有未同步改动，且拉取期间用户还在输入：
+    // 不能用云端结果直接覆盖，交给二选一。
+    if (startRevision !== editRevision) {
+      CLOUD.status = 'conflict';
+      CLOUD.lastError = '拉取期间本地有新的改动';
+      refreshCloudStatus();
+      openCloudConflict(res.text, res.sha);
+      return;
+    }
+
+    // 本地还没有任何内容（新浏览器、刚刷新、文件权限丢失）：云端就是完整副本。
+    if (!hasLocalContent()) {
       applyCloudContent(res.text, res.sha);
       return;
     }
@@ -2541,7 +2562,9 @@
       if (CLOUD.status === 'off' || CLOUD.status === 'auth') CLOUD.status = 'idle';
       CLOUD.lastError = '';
       refreshCloudStatus();
-      pullCloud(false);
+      // 配置没变时不再补一次拉取：applyCloudContent / 导入链路自己负责
+      // 推送或拉取，这里再 pull 会在编辑器重建期间误判「拉取期间有改动」。
+      if (changed) pullCloud(false);
     }).catch(function () {
       /* 浏览器存储不可用时，本会话仍可用这份配置继续同步 */
       CLOUD.cfg = cfg;
