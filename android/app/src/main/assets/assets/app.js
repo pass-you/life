@@ -4793,6 +4793,14 @@
     });
     vditorInstances = [];
     vditorFields = [];
+    // 切页 / 导入时把图片灯箱与全屏记录浮层一并关掉，避免残留浮层。
+    const zoomClose = document.querySelector('.img-lightbox .img-lightbox-close');
+    if (zoomClose) zoomClose.click();
+    const noteClose = document.querySelector('.note-modal .note-close');
+    if (noteClose) noteClose.click();
+    if (!document.querySelector('.expense-modal') && !document.querySelector('.img-lightbox')) {
+      document.body.classList.remove('modal-open');
+    }
   }
 
   // Vditor 的 input 回调有延迟；导出、同步、切换页面前主动读一次，
@@ -4814,8 +4822,7 @@
     return changed;
   }
 
-  function bindVditorField(selector, getValue, setValue, height, placeholder) {
-    const host = app.querySelector(selector);
+  function bindVditorField(host, getValue, setValue, height, placeholder) {
     if (!host) return;
     const initial = getValue() || '';
 
@@ -5287,6 +5294,120 @@
     }
   }
 
+  /* ---------------- 全屏记录入口 ---------------- */
+
+  // 年 / 月 / 日的记录框不再内嵌编辑器：像「找电影」一样，卡片里只放一个
+  // 小圆入口 + 只读预览，点击打开全屏浮层编辑。编辑器仍是同一套 Vditor IR
+  // 链路，getValue / setValue 仍指向原数据节点，已有记录、MD 写回与同步不受影响。
+  const NOTE_ICON =
+    '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<path d="M5 4.5h9.5L19 9v10.5H5z"/>' +
+    '<path d="M14.5 4.5V9H19M8.2 12h7.6M8.2 15.4h5.2"/>' +
+    '</svg>';
+
+  function noteEntryMarkup(id, title, placeholder) {
+    return '<div class="md-field note-entry" id="' + id + '-entry" data-note-title="' + esc(title) +
+      '" data-note-placeholder="' + esc(placeholder || '') + '">' +
+      '<button type="button" class="expense-entry note-open" aria-haspopup="dialog" title="' +
+      esc(title) + ' · 点击全屏阅读与编辑" aria-label="' + esc(title) + '，点击全屏阅读与编辑">' +
+      NOTE_ICON + '</button>' +
+      '<div class="note-preview" title="点击全屏编辑"></div></div>';
+  }
+
+  function refreshNoteEntry(entry, getValue) {
+    if (!entry || !entry.isConnected) return;
+    const preview = entry.querySelector('.note-preview');
+    const text = (getValue() || '').trim();
+    entry.classList.toggle('has-content', !!text);
+    if (!text) {
+      preview.innerHTML = '<p class="note-empty">' +
+        esc(entry.dataset.notePlaceholder || '还没有内容，点左侧按钮开始记录。') + '</p>';
+      return;
+    }
+    preview.innerHTML = '<div class="md-body">' + renderMarkdown(text) + '</div>';
+    decorateMarkdown(preview);
+  }
+
+  function bindNoteField(id, getValue, setValue) {
+    const entry = app.querySelector('#' + id + '-entry');
+    if (!entry) return;
+    refreshNoteEntry(entry, getValue);
+    // 输入每键写回模型（落盘 / 同步不受影响），预览节流刷新，大文档不逐键整篇重渲染。
+    let previewTimer = 0;
+    function commit(value) {
+      setValue(value);
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(function () {
+        // 浮层开着时预览被盖住，不做无谓的整篇重渲染；关闭时统一刷新。
+        if (document.querySelector('.note-modal')) return;
+        refreshNoteEntry(entry, getValue);
+      }, 250);
+    }
+    function open() {
+      openNoteModal(entry.dataset.noteTitle || '记录', getValue, commit,
+        entry.dataset.notePlaceholder || '', function () {
+          clearTimeout(previewTimer);
+          refreshNoteEntry(entry, getValue);
+        });
+    }
+    entry.querySelector('.note-open').addEventListener('click', open);
+    entry.querySelector('.note-preview').addEventListener('click', function (event) {
+      // 图片走灯箱、链接走跳转，不误开编辑器。
+      const target = event.target;
+      if (target.closest && (target.closest('img') || target.closest('a'))) return;
+      open();
+    });
+  }
+
+  function openNoteModal(title, getValue, setValue, placeholder, onClosed) {
+    if (document.querySelector('.expense-modal')) return;
+    const overlay = document.createElement('div');
+    overlay.className = 'expense-modal note-modal';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'note-title');
+    overlay.innerHTML =
+      '<div class="note-sheet">' +
+      '<div class="note-head"><div class="note-head-title">' +
+      '<p class="eyebrow">全屏记录</p>' +
+      '<h2 id="note-title">' + esc(title) + '</h2></div>' +
+      '<button type="button" class="expense-close note-close" aria-label="关闭全屏记录">×</button>' +
+      '</div>' +
+      '<div class="note-body"><div class="md-field">' +
+      '<div class="vditor-host" id="note-md-editor"></div></div></div>' +
+      '</div>';
+    document.body.appendChild(overlay);
+    document.body.classList.add('modal-open');
+    bindVditorField(overlay.querySelector('#note-md-editor'), getValue, setValue,
+      Math.max(320, window.innerHeight - 170), placeholder);
+    setTimeout(function () {
+      const pre = overlay.querySelector('.vditor-ir pre.vditor-reset');
+      if (pre) pre.focus();
+    }, 60);
+    function close() {
+      if (!overlay.isConnected) return;
+      // 关闭前把最后几个字读进模型，落盘时机与切页一致。
+      flushVditorEditors();
+      overlay.remove();
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('hashchange', close);
+      destroyVditorEditors();
+      if (!document.querySelector('.expense-modal')) {
+        document.body.classList.remove('modal-open');
+      }
+      if (onClosed) onClosed();
+    }
+    function onKey(event) {
+      if (event.key !== 'Escape') return;
+      // 灯箱开着时 Esc 只关灯箱，不连带关掉记录浮层。
+      if (document.querySelector('.img-lightbox')) return;
+      close();
+    }
+    overlay.querySelector('.note-close').addEventListener('click', close);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('hashchange', close);
+  }
+
   function reviewMarkup(kind, year, month, day) {
     if (kind === 'year') {
       const prevYear = year - 1;
@@ -5526,16 +5647,16 @@
       '</div></div></header>' +
       '<div id="review-slot" class="review-slot"></div>' +
       '<section class="card"><div class="card-head"><h2>年度计划</h2></div>' +
-      '<div class="md-field"><div class="vditor-host" id="year-md-editor"></div></div></section>' +
+      noteEntryMarkup('year-md', '年度计划', '这一年想完成什么？想成为怎样的人？写下几件最重要的事。') + '</section>' +
       '<div class="section-head"><h2>选择月份</h2><p>点击月份，制定月计划并进入每日记录</p></div>' +
       '<div class="month-grid">' + months + '</div>' +
       '</section>';
 
-    bindVditorField('#year-md-editor', function () {
+    bindNoteField('year-md', function () {
       return yearPlanOf(year);
     }, function (value) {
       yearNode(year, true).plan = value;
-    }, 260, '这一年想完成什么？想成为怎样的人？写下几件最重要的事。');
+    });
 
     wireYearFinanceEntry(year);
     wireMovieEntry(year);
@@ -5813,18 +5934,18 @@
       '</div></div></header>' +
       '<div id="review-slot" class="review-slot"></div>' +
       '<section class="card"><div class="card-head"><h2>月计划</h2></div>' +
-      '<div class="md-field"><div class="vditor-host" id="month-md-editor"></div></div></section>' +
+      noteEntryMarkup('month-md', '月计划', '这个月的重点是什么？想在哪些事情上保持节奏？') + '</section>' +
       '<div class="section-head"><h2>选择日期</h2><p>点击某一天，记录今天的生活与明日计划</p></div>' +
       '<div class="calendar"><div class="weekdays">' +
       WEEKDAYS.map(function (w) { return '<span>' + w + '</span>'; }).join('') +
       '</div><div class="days">' + cells + '</div></div>' +
       '</section>';
 
-    bindVditorField('#month-md-editor', function () {
+    bindNoteField('month-md', function () {
       return monthPlanOf(year, month);
     }, function (value) {
       monthNode(year, month, true).plan = value;
-    }, 240, '这个月的重点是什么？想在哪些事情上保持节奏？');
+    });
 
     wireMonthFinanceEntry(year, month);
     wireMovieEntry(year, month);
@@ -5907,12 +6028,12 @@
       '</div>' +
       '<section class="card journal-card">' +
       '<div class="card-head"><h2>今日记录</h2></div>' +
-      '<div class="md-field"><div class="vditor-host" id="journal-md-editor"></div></div></section>' +
+      noteEntryMarkup('journal-md', '今日记录', '工作、学习、生活、见闻、心情……今天发生了什么？') + '</section>' +
       '<div class="day-grid">' +
       '<section class="card"><div class="card-head"><h2>值得记住的小事</h2></div>' +
-      '<div class="md-field"><div class="vditor-host" id="highlights-md-editor"></div></div></section>' +
+      noteEntryMarkup('highlights-md', '值得记住的小事', '每行一件，比如早起散步、读完一章书、和朋友吃饭。') + '</section>' +
       '<section class="card"><div class="card-head"><h2>明日计划</h2></div>' +
-      '<div class="md-field"><div class="vditor-host" id="next-md-editor"></div></div></section></div>' +
+      noteEntryMarkup('next-md', '明日计划', '明天想先做的一两件事……') + '</section></div>' +
       '</section>';
 
     const chips = app.querySelectorAll('.mood-chip');
@@ -5947,23 +6068,26 @@
       });
     });
 
-    bindVditorField('#journal-md-editor', function () {
-      return node ? node.journal : '';
+    bindNoteField('journal-md', function () {
+      const cur = dayNode(year, month, day);
+      return cur ? cur.journal : '';
     }, function (value) {
       dayNode(year, month, day, true).journal = value;
-    }, 300, '工作、学习、生活、见闻、心情……今天发生了什么？');
+    });
 
-    bindVditorField('#highlights-md-editor', function () {
-      return node ? node.highlights : '';
+    bindNoteField('highlights-md', function () {
+      const cur = dayNode(year, month, day);
+      return cur ? cur.highlights : '';
     }, function (value) {
       dayNode(year, month, day, true).highlights = value;
-    }, 300, '每行一件，比如早起散步、读完一章书、和朋友吃饭。');
+    });
 
-    bindVditorField('#next-md-editor', function () {
-      return node ? node.next : '';
+    bindNoteField('next-md', function () {
+      const cur = dayNode(year, month, day);
+      return cur ? cur.next : '';
     }, function (value) {
       dayNode(year, month, day, true).next = value;
-    }, 300, '明天想先做的一两件事……');
+    });
 
     wireReview('day', year, month, day);
     wireExpenseEntry(year, month, day);
@@ -8714,6 +8838,11 @@
    * 当前弹窗 → 日 → 月 → 年 → 年份选择。全部复用现有按钮的关闭逻辑，
    * 编辑器落盘、清单刷新等副作用与点关闭按钮完全一致。 */
   window.__lifeBack = function () {
+    const lightbox = document.querySelector('.img-lightbox');
+    if (lightbox) {
+      const zoomClose = lightbox.querySelector('.img-lightbox-close');
+      if (zoomClose) { zoomClose.click(); return true; }
+    }
     const modals = document.querySelectorAll('.expense-modal');
     const modal = modals.length ? modals[modals.length - 1] : null;
     if (modal) {
