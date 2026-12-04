@@ -4803,6 +4803,19 @@
     }
   }
 
+  // 只销毁指定编辑器（全屏浮层关闭时用），页面上的内嵌编辑器保留。
+  function releaseVditorEditor(editor) {
+    if (!editor) return;
+    if (editor.__imgObserver) {
+      try { editor.__imgObserver.disconnect(); } catch (err) { /* 忽略 */ }
+      editor.__imgObserver = null;
+    }
+    try { editor.destroy(); } catch (err) { /* 忽略 */ }
+    vditorInstances = vditorInstances.filter(function (item) { return item !== editor; });
+    vditorFields = vditorFields.filter(function (item) { return item.editor !== editor; });
+    closeImageSizeBar();
+  }
+
   // Vditor 的 input 回调有延迟；导出、同步、切换页面前主动读一次，
   // 避免最后几个字还没写回数据模型就落盘。
   function flushVditorEditors() {
@@ -4823,7 +4836,7 @@
   }
 
   function bindVditorField(host, getValue, setValue, height, placeholder) {
-    if (!host) return;
+    if (!host) return null;
     const initial = getValue() || '';
 
     function fallback() {
@@ -4843,7 +4856,7 @@
 
     if (!window.Vditor) {
       fallback();
-      return;
+      return null;
     }
 
     let ready = false;
@@ -5285,20 +5298,27 @@
         lastValue: initial,
         expand: folding.expand,
         sync: function () { syncTaskCheckboxState(host); },
-        isReady: function () { return ready; }
+        isReady: function () { return ready; },
+        // 全屏浮层关闭后把内嵌编辑器刷成最新模型值（走折叠链路，大图不进 DOM）。
+        refresh: function (value) {
+          try { editor.setValue(folding.foldSource(value || '')); } catch (err) { /* 忽略 */ }
+          field.lastValue = value || '';
+        }
       };
       vditorFields.push(field);
       vditorInstances.push(editor);
+      return field;
     } catch (err) {
       fallback();
+      return null;
     }
   }
 
   /* ---------------- 全屏记录入口 ---------------- */
 
-  // 年 / 月 / 日的记录框不再内嵌编辑器：像「找电影」一样，卡片里只放一个
-  // 小圆入口 + 只读预览，点击打开全屏浮层编辑。编辑器仍是同一套 Vditor IR
-  // 链路，getValue / setValue 仍指向原数据节点，已有记录、MD 写回与同步不受影响。
+  // 年 / 月 / 日的记录框在卡片内直接内嵌 Vditor IR 编辑器：点输入区原位编辑；
+  // 左上角小圆按钮打开全屏浮层宽敞阅读与书写。两者共用同一 getValue / setValue
+  // 数据节点，已有记录、MD 写回与同步不受影响。
   const NOTE_ICON =
     '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
     '<path d="M5 4.5h9.5L19 9v10.5H5z"/>' +
@@ -5311,56 +5331,41 @@
       '<button type="button" class="expense-entry note-open" aria-haspopup="dialog" title="' +
       esc(title) + ' · 点击全屏阅读与编辑" aria-label="' + esc(title) + '，点击全屏阅读与编辑">' +
       NOTE_ICON + '</button>' +
-      '<div class="note-preview" title="点击全屏编辑"></div></div>';
-  }
-
-  function refreshNoteEntry(entry, getValue) {
-    if (!entry || !entry.isConnected) return;
-    const preview = entry.querySelector('.note-preview');
-    const text = (getValue() || '').trim();
-    entry.classList.toggle('has-content', !!text);
-    if (!text) {
-      preview.innerHTML = '<p class="note-empty">' +
-        esc(entry.dataset.notePlaceholder || '还没有内容，点左侧按钮开始记录。') + '</p>';
-      return;
-    }
-    preview.innerHTML = '<div class="md-body">' + renderMarkdown(text) + '</div>';
-    decorateMarkdown(preview);
+      '<div class="note-editor vditor-host" id="' + id + '-md"></div></div>';
   }
 
   function bindNoteField(id, getValue, setValue) {
     const entry = app.querySelector('#' + id + '-entry');
     if (!entry) return;
-    refreshNoteEntry(entry, getValue);
-    // 输入每键写回模型（落盘 / 同步不受影响），预览节流刷新，大文档不逐键整篇重渲染。
-    let previewTimer = 0;
+    const host = entry.querySelector('.vditor-host');
     function commit(value) {
       setValue(value);
-      clearTimeout(previewTimer);
-      previewTimer = setTimeout(function () {
-        // 浮层开着时预览被盖住，不做无谓的整篇重渲染；关闭时统一刷新。
-        if (document.querySelector('.note-modal')) return;
-        refreshNoteEntry(entry, getValue);
-      }, 250);
+      entry.classList.toggle('has-content', !!(value || '').trim());
     }
-    function open() {
+    entry.classList.toggle('has-content', !!(getValue() || '').trim());
+    const field = bindVditorField(host, getValue, commit, 300,
+      entry.dataset.notePlaceholder || '');
+    entry.querySelector('.note-open').addEventListener('click', function () {
       openNoteModal(entry.dataset.noteTitle || '记录', getValue, commit,
         entry.dataset.notePlaceholder || '', function () {
-          clearTimeout(previewTimer);
-          refreshNoteEntry(entry, getValue);
+          // 浮层关闭后把内嵌编辑器同步到最新内容（两者共用同一数据节点）。
+          flushVditorEditors();
+          const value = getValue() || '';
+          if (field && field.refresh) {
+            field.refresh(value);
+          } else {
+            const textarea = host.querySelector('textarea');
+            if (textarea) textarea.value = value;
+          }
         });
-    }
-    entry.querySelector('.note-open').addEventListener('click', open);
-    entry.querySelector('.note-preview').addEventListener('click', function (event) {
-      // 图片走灯箱、链接走跳转，不误开编辑器。
-      const target = event.target;
-      if (target.closest && (target.closest('img') || target.closest('a'))) return;
-      open();
     });
   }
 
   function openNoteModal(title, getValue, setValue, placeholder, onClosed) {
     if (document.querySelector('.expense-modal')) return;
+    // 内嵌输入回调有延迟：打开浮层前先把最后几个字提交进模型，
+    // 同时刷新内嵌 field 的 lastValue，关闭时 flush 不会用旧值覆盖浮层新值。
+    flushVditorEditors();
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal note-modal';
     overlay.setAttribute('role', 'dialog');
@@ -5377,7 +5382,7 @@
       '</div>';
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
-    bindVditorField(overlay.querySelector('#note-md-editor'), getValue, setValue,
+    const modalField = bindVditorField(overlay.querySelector('#note-md-editor'), getValue, setValue,
       Math.max(320, window.innerHeight - 170), placeholder);
     setTimeout(function () {
       const pre = overlay.querySelector('.vditor-ir pre.vditor-reset');
@@ -5385,12 +5390,14 @@
     }, 60);
     function close() {
       if (!overlay.isConnected) return;
-      // 关闭前把最后几个字读进模型，落盘时机与切页一致。
+      // 关闭前把最后几个字读进模型，落盘时机与切页一致；
+      // 内嵌编辑器 DOM 未变（value === lastValue），不会覆盖浮层的新值。
       flushVditorEditors();
       overlay.remove();
       document.removeEventListener('keydown', onKey);
       window.removeEventListener('hashchange', close);
-      destroyVditorEditors();
+      // 只销毁浮层编辑器，页面上的内嵌编辑器保留继续使用。
+      if (modalField) releaseVditorEditor(modalField.editor);
       if (!document.querySelector('.expense-modal')) {
         document.body.classList.remove('modal-open');
       }

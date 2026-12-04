@@ -1006,7 +1006,7 @@ textarea:focus {
   position: relative;
 }
 
-/* ---------- 全屏记录入口（年 / 月 / 日计划卡片） ---------- */
+/* ---------- 记录入口（年 / 月 / 日计划卡片）：内嵌编辑 + 全屏按钮 ---------- */
 .note-entry {
   display: flex;
   align-items: flex-start;
@@ -1028,21 +1028,31 @@ textarea:focus {
   background: var(--accent-soft);
 }
 
-.note-preview {
+.note-editor {
   flex: 1;
   min-width: 0;
-  cursor: pointer;
 }
 
-.note-preview .md-body {
-  max-height: 300px;
+/* 内嵌编辑器固定高度、内部滚动：与全屏浮层同款 flex 结构，
+ * 避免 Vditor 按隐藏 toolbar 预留高度在底部留白。 */
+.note-editor .vditor {
+  display: flex;
+  flex-direction: column;
 }
 
-.note-empty {
-  margin: 0;
-  color: var(--muted);
-  font-size: 13.5px;
-  line-height: 34px;
+.note-editor .vditor-content {
+  flex: 1;
+  min-height: 0;
+  height: auto !important;
+}
+
+.note-editor .vditor-ir {
+  height: 100%;
+}
+
+.note-editor .vditor-ir pre.vditor-reset {
+  height: 100% !important;
+  overflow: auto;
 }
 
 /* 全屏记录浮层：与「找电影」同款整页布局，编辑器占满剩余高度 */
@@ -1131,8 +1141,8 @@ textarea:focus {
     gap: 10px;
   }
 
-  .note-empty {
-    line-height: 40px;
+  .note-editor .vditor-ir pre.vditor-reset {
+    padding: 12px 14px !important;
   }
 }
 
