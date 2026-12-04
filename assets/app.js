@@ -3299,6 +3299,69 @@
     }
   }
 
+  /* ---- 列表输入竞态自愈 ----
+   * 快速/IME 输入时 spin 在两次按键之间重建 DOM，会留下两种卡死形态：
+   * 1) 光标标记夹进方括号：`[<wbr>]` / `[ <wbr>]` / `[x<wbr>]`——任务正则
+   *    匹配不上，且行首 `[` 被 PUA 保护层冻结成字面文本，永远变不成复选框；
+   *    把 wbr 挪到括号外（光标落在复选框后）。只处理 li 行首（含 <p>/<wbr>
+   *    前导）的括号：行中 `[<wbr>]` 是用户正在敲的字面文本，绝不能动，
+   *    否则改写文本节点会把光标甩到项尾（删除漂移）。
+   * 2) li 里残留与列表标记相同的字面前缀（`- []买菜`、`- AAA`）：
+   *    IME 的 spin 把 "- " 留成文本，后续 [] 转不成任务，导出还写成 \- 污染
+   *    md。仅当 li 自己的 data-marker 与字面前缀一致且后跟空格才剥掉
+   *    （重复标记），用户手写的其他文本不动。 */
+  function healTaskCaretHtml(html) {
+    return String(html || '').replace(
+      /(<li(?:\s[^>]*)?>(?:\s*<(?:wbr\s*\/?|p[^>]*)>)*)\[([^\[\]]*?(?:<wbr\s*\/?>)[^\[\]]*?)\](?!\()/g,
+      function (match, lead, inner) {
+        const wbrs = inner.match(/<wbr\s*\/?>/g);
+        if (!wbrs) return match;
+        const rest = inner.replace(/<wbr\s*\/?>/g, '').replace(/[\s​]/g, '');
+        if (rest !== '' && rest.toLowerCase() !== 'x') return match;
+        return lead + '[' + (rest ? 'x' : ' ') + ']' + wbrs.join('');
+      });
+  }
+  function healLiMarkerHtml(html) {
+    const markerOf = function (attrs) {
+      const m = /\bdata-marker="([^"]*)"/.exec(attrs || '');
+      return m ? m[1] : '';
+    };
+    const lead = '((?:\\s*<(?:wbr\\s*\\/?|p[^>]*)>)*)';
+    // 重复标记 + 空格：剥掉字面前缀（后跟任务括号或普通文本都算），
+    // 任务括号交给 normalizeTaskListHtml 转复选框。
+    return String(html || '').replace(
+      new RegExp('<li(\\s[^>]*)?>' + lead + '[\\s​]*([-*+]|\\d+[.)])([ \\t​]+)', 'g'),
+      function (match, attrs, leadTags, bullet) {
+        return markerOf(attrs) === bullet ? '<li' + (attrs || '') + '>' + leadTags : match;
+      });
+  }
+  function healListTypingHtml(html) {
+    return healLiMarkerHtml(healTaskCaretHtml(html));
+  }
+
+  /* spin 重建 <img> 时内联宽度样式会丢（尺寸存在 title marker 里），
+   * 靠防抖回调补回会让每次按键都闪一次原尺寸（忽大忽小）。在 spin/IR
+   * 渲染输出 HTML 上按相邻 title marker 同步注入 width，图片一出生就是
+   * 正确尺寸；取值链路 HTML2Md 忽略 style，md 不受影响。 */
+  function injectImageSizeStyle(html) {
+    return String(html || '').replace(
+      /(<span[^>]*\bdata-type="img"[^>]*>)([\s\S]*?)(<img\b)([^>]*?)(\/?>)/g,
+      function (match, open, body, imgHead, attrs, close) {
+        const t = /vditor-ir__marker--title[^>]*>"?w=(\d{1,3})%"?</.exec(body);
+        if (!t) return match;
+        const n = Number(t[1]);
+        if (!(n >= 10 && n <= 100)) return match;
+        if (/\bstyle\s*=/.test(attrs)) {
+          attrs = attrs.replace(/\bstyle\s*=\s*"([^"]*)"/, function (m, css) {
+            const kept = css.replace(/(^|;)\s*width\s*:[^;]*;?/g, '$1').replace(/^[\s;]+|[\s;]+$/g, '');
+            return ' style="width: ' + n + '%;' + (kept ? ' ' + kept + ';' : '') + '"';
+          });
+        } else {
+          attrs += ' style="width: ' + n + '%;"';
+        }
+        return open + body + imgHead + attrs + close;
+      });
+  }
   /* Vditor IR 的 spin 链路（SpinVditorIRDOM/SpinVditorDOM）输入是 DOM 片段
    * （<li>[]任务</li>），不是 Markdown 行文本，normalizeTaskLists 管不到 li 内文本，
    * 手敲 - []任务 在编辑器里只渲染成普通 bullet。这里把 li 起始处的
@@ -3467,11 +3530,14 @@
       try {
         lute[name] = function (text) {
           const isDom = DOM_SPIN_METHODS[name];
-          let input = isDom ? normalizeTaskListHtml(text) : text;
+          let input = isDom ? normalizeTaskListHtml(healListTypingHtml(text)) : text;
           input = normalizeTaskLists(input);
           input = isDom ? mapLiLineStartText(input, protectTextRun)
                         : protectMdTaskContent(input);
-          let out = trimTaskMarkerSpace(normalizeTaskListHtml(stripPua(orig.call(lute, input))));
+          // 自愈必须在摘 PUA 之前：用户手写的字面 "\- " 受哨兵保护，
+          // 正则匹配不上；竞态产生的重复标记没有哨兵，才会被剥掉。
+          let out = trimTaskMarkerSpace(normalizeTaskListHtml(stripPua(healListTypingHtml(orig.call(lute, input)))));
+          if (isDom || name === 'Md2VditorIRDOM') out = injectImageSizeStyle(out);
           if (isDom) out = guardSoftBreakTail(out);
           return out;
         };
@@ -5083,6 +5149,41 @@
         const li = node && node.closest ? node.closest('li') : null;
         return li && host.contains(li) ? li : null;
       }
+      // 任务项退格误合并：trimTaskMarkerSpace 摘掉了复选框后的分隔空格，
+      // Vditor 仍按「文本节点 offset=1 = 内容起点」判定（原设计 offset 1 是
+      // 空格之后）。现在 offset=1 落在首个实义字符之后：删单字/首字时
+      // Vditor 误把整项并进上一项（用户看到的删除漂移）。捕获阶段接管：
+      // 仅当 offset=1 且首字符是实义字符（非空白/ZWSP）时按普通退格删前一
+      // 字符；真正的内容起点（首字符空白/ZWSP 或 offset=0）仍交给 Vditor
+      // 走正常的「删空项合并」链路。
+      host.addEventListener('keydown', function (event) {
+        if (event.key !== 'Backspace' || event.isComposing || event.ctrlKey ||
+            event.metaKey || event.altKey || event.shiftKey) return;
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount || !sel.isCollapsed) return;
+        const range = sel.getRangeAt(0);
+        const node = range.startContainer;
+        if (node.nodeType !== 3 || range.startOffset !== 1) return;
+        const prev = node.previousSibling;
+        if (!prev || prev.nodeType !== 1 || prev.tagName !== 'INPUT' ||
+            prev.getAttribute('type') !== 'checkbox') return;
+        const li = node.parentElement && node.parentElement.closest('li.vditor-task');
+        if (!li || !host.contains(li)) return;
+        if (/[\s​﻿]/.test(node.textContent.charAt(0))) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const del = document.createRange();
+        del.setStart(node, 0);
+        del.setEnd(node, 1);
+        del.deleteContents();
+        const after = document.createRange();
+        after.setStart(node, 0);
+        after.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(after);
+        const ir = host.querySelector('.vditor-ir .vditor-reset');
+        if (ir) ir.dispatchEvent(new Event('input', { bubbles: true }));
+      }, true);
       // 松散任务列表（li>p，条目间有空行）回车生成新项时，Vditor 把复选框
       // 放在 p 外、li 内再留一个空 p：复选框占一行、空段落再占一行，视觉上
       // 多出一整行空白（用户截图 bug）。Vditor 的 Enter 处理在 IR 元素上同步
