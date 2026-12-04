@@ -3255,6 +3255,348 @@ body.modal-open {
   background: var(--accent-soft);
 }
 
+/* ---------- 计划 ---------- */
+
+.plan-entry svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.plan-entry.has-plans {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.plan-sheet {
+  display: flex;
+  flex-direction: column;
+  width: min(680px, 100%);
+  max-height: min(88vh, 820px);
+  overflow: hidden;
+}
+
+.plan-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  margin-top: 14px;
+}
+
+.plan-empty {
+  margin: 20px 4px;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.8;
+}
+
+.plan-foot {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-top: 14px;
+}
+
+.plan-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.plan-item {
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+}
+
+.plan-item + .plan-item {
+  margin-top: 12px;
+}
+
+.plan-item.is-done {
+  opacity: 0.72;
+}
+
+.plan-item-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.plan-countdown {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-ink);
+}
+
+.plan-countdown.is-done {
+  color: var(--muted);
+}
+
+.plan-countdown.is-overdue {
+  color: #c0564f;
+}
+
+.plan-countdown.is-pending {
+  color: var(--muted);
+}
+
+.plan-percent {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.plan-item-tools {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.plan-tool {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.plan-tool:hover {
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+  background: var(--accent-ghost);
+}
+
+.plan-tool-danger:hover {
+  border-color: #e0b4b0;
+  color: #c0564f;
+  background: #faf0ef;
+}
+
+.plan-text {
+  margin-top: 8px;
+  font-size: 14px;
+}
+
+.plan-text img {
+  max-width: 100%;
+}
+
+.plan-text-empty {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.plan-bar {
+  height: 5px;
+  margin-top: 10px;
+  border-radius: 3px;
+  background: var(--accent-ghost);
+  overflow: hidden;
+}
+
+.plan-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.plan-time {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.plan-children {
+  margin-top: 12px;
+  padding-left: 14px;
+  border-left: 2px solid var(--accent-line);
+}
+
+.plan-children .plan-item {
+  padding: 12px 14px;
+  border-radius: 13px;
+  background: var(--bg);
+}
+
+.plan-edit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.plan-edit-head h3 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 19px;
+  font-weight: 500;
+}
+
+.plan-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.plan-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.plan-field > span {
+  flex: none;
+  width: 64px;
+  color: var(--muted);
+}
+
+.plan-field input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+
+.plan-field input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.plan-quick {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.plan-quick > span {
+  flex: none;
+  width: 64px;
+  color: var(--muted);
+}
+
+.plan-quick input {
+  width: 76px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+
+.plan-quick select {
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+
+.plan-quick input:focus,
+.plan-quick select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.plan-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.plan-progress-row > span {
+  flex: none;
+  width: 64px;
+  color: var(--muted);
+}
+
+.plan-progress-row input[type="range"] {
+  flex: 1;
+  min-width: 60px;
+  accent-color: var(--accent);
+}
+
+.plan-progress-row strong {
+  flex: none;
+  min-width: 52px;
+  text-align: right;
+  font-size: 12.5px;
+  color: var(--accent-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.plan-error {
+  margin: 0;
+  color: #c0564f;
+  font-size: 12.5px;
+}
+
+.plan-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+@media (max-width: 720px) {
+  .plan-sheet {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    max-height: none;
+    border-radius: 0;
+    padding: 18px 16px calc(16px + env(safe-area-inset-bottom));
+  }
+
+  .plan-entry svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .plan-children {
+    padding-left: 10px;
+  }
+
+  .plan-field > span,
+  .plan-quick > span,
+  .plan-progress-row > span {
+    width: 56px;
+  }
+}
+
 .movie-modal {
   --movie-gutter: max(24px, calc((100% - 1440px) / 2));
   padding: 0;

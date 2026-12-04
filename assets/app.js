@@ -582,7 +582,9 @@
     birthday: null, // { y, m, d }；null 表示尚未设置，沿用默认范围
     birthdayType: 'solar', // 'solar' 阳历 | 'lunar' 阴历（农历月日）
     years: {},
-    library: { wish: [], watched: [] }
+    library: { wish: [], watched: [] },
+    // 计划：全局列表（时间段可跨月/跨年），每项 { text, start, end, progress, children }
+    plans: []
   };
 
   /* ---------------- 生日与日历范围 ---------------- */
@@ -1689,7 +1691,8 @@
 
   function hasLocalContent() {
     const stats = countData();
-    return stats.years > 0 || stats.days > 0 || hasLibraryContent();
+    return stats.years > 0 || stats.days > 0 || hasLibraryContent() ||
+      !!(state.plans && state.plans.length);
   }
 
   function cloudRepoLabel() {
@@ -2557,6 +2560,8 @@
     // 电影清单同样是文件内容的一部分，恢复文件时必须一起读回来，
     // 否则重开页面后清单为空，下一次写入会把文件里的收藏覆盖掉。
     state.library = parsed.library || { wish: [], watched: [] };
+    // 计划随文件走：导入即恢复总计划与阶段子计划（含时间与完成度）。
+    state.plans = parsed.plans || [];
     if (parsed.color) state.color = parsed.color;
     // 生日随文件走：文件里有就用文件的；没有则保留本机设置并补写进文件。
     if (parsed.birthday) {
@@ -2767,7 +2772,8 @@
         parsed = parseMarkdown(text);
       } else {
         const current = countData();
-        needsSync = current.years > 0 || current.days > 0 || hasLibraryContent();
+        needsSync = current.years > 0 || current.days > 0 || hasLibraryContent() ||
+          !!(state.plans && state.plans.length);
       }
     }
 
@@ -5837,6 +5843,7 @@
       (yearIncome > 0 || yearExpense > 0 ? ' has-expenses' : '') +
       '" data-year-finance aria-haspopup="dialog" title="年度收支 · 净收入 ' + formatCents(yearNet) +
       '" aria-label="年度收支，净收入 ' + formatCents(yearNet) + '">¥</button>' +
+      planEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (!yearReachable(prevYear) ? ' disabled' : '') + '>回顾上一年</button>' +
       '<div class="stepper">' +
@@ -5861,6 +5868,7 @@
     });
 
     wireYearFinanceEntry(year);
+    wirePlanEntry();
     wireMovieEntry(year);
     wireReview('year', year);
   }
@@ -6124,6 +6132,7 @@
       (monthIncome > 0 || monthExpense > 0 ? ' has-expenses' : '') +
       '" data-month-finance aria-haspopup="dialog" title="本月收支 · 净收入 ' + formatCents(monthNet) +
       '" aria-label="本月收支，净收入 ' + formatCents(monthNet) + '">¥</button>' +
+      planEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (prev ? '' : ' disabled') + '>回顾上个月</button>' +
       '<div class="stepper">' +
@@ -6150,6 +6159,7 @@
     });
 
     wireMonthFinanceEntry(year, month);
+    wirePlanEntry();
     wireMovieEntry(year, month);
     wireReview('month', year, month);
   }
@@ -6207,6 +6217,7 @@
       '<button type="button" class="expense-entry' + (hasExpenseItems(node) ? ' has-expenses' : '') +
       '" data-expense-open aria-haspopup="dialog" title="记账 · 净支出 ' + formatCents(expenseTotal) +
       '" aria-label="记账，今日净支出 ' + formatCents(expenseTotal) + '">¥</button>' +
+      planEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (prev ? '' : ' disabled') + '>回顾昨天</button>' +
       '<div class="stepper">' +
@@ -6293,6 +6304,7 @@
 
     wireReview('day', year, month, day);
     wireExpenseEntry(year, month, day);
+    wirePlanEntry();
     wireMovieEntry(year, month, day);
   }
 
@@ -6465,6 +6477,364 @@
     document.addEventListener('keydown', onKey);
     window.addEventListener('hashchange', close);
     renderRows(0);
+  }
+
+  /* ---------------- 计划（总计划 + 阶段子计划） ---------------- */
+
+  // 入口与记账同款小圆按钮；计划是全局数据（时间段可跨月/跨年），
+  // 年 / 月 / 日页面打开的是同一份计划清单。
+  const PLAN_ICON =
+    '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<path d="M6 21V4.5"/>' +
+    '<path d="M6 4.5c2.4-1.6 4.8-1.6 7.2 0s4.8 1.6 7.2 0v9c-2.4 1.6-4.8 1.6-7.2 0s-4.8-1.6-7.2 0"/>' +
+    '</svg>';
+
+  function countActivePlans(list) {
+    let count = 0;
+    (list || state.plans || []).forEach(function (node) {
+      if (node.progress < 100) count += 1;
+      count += countActivePlans(node.children);
+    });
+    return count;
+  }
+
+  function planEntryMarkup() {
+    const active = countActivePlans();
+    return '<button type="button" class="expense-entry plan-entry' +
+      (active ? ' has-plans' : '') + '" data-plan-open aria-haspopup="dialog" title="计划 · ' +
+      active + ' 项进行中" aria-label="计划，' + active + ' 项进行中">' + PLAN_ICON + '</button>';
+  }
+
+  function wirePlanEntry() {
+    const button = app.querySelector('[data-plan-open]');
+    if (!button) return;
+    button.addEventListener('click', openPlanModal);
+  }
+
+  function refreshPlanEntry() {
+    const entry = app.querySelector('[data-plan-open]');
+    if (!entry) return;
+    const active = countActivePlans();
+    entry.classList.toggle('has-plans', active > 0);
+    entry.title = '计划 · ' + active + ' 项进行中';
+    entry.setAttribute('aria-label', '计划，' + active + ' 项进行中');
+  }
+
+  // path 为索引数组（如 [0, 2]）；返回对应节点或 null。
+  function planNodeAt(path) {
+    let list = state.plans;
+    let node = null;
+    for (let i = 0; i < path.length; i += 1) {
+      if (!Array.isArray(list) || !list[path[i]]) return null;
+      node = list[path[i]];
+      list = node.children;
+    }
+    return node;
+  }
+
+  function planParentList(path) {
+    if (path.length <= 1) return state.plans;
+    const parent = planNodeAt(path.slice(0, -1));
+    return parent ? parent.children : null;
+  }
+
+  function planRoundMinute(ms) {
+    return Math.floor(ms / 60000) * 60000;
+  }
+
+  function planLocalInput(ms) {
+    const d = new Date(ms);
+    const base = d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
+      'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    return d.getSeconds() ? base + ':' + pad2(d.getSeconds()) : base;
+  }
+
+  function openPlanModal() {
+    if (document.querySelector('.expense-modal')) return;
+    const overlay = document.createElement('div');
+    overlay.className = 'expense-modal plan-modal';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'plan-title');
+    overlay.innerHTML =
+      '<div class="expense-sheet plan-sheet">' +
+      '<div class="expense-head"><div><p class="eyebrow">计划</p>' +
+      '<h2 id="plan-title">我的计划</h2>' +
+      '<p class="sub">总计划与阶段拆解 · 倒计时实时更新</p></div>' +
+      '<button type="button" class="expense-close" aria-label="关闭计划">×</button></div>' +
+      '<div class="plan-body" id="plan-body"></div>' +
+      '<div class="plan-foot" id="plan-foot">' +
+      '<button type="button" class="btn btn-primary" id="plan-add">＋ 新建计划</button>' +
+      '<p class="plan-hint">计划随日历 MD 文件一起保存与同步，换设备导入即恢复。</p>' +
+      '</div></div>';
+    document.body.appendChild(overlay);
+    document.body.classList.add('modal-open');
+
+    const body = overlay.querySelector('#plan-body');
+    const foot = overlay.querySelector('#plan-foot');
+    let editField = null;
+    let renderSeq = 0;
+    let editing = false;
+
+    function releaseEdit() {
+      if (editField) {
+        releaseVditorEditor(editField.editor);
+        editField = null;
+      }
+      editing = false;
+    }
+
+    async function renderList() {
+      releaseEdit();
+      foot.hidden = false;
+      const seq = ++renderSeq;
+      if (!state.plans.length) {
+        body.innerHTML = '<p class="plan-empty">还没有计划。定一个总目标，再拆成几个阶段，' +
+          '看着倒计时一步步把它完成。</p>';
+        return;
+      }
+      // 先并行渲染所有节点的 Markdown，再一次性拼装，避免逐节点重排。
+      const jobs = [];
+      (function walk(list, path) {
+        list.forEach(function (node, i) {
+          const p = path.concat(i);
+          jobs.push({ node: node, key: p.join('.') });
+          walk(node.children, p);
+        });
+      })(state.plans, []);
+      const htmls = await Promise.all(jobs.map(function (job) {
+        return (job.node.text || '').trim() ? renderMarkdown(job.node.text) : Promise.resolve('');
+      }));
+      if (seq !== renderSeq || !overlay.isConnected) return;
+      const mdMap = {};
+      jobs.forEach(function (job, k) { mdMap[job.key] = htmls[k]; });
+
+      function nodeHtml(node, path) {
+        const key = path.join('.');
+        const info = PlanRecord.countdownInfo(node);
+        const done = node.progress >= 100;
+        const timeText = (node.start !== null ? PlanRecord.formatTime(node.start) : '未设开始') +
+          ' → ' + (node.end !== null ? PlanRecord.formatTime(node.end) : '不限截止');
+        let html = '<div class="plan-item' + (done ? ' is-done' : '') + '" data-path="' + key + '">' +
+          '<div class="plan-item-head">' +
+          '<span class="plan-countdown is-' + info.kind + '" data-cd="' + key + '">' +
+          esc(info.text) + '</span>' +
+          '<span class="plan-percent">' + node.progress + '%</span>' +
+          '<span class="plan-item-tools">' +
+          '<button type="button" class="plan-tool" data-act="toggle" title="' +
+          (done ? '标记为未开始' : '标记为已完成') + '" aria-label="' +
+          (done ? '标记为未开始' : '标记为已完成') + '">' + (done ? '↺' : '✓') + '</button>' +
+          '<button type="button" class="plan-tool" data-act="edit" title="编辑" aria-label="编辑">✎</button>' +
+          '<button type="button" class="plan-tool" data-act="child" title="添加子阶段" aria-label="添加子阶段">＋</button>' +
+          '<button type="button" class="plan-tool plan-tool-danger" data-act="del" title="删除" aria-label="删除">×</button>' +
+          '</span></div>' +
+          (mdMap[key]
+            ? '<div class="md-body plan-text">' + mdMap[key] + '</div>'
+            : '<p class="plan-text-empty">（未填写内容）</p>') +
+          '<div class="plan-bar" aria-hidden="true"><span class="plan-bar-fill" style="width:' +
+          node.progress + '%"></span></div>' +
+          '<p class="plan-time">' + esc(timeText) + '</p>';
+        if (node.children.length) {
+          html += '<div class="plan-children">' + node.children.map(function (child, i) {
+            return nodeHtml(child, path.concat(i));
+          }).join('') + '</div>';
+        }
+        return html + '</div>';
+      }
+      body.innerHTML = state.plans.map(function (node, i) {
+        return nodeHtml(node, [i]);
+      }).join('');
+    }
+
+    function openEditor(path, parentPath) {
+      releaseEdit();
+      renderSeq += 1;
+      editing = true;
+      foot.hidden = true;
+      const isNew = !path;
+      const node = isNew
+        ? { text: '', start: planRoundMinute(Date.now()), end: null, progress: 0, children: [] }
+        : planNodeAt(path);
+      if (!node) { renderList(); return; }
+      const title = isNew ? (parentPath ? '新建子阶段' : '新建计划') : '编辑计划';
+      const units = [
+        ['second', '秒'], ['minute', '分钟'], ['hour', '小时'], ['day', '天'],
+        ['week', '周'], ['month', '个月'], ['year', '年']
+      ];
+      body.innerHTML =
+        '<div class="plan-edit">' +
+        '<div class="plan-edit-head"><h3>' + title + '</h3>' +
+        '<button type="button" class="btn btn-sm" id="plan-back">返回列表</button></div>' +
+        '<div class="md-field"><div class="vditor-host" id="plan-text-md"></div></div>' +
+        '<div class="plan-form">' +
+        '<label class="plan-field"><span>开始时间</span>' +
+        '<input type="datetime-local" step="1" id="plan-start" value="' +
+        (node.start !== null ? planLocalInput(node.start) : '') + '"></label>' +
+        '<label class="plan-field"><span>结束时间</span>' +
+        '<input type="datetime-local" step="1" id="plan-end" value="' +
+        (node.end !== null ? planLocalInput(node.end) : '') + '"></label>' +
+        '<div class="plan-quick"><span>快速时长</span>' +
+        '<input type="number" id="plan-amount" min="0.001" step="any" value="1" aria-label="时长数量">' +
+        '<select id="plan-unit" aria-label="时长单位">' +
+        units.map(function (unit) {
+          return '<option value="' + unit[0] + '"' + (unit[0] === 'month' ? ' selected' : '') + '>' +
+            unit[1] + '</option>';
+        }).join('') + '</select>' +
+        '<button type="button" class="btn btn-sm" id="plan-apply">从开始时间起算</button></div>' +
+        '<div class="plan-progress-row"><span>状态</span>' +
+        '<button type="button" class="btn btn-sm" id="plan-set-todo">未开始</button>' +
+        '<input type="range" id="plan-progress" min="0" max="100" step="1" value="' + node.progress +
+        '" aria-label="完成度">' +
+        '<button type="button" class="btn btn-sm" id="plan-set-done">已完成</button>' +
+        '<strong id="plan-progress-label">' + PlanRecord.statusLabel(node.progress) + '</strong></div>' +
+        '<p class="plan-error" id="plan-error" role="alert" hidden></p>' +
+        '<div class="plan-edit-actions">' +
+        '<button type="button" class="btn btn-primary" id="plan-save">保存</button>' +
+        '</div></div></div>';
+
+      const startInput = body.querySelector('#plan-start');
+      const endInput = body.querySelector('#plan-end');
+      const range = body.querySelector('#plan-progress');
+      const rangeLabel = body.querySelector('#plan-progress-label');
+      const errorEl = body.querySelector('#plan-error');
+
+      editField = bindVditorField(body.querySelector('#plan-text-md'), function () {
+        return node.text;
+      }, function (value) {
+        node.text = value;
+      }, 220, '这个阶段要完成什么？支持 Markdown 语法……');
+
+      function showError(text) {
+        errorEl.textContent = text;
+        errorEl.hidden = !text;
+      }
+      function syncRangeLabel() {
+        rangeLabel.textContent = PlanRecord.statusLabel(Number(range.value));
+      }
+      range.addEventListener('input', syncRangeLabel);
+      body.querySelector('#plan-set-todo').addEventListener('click', function () {
+        range.value = '0';
+        syncRangeLabel();
+      });
+      body.querySelector('#plan-set-done').addEventListener('click', function () {
+        range.value = '100';
+        syncRangeLabel();
+      });
+      body.querySelector('#plan-apply').addEventListener('click', function () {
+        const amount = Number(body.querySelector('#plan-amount').value);
+        const unit = body.querySelector('#plan-unit').value;
+        const span = PlanRecord.durationMs(amount, unit);
+        if (!span) { showError('时长要大于 0'); return; }
+        const start = startInput.value ? PlanRecord.parseTime(startInput.value) : Date.now();
+        if (start === null) { showError('开始时间格式不正确'); return; }
+        if (!startInput.value) startInput.value = planLocalInput(planRoundMinute(start));
+        endInput.value = planLocalInput(start + span);
+        showError('');
+      });
+      body.querySelector('#plan-back').addEventListener('click', function () {
+        renderList();
+      });
+      body.querySelector('#plan-save').addEventListener('click', function () {
+        flushVditorEditors();
+        const start = startInput.value ? PlanRecord.parseTime(startInput.value) : null;
+        const end = endInput.value ? PlanRecord.parseTime(endInput.value) : null;
+        if (startInput.value && start === null) { showError('开始时间格式不正确'); return; }
+        if (endInput.value && end === null) { showError('结束时间格式不正确'); return; }
+        if (start !== null && end !== null && end < start) {
+          showError('结束时间不能早于开始时间');
+          return;
+        }
+        if (!(node.text || '').trim() && start === null && end === null) {
+          showError('写点计划内容，或设置一个时间段');
+          return;
+        }
+        node.start = start;
+        node.end = end;
+        node.progress = Number(range.value);
+        if (isNew) {
+          const list = parentPath ? (planNodeAt(parentPath) || {}).children : state.plans;
+          if (!list) { renderList(); return; }
+          list.push(node);
+        }
+        markDirty();
+        renderList();
+      });
+      setTimeout(function () {
+        const pre = body.querySelector('.vditor-ir pre.vditor-reset');
+        if (pre) pre.focus();
+      }, 60);
+    }
+
+    body.addEventListener('click', function (event) {
+      const tool = event.target.closest('.plan-tool');
+      if (!tool) return;
+      const item = tool.closest('.plan-item');
+      if (!item) return;
+      const path = item.dataset.path.split('.').map(Number);
+      const node = planNodeAt(path);
+      if (!node) return;
+      const act = tool.dataset.act;
+      if (act === 'toggle') {
+        node.progress = node.progress >= 100 ? 0 : 100;
+        markDirty();
+        renderList();
+      } else if (act === 'edit') {
+        openEditor(path);
+      } else if (act === 'child') {
+        openEditor(null, path);
+      } else if (act === 'del') {
+        const message = node.children.length
+          ? '删除这条计划及其全部子阶段？此操作不可撤销。'
+          : '删除这条计划？此操作不可撤销。';
+        if (!window.confirm(message)) return;
+        const list = planParentList(path);
+        if (list) list.splice(path[path.length - 1], 1);
+        markDirty();
+        renderList();
+      }
+    });
+
+    overlay.querySelector('#plan-add').addEventListener('click', function () {
+      openEditor(null, null);
+    });
+
+    // 秒级倒计时：只改文本与状态类，不重建 DOM，编辑视图时跳过。
+    const tick = setInterval(function () {
+      if (editing || !overlay.isConnected) return;
+      Array.prototype.forEach.call(body.querySelectorAll('[data-cd]'), function (el) {
+        const node = planNodeAt(el.dataset.cd.split('.').map(Number));
+        if (!node) return;
+        const info = PlanRecord.countdownInfo(node);
+        el.textContent = info.text;
+        el.className = 'plan-countdown is-' + info.kind;
+      });
+    }, 1000);
+
+    function close() {
+      if (!overlay.isConnected) return;
+      flushVditorEditors();
+      releaseEdit();
+      clearInterval(tick);
+      overlay.remove();
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('hashchange', close);
+      if (!document.querySelector('.expense-modal')) {
+        document.body.classList.remove('modal-open');
+      }
+      refreshPlanEntry();
+    }
+    function onKey(event) {
+      if (event.key !== 'Escape') return;
+      if (document.querySelector('.img-lightbox')) return;
+      close();
+    }
+    overlay.querySelector('.expense-close').addEventListener('click', close);
+    overlay.addEventListener('click', function (event) {
+      if (event.target === overlay) close();
+    });
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('hashchange', close);
+    renderList();
   }
 
   /* ---------------- 找电影 ---------------- */
@@ -8263,7 +8633,7 @@
       '',
       '> 此文件由「人生日历」生成，可直接导入网站恢复记录。',
       '',
-      '- 格式版本：14',
+      '- 格式版本：15',
       '- 导出时间：' + nowStamp(),
       '- 主题色：' + state.color
     ];
@@ -8308,6 +8678,16 @@
       });
       parts.push('');
     });
+
+    // 计划（总计划 + 阶段子计划）：独立章节，时间段可跨月/跨年。
+    if (state.plans && state.plans.length && window.PlanRecord) {
+      const planLines = PlanRecord.buildPlanLines(state.plans);
+      if (planLines.length) {
+        parts.push('## 计划', '');
+        planLines.forEach(function (line) { parts.push(line); });
+        parts.push('');
+      }
+    }
 
     Object.keys(state.years)
       .map(Number)
@@ -8380,6 +8760,8 @@
     let warnings = 0;
     let inHeader = true;
     let movieSection = null;
+    let planLines = null; // 「## 计划」章节的原始行，章节结束后统一解析
+    let parsedPlans = [];
 
     function ensureYear(y) {
       const key = String(y);
@@ -8457,11 +8839,13 @@
           const mark = fenceMatch[1].charAt(0);
           if (!fence) fence = mark;
           else if (mark === fence) fence = '';
-          if (target) target.lines.push(line);
+          if (planLines) planLines.push(line);
+          else if (target) target.lines.push(line);
           return;
         }
         if (fence) {
-          if (target) target.lines.push(line);
+          if (planLines) planLines.push(line);
+          else if (target) target.lines.push(line);
           return;
         }
       }
@@ -8474,12 +8858,28 @@
           // 头部只有「-」列表行有语义（格式版本 / 主题色 / TMDB Key）。
           if (line.charCodeAt(0) !== 45) return;
         } else {
+          if (planLines) {
+            planLines.push(line);
+            return;
+          }
           if (movieSection && /^\s*-/.test(line)) {
             const item = parseMovieLine(line, '');
             if (item) addToCollection(movieSection, item);
             return;
           }
           if (target) target.lines.push(line);
+          return;
+        }
+      }
+
+      // 「## 计划」章节结束：任意其他二级/三级结构标题都终止收集。
+      if (planLines) {
+        if (/^#{2,3}\s/.test(line)) {
+          const collected = planLines;
+          planLines = null;
+          if (window.PlanRecord) parsedPlans = PlanRecord.parsePlans(collected);
+        } else {
+          planLines.push(line);
           return;
         }
       }
@@ -8512,6 +8912,17 @@
           if (match) github.token = match[1];
           return;
         }
+      }
+
+      if (/^##\s*计划\s*$/.test(line)) {
+        flush();
+        recognized = true;
+        year = null;
+        month = null;
+        day = null;
+        movieSection = null;
+        planLines = [];
+        return;
       }
 
       match = /^##\s*(想看的电影|看过的电影)\s*$/.exec(line);
@@ -8690,6 +9101,10 @@
     });
 
     flush();
+    if (planLines && window.PlanRecord) {
+      parsedPlans = PlanRecord.parsePlans(planLines);
+      planLines = null;
+    }
 
     // 导入后立刻合并两个片源的同一部片：旧文件里可能已经存了中英文两份，
     // 合并结果会随下次保存写回 MD。
@@ -8709,7 +9124,8 @@
       tmdbKey: tmdbKey,
       github: github && github.token && github.full ? github : null,
       warnings: warnings,
-      library: library
+      library: library,
+      plans: parsedPlans
     };
   }
 
