@@ -5369,7 +5369,6 @@
     overlay.innerHTML =
       '<div class="note-sheet">' +
       '<div class="note-head"><div class="note-head-title">' +
-      '<p class="eyebrow">全屏记录</p>' +
       '<h2 id="note-title">' + esc(title) + '</h2></div>' +
       '<button type="button" class="expense-close note-close" aria-label="关闭全屏记录">×</button>' +
       '</div>' +
