@@ -1876,7 +1876,7 @@
         }
         const local = await readLocalAssetBytes(ref);
         if (!local) continue; // 本地也没有字节（只导入了 MD）：无法补传
-        files.push({ path: ref, base64: bytesToBase64(local.bytes) });
+        files.push({ path: ref, base64: await blobToBase64(new Blob([local.bytes])) });
       }
       if (!files.length) return;
       const res = await LifeGithubSync.pushAssets(CLOUD.cfg, files);
@@ -3585,8 +3585,8 @@
     } catch (err) { /* 定义失败时依赖各调用点补 hook */ }
   })();
 
-  function renderMarkdown(source) {
-    const text = normalizeDefLists(swapDataUrisForRender(normalizeImageLinks(normalizeTaskLists(source))));
+  async function renderMarkdown(source) {
+    const text = normalizeDefLists(await swapDataUrisForRenderFast(normalizeImageLinks(normalizeTaskLists(source))));
     // 首选 Vditor 自带的 Lute：高亮、公式、mermaid、任务列表、脚注与编辑器同一套解析。
     if (window.Lute && typeof window.Lute.New === 'function') {
       try {
@@ -3787,23 +3787,30 @@
   // 否则 MB 级字符串进 innerHTML / spin / Md2HTML，每次按键与每次预览都重解析卡秒级。
   const dataUriBlobCache = new Map();
   const blobUriCache = new Map();
-  function dataUriToBlobUrl(uri) {
+  // 同一张图（data URI / blob 地址）并发入库只跑一次：压缩、哈希、写盘共享结果。
+  const imageIngestTasks = new Map();
+  // data URI → blob 替身的转换任务单飞：并发折叠共享一次原生解码。
+  const dataUriFoldTasks = new Map();
+
+  async function dataUriToBlobUrlFast(uri) {
     if (!/^data:image\//i.test(uri)) return '';
     const hit = dataUriBlobCache.get(uri);
     if (hit) return hit;
-    const comma = uri.indexOf(',');
-    if (comma < 0 || !/;base64$/i.test(uri.slice(0, comma))) return '';
-    try {
-      const bin = atob(uri.slice(comma + 1));
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const mime = uri.slice(5, comma).replace(/;base64$/i, '');
-      const url = URL.createObjectURL(new Blob([bytes], { type: mime || 'image/png' }));
+    const running = dataUriFoldTasks.get(uri);
+    if (running) return running;
+    const task = (async function () {
+      const blob = await blobFromUri(uri);
+      if (!blob) return '';
+      const url = URL.createObjectURL(blob);
       dataUriBlobCache.set(uri, url);
       blobUriCache.set(url, uri);
       return url;
-    } catch (err) {
-      return '';
+    })();
+    dataUriFoldTasks.set(uri, task);
+    try {
+      return await task;
+    } finally {
+      dataUriFoldTasks.delete(uri);
     }
   }
 
@@ -3816,6 +3823,41 @@
     blobUriCache.clear();
     dataUriBlobCache.clear();
     imageSrcCache.clear();
+    imageIngestTasks.clear();
+    dataUriFoldTasks.clear();
+  }
+
+  // fetch 原生解码 data:/blob: 地址，避免 MB 级 base64 在主线程逐字符转字节。
+  async function blobFromUri(uri) {
+    try {
+      const resp = await fetch(uri);
+      if (resp.ok) return await resp.blob();
+    } catch (err) { /* 忽略 */ }
+    return null;
+  }
+
+  // 渲染/折叠前把长 data URI 换成 blob 短地址：原生解码逐张让出主线程。
+  async function swapDataUrisForRenderFast(source) {
+    const text = String(source || '');
+    // 无 data URI 直接返回：MB 级纯文本跑回溯型正则既慢又可能栈溢出。
+    if (text.indexOf('data:image/') < 0) return text;
+    const uris = [];
+    const seen = new Set();
+    let m;
+    LONG_DATA_URI_RE.lastIndex = 0;
+    while ((m = LONG_DATA_URI_RE.exec(text)) !== null) {
+      if (!seen.has(m[2])) { seen.add(m[2]); uris.push(m[2]); }
+    }
+    if (!uris.length) return text;
+    const swaps = new Map();
+    for (let i = 0; i < uris.length; i += 1) {
+      const url = await dataUriToBlobUrlFast(uris[i]);
+      if (url) swaps.set(uris[i], url);
+    }
+    if (!swaps.size) return text;
+    return text.replace(LONG_DATA_URI_RE, function (match, head, uri) {
+      return head + (swaps.get(uri) || uri);
+    });
   }
 
   // 飞书等粘贴产物会把图片写成 [无法显示](data:image/…) 链接形态：
@@ -3826,12 +3868,6 @@
   }
 
   const LONG_DATA_URI_RE = /(!\[[^\]\n]*\]\()(data:image\/[^\s)"'<>]{4096,})/g;
-  function swapDataUrisForRender(source) {
-    return source.replace(LONG_DATA_URI_RE, function (match, head, uri) {
-      return head + (dataUriToBlobUrl(uri) || uri);
-    });
-  }
-
   function unquoteImageSrc(src) {
     let value = String(src || '').trim();
     // Lute 渲染会把地址整体百分号编码（%22C:%5C…%22），先还原再剥引号。
@@ -3904,39 +3940,30 @@
       /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname);
   }
 
-  function bytesToBase64(bytes) {
-    let binary = '';
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-    }
-    return btoa(binary);
-  }
-
-  function bytesToDataUrl(bytes, mime) {
-    return 'data:' + (mime || 'image/png') + ';base64,' + bytesToBase64(bytes);
-  }
-
-  function dataUrlToBytes(uri) {
-    const comma = uri.indexOf(',');
-    if (comma < 0) return null;
-    try {
-      const bin = atob(uri.slice(comma + 1));
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-      return bytes;
-    } catch (err) {
-      return null;
-    }
-  }
-
   function dataUrlMime(uri) {
     const comma = uri.indexOf(',');
     return comma > 5 ? uri.slice(5, comma).replace(/;base64$/i, '') : 'image/png';
   }
 
+  // FileReader 异步编码：MB 级字节 → base64 不占主线程逐块拼串。
+  function blobToBase64(blob) {
+    return new Promise(function (resolve, reject) {
+      const reader = new FileReader();
+      reader.onload = function () {
+        const uri = String(reader.result);
+        resolve(uri.slice(uri.indexOf(',') + 1));
+      };
+      reader.onerror = function () { reject(reader.error || new Error('编码失败')); };
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function bytesToDataUrlFast(bytes, mime) {
+    return await blobToDataUrl(new Blob([bytes], { type: mime || 'image/png' }));
+  }
+
   // crypto.subtle 在非安全上下文（局域网 http）不可用：备一份纯 JS SHA-256。
-  function sha256HexSync(bytes) {
+  async function sha256HexSync(bytes) {
     const K = [
       0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
       0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -3957,6 +3984,11 @@
     view.setUint32(padded.length - 8, Math.floor(len / 536870912), false);
     const w = new Uint32Array(64);
     for (let off = 0; off < padded.length; off += 64) {
+      // 每 256KB 让出一次主线程：几 MB 图片的纯 JS 哈希不再一次性卡死页面，
+      // 也不至于每 64 字节一个宏任务把哈希拖成分钟级。
+      if ((off & 0x3FFFF) === 0 && off > 0) {
+        await new Promise(function (resolve) { setTimeout(resolve, 0); });
+      }
       for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(off + i * 4, false);
       for (let i = 16; i < 64; i += 1) {
         const a = w[i - 15]; const b = w[i - 2];
@@ -4066,6 +4098,9 @@
    * 「日历文件所在文件夹」，校验里面确有该 MD 后持久化，之后不再询问。 */
   let assetsDirHandle = null;
   let assetsDirFor = '';
+  // 同一会话只问一次目录：用户取消后不再反复弹选择器（设置里主动外置时重置）。
+  let assetsDirPromptTask = null;
+  let assetsDirDeclined = false;
 
   async function storeAssetsDir(handle) {
     try {
@@ -4121,26 +4156,36 @@
       assetsDirFor = fileName;
       if (await dirPermission(assetsDirHandle, allowPrompt) === 'granted') return assetsDirHandle;
     }
-    if (!allowPrompt) return null;
-    setNotice('图片将存进日历旁边的「' + assetsDirName() + '」附件文件夹，请选择日历文件所在文件夹', false);
-    let picked;
-    try {
-      picked = await window.showDirectoryPicker({ mode: 'readwrite', id: 'life-assets' });
-    } catch (err) {
-      return null;
-    }
-    if (fileName) {
+    if (!allowPrompt || assetsDirDeclined) return null;
+    // 已有选择器在等用户：不再叠第二个对话框；本次图片先走其余通道。
+    if (assetsDirPromptTask) return null;
+    assetsDirPromptTask = (async function () {
+      setNotice('图片将存进日历旁边的「' + assetsDirName() + '」附件文件夹，请选择日历文件所在文件夹（只需一次）', false);
+      let picked;
       try {
-        await picked.getFileHandle(fileName);
+        picked = await window.showDirectoryPicker({ mode: 'readwrite', id: 'life-assets' });
       } catch (err) {
-        setNotice('所选文件夹里没有 ' + fileName + '，请选日历文件所在的文件夹', true);
+        assetsDirDeclined = true;
         return null;
       }
+      if (fileName) {
+        try {
+          await picked.getFileHandle(fileName);
+        } catch (err) {
+          setNotice('所选文件夹里没有 ' + fileName + '，图片先压缩内嵌保存；可在设置里「外置内嵌图片」重选文件夹', true);
+          return null;
+        }
+      }
+      assetsDirHandle = picked;
+      assetsDirFor = fileName;
+      await storeAssetsDir(picked);
+      return picked;
+    })();
+    try {
+      return await assetsDirPromptTask;
+    } finally {
+      assetsDirPromptTask = null;
     }
-    assetsDirHandle = picked;
-    assetsDirFor = fileName;
-    await storeAssetsDir(picked);
-    return picked;
   }
 
   async function writeAssetViaDir(dirHandle, name, bytes) {
@@ -4177,11 +4222,11 @@
     if (!bytes || !bytes.length || bytes.length > ASSET_MAX_BYTES) return false;
     const dir = assetsDirName();
     if (bridgeFile()) {
-      const dataUrl = bytesToDataUrl(bytes, mime);
+      const dataUrl = await bytesToDataUrlFast(bytes, mime);
       let res = await bridgeCallChecked(function () {
         return LifeBridgeClient.saveAsset(dir, name, dataUrl);
       });
-      if (res && res.needTree && allowPrompt) {
+      if (res && res.needTree && allowPrompt && !assetsDirDeclined) {
         const pick = await bridgeCallChecked(function () {
           return LifeBridgeClient.pickAssetsDir();
         });
@@ -4189,6 +4234,10 @@
           res = await bridgeCallChecked(function () {
             return LifeBridgeClient.saveAsset(dir, name, dataUrl);
           });
+        } else if (pick && pick.canceled) {
+          // 用户取消授权：图片回退内嵌保存，本会话不再反复弹目录选择。
+          assetsDirDeclined = true;
+          noticeInlineFallback();
         }
       }
       return !!(res && res.ok);
@@ -4208,7 +4257,7 @@
         const resp = await fetch('/api/asset', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ dir: dir, name: name, dataUrl: bytesToDataUrl(bytes, mime) })
+          body: JSON.stringify({ dir: dir, name: name, dataUrl: await bytesToDataUrlFast(bytes, mime) })
         });
         const data = await resp.json();
         if (data && data.ok) return true;
@@ -4231,7 +4280,7 @@
         cloudAssetConfirmed.add(path);
         return true;
       }
-      const pushed = await LifeGithubSync.pushAssets(CLOUD.cfg, [{ path: path, base64: bytesToBase64(bytes) }]);
+      const pushed = await LifeGithubSync.pushAssets(CLOUD.cfg, [{ path: path, base64: await blobToBase64(new Blob([bytes], { type: mime })) }]);
       if (pushed && pushed.ok) cloudAssetConfirmed.add(path);
       return !!(pushed && pushed.ok);
     }
@@ -4245,8 +4294,10 @@
         return LifeBridgeClient.readImage(ref);
       });
       if (res && res.ok && res.dataUrl) {
-        const bytes = dataUrlToBytes(res.dataUrl);
-        if (bytes) return { bytes: bytes, mime: dataUrlMime(res.dataUrl) };
+        const blob = await blobFromUri(res.dataUrl);
+        if (blob) {
+          return { bytes: new Uint8Array(await blob.arrayBuffer()), mime: dataUrlMime(res.dataUrl) };
+        }
       }
     }
     if (assetsDirHandle && assetsDirFor === fileName &&
@@ -4299,7 +4350,7 @@
     const prepared = await compressImageBlob(blob);
     const bytes = new Uint8Array(await prepared.arrayBuffer());
     const mime = prepared.type || blob.type || 'image/png';
-    const dataUrl = bytesToDataUrl(bytes, mime);
+    const dataUrl = await bytesToDataUrlFast(bytes, mime);
     if (bytes.length > ASSET_MAX_BYTES) return { dataUrl: dataUrl };
     const hash = await sha256Hex(bytes);
     const ext = ASSET_MIME_EXT[mime.toLowerCase()] || 'png';
@@ -4307,6 +4358,22 @@
     const ok = await writeAssetBytes(name, bytes, mime, allowPrompt !== false);
     if (ok) return { ref: assetsDirName() + '/' + name, dataUrl: dataUrl };
     return { dataUrl: dataUrl };
+  }
+
+  // 同一张图的入库任务单飞：并发粘贴/重扫共享一次压缩、哈希与写盘，不重复弹授权。
+  // 未成功的结果不长期缓存：用户稍后选好目录/授权后，重扫可以再次尝试外置。
+  function ingestImageOnce(key, blob, allowPrompt) {
+    const hit = imageIngestTasks.get(key);
+    if (hit) return hit;
+    const task = ingestImageBlob(blob, allowPrompt).then(function (result) {
+      if (!result.ref) imageIngestTasks.delete(key);
+      return result;
+    }, function (err) {
+      imageIngestTasks.delete(key);
+      throw err;
+    });
+    imageIngestTasks.set(key, task);
+    return task;
   }
 
   function mimeForAssetRef(ref) {
@@ -4343,14 +4410,14 @@
         return null;
       }
       const local = await readLocalAssetBytes(key);
-      if (local) return bytesToDataUrl(local.bytes, local.mime || mimeForAssetRef(key));
+      if (local) return await bytesToDataUrlFast(local.bytes, local.mime || mimeForAssetRef(key));
       if (isAssetRef(key)) {
         const remote = await fetchCloudAssetBytes(key);
         if (remote) {
           // 云端取回的附件写回本地（无手势流程，不弹目录选择），下次离线也能显示。
           const name = key.slice(key.lastIndexOf('/') + 1);
           writeAssetBytes(name, remote.bytes, remote.mime, false).catch(function () { /* 忽略 */ });
-          return bytesToDataUrl(remote.bytes, remote.mime);
+          return await bytesToDataUrlFast(remote.bytes, remote.mime);
         }
       }
       return null;
@@ -4418,13 +4485,14 @@
     img.dataset.srcUpgraded = '1';
     // 解析期间 error 事件不算失效，避免先裂图/占位再也换不回来。
     img.dataset.imgResolving = '1';
-    resolveLocalImage(src).then(function (dataUrl) {
+    resolveLocalImage(src).then(async function (dataUrl) {
       delete img.dataset.imgResolving;
       if (!img.isConnected) return;
       if (dataUrl) {
         if (img.getAttribute('src') !== dataUrl) {
           // 显示用会话 blob 短地址：MB 级 data URI 留在 DOM 属性里会拖慢每次取值。
-          img.src = dataUrl.length >= IMG_FOLD_MIN ? (dataUriToBlobUrl(dataUrl) || dataUrl) : dataUrl;
+          img.src = dataUrl.length >= IMG_FOLD_MIN
+            ? ((await dataUriToBlobUrlFast(dataUrl)) || dataUrl) : dataUrl;
         }
       } else {
         markImageBroken(img, src, localAbsImagePath(src) ? '找不到本地图片文件'
@@ -4446,12 +4514,11 @@
       if (isAbs) {
         const dataUrl = await resolveLocalImage(src);
         if (!dataUrl) return null;
-        const bytes = dataUrlToBytes(dataUrl);
-        return bytes ? new Blob([bytes], { type: dataUrlMime(dataUrl) }) : null;
+        return await blobFromUri(dataUrl);
       }
       if (isData) {
-        const bytes = dataUrlToBytes(src);
-        return bytes ? new Blob([bytes], { type: dataUrlMime(src) }) : null;
+        // fetch 原生解码 data URI：不在主线程逐字符转 MB 级 base64。
+        return await blobFromUri(src);
       }
       try {
         const resp = await fetch(src);
@@ -4470,7 +4537,7 @@
       }
       let result;
       try {
-        result = await ingestImageBlob(blob, true);
+        result = await ingestImageOnce(src, blob, true);
       } catch (err) {
         return;
       }
@@ -4480,24 +4547,29 @@
       if (!marker) return;
       const value = result.ref || result.dataUrl;
       if (value === src) return;
-      marker.textContent = value;
       if (result.ref) {
-        img.src = dataUriToBlobUrl(result.dataUrl) || result.dataUrl;
+        marker.textContent = value;
+        img.src = (await dataUriToBlobUrlFast(result.dataUrl)) || result.dataUrl;
         delete img.dataset.srcUpgraded;
       } else {
-        img.src = value.length >= IMG_FOLD_MIN ? (dataUriToBlobUrl(value) || value) : value;
-        if (!result.ref && !isData) noticeInlineFallback();
+        // 回退内嵌：marker 直接写 blob 短地址（取值时 expand 还原完整 data URI）。
+        // 若先铺 MB 级原文再等折叠，Vditor 的 spin 会抢先用大文本重建 DOM，页面卡秒级。
+        const short = value.length >= IMG_FOLD_MIN
+          ? ((await dataUriToBlobUrlFast(value)) || value) : value;
+        marker.textContent = short;
+        img.src = short;
+        if (!isData) noticeInlineFallback();
       }
       notify();
     });
   }
 
   // 粘贴富文本带来的 blob: 图片：会话内能读就转成 data URI 写回源码（持久化）。
-  function upgradeEditorImages(pre, notify, folding) {
-    if (folding) folding.fold(pre);
+  async function upgradeEditorImages(pre, notify, folding) {
+    if (folding) await folding.fold(pre);
     // 内嵌/粘贴回写 marker 后先折叠再取值，避免 MB 级文本进 getValue 重解析。
-    const notifyFolded = function () {
-      if (folding) folding.fold(pre);
+    const notifyFolded = async function () {
+      if (folding) await folding.fold(pre);
       notify();
     };
     // 飞书等富文本粘贴会把图片落成 [无法显示](data:image/…) 链接节点：
@@ -4505,39 +4577,46 @@
     // 这里用 Lute 按图片语法重建节点（token 形态 spin，毫秒级），源码随取值一起修正。
     let linkFixed = false;
     if (window.Lute) {
-      pre.querySelectorAll('.vditor-ir__node[data-type="a"]').forEach(function (node) {
+      const brokenLinks = Array.prototype.slice.call(
+        pre.querySelectorAll('.vditor-ir__node[data-type="a"]'));
+      for (let i = 0; i < brokenLinks.length; i += 1) {
+        const node = brokenLinks[i];
         const marker = node.querySelector('.vditor-ir__marker--link');
         const dest = marker ? marker.textContent : '';
-        if (dest.indexOf('data:image/') !== 0 && !blobUriCache.has(dest)) return;
+        if (dest.indexOf('data:image/') !== 0 && !blobUriCache.has(dest)) continue;
+        // 长 data URI 先换成 blob 短地址再进 Lute，避免同步解析 MB 级文本。
+        const short = dest.indexOf('data:image/') === 0
+          ? ((await dataUriToBlobUrlFast(dest)) || dest) : dest;
         const label = node.querySelector('.vditor-ir__link');
         const alt = (label ? label.textContent : '').replace(/[\[\]\n]/g, '');
         try {
           const tmp = document.createElement('div');
-          tmp.innerHTML = window.Lute.New().SpinVditorIRDOM('![' + alt + '](' + dest + ')');
+          tmp.innerHTML = window.Lute.New().SpinVditorIRDOM('![' + alt + '](' + short + ')');
           const imgNode = tmp.querySelector('.vditor-ir__node[data-type="img"]');
-          if (!imgNode) return;
+          if (!imgNode) continue;
           node.replaceWith(imgNode);
           linkFixed = true;
         } catch (err) { /* 重建失败保持原样 */ }
-      });
+      }
     }
-    if (linkFixed) notifyFolded();
+    if (linkFixed) await notifyFolded();
     const imgs = Array.prototype.slice.call(pre.querySelectorAll('img'));
-    imgs.forEach(function (img) {
+    for (let i = 0; i < imgs.length; i += 1) {
+      const img = imgs[i];
       const raw = editorImageSrc(img);
       const src = folding ? folding.expandToken(raw) : raw;
       // spin 重建后 img.src 可能还是占位 token：显示一律换成 blob 短地址。
       // img.src 若直接铺 MB 级 data URI，getValue 的 innerHTML 序列化每次都要重扫大字符串。
       if (/^data:image\//i.test(src)) {
-        const want = src.length >= IMG_FOLD_MIN ? (dataUriToBlobUrl(src) || src) : src;
+        const want = src.length >= IMG_FOLD_MIN ? ((await dataUriToBlobUrlFast(src)) || src) : src;
         if (img.getAttribute('src') !== want) img.src = want;
       }
       applyEditorImageSize(img);
       watchImage(img);
-      if (src.indexOf('blob:') === 0 && blobUriCache.has(src)) return;
+      if (src.indexOf('blob:') === 0 && blobUriCache.has(src)) continue;
       upgradeImageSrc(img, src);
       persistEditorImage(img, src, notifyFolded);
-    });
+    }
     // 行内 HTML <img>：IR 只展示源码，这里补一张真实渲染图（不动源码文本）。
     pre.querySelectorAll('[data-type="html-inline"], [data-type="html-block"]').forEach(function (node) {
       if (node.querySelector('img.md-html-img')) return;
@@ -4566,37 +4645,40 @@
 
   function createImageFolding() {
     return {
-      fold: function (pre) {
-        pre.querySelectorAll('.vditor-ir__marker--link').forEach(function (marker) {
+      fold: async function (pre) {
+        const markers = Array.prototype.slice.call(pre.querySelectorAll('.vditor-ir__marker--link'));
+        for (let i = 0; i < markers.length; i += 1) {
+          const marker = markers[i];
+          if (!marker.isConnected) continue;
           const uri = marker.textContent;
           if (blobUriCache.has(uri)) {
             marker.setAttribute('contenteditable', 'false');
-            return;
+            continue;
           }
           if (uri.length >= IMG_FOLD_MIN && uri.indexOf('data:image/') === 0) {
-            const url = dataUriToBlobUrl(uri);
-            if (!url) return;
+            const url = await dataUriToBlobUrlFast(uri);
+            if (!url || !marker.isConnected) continue;
             marker.textContent = url;
             // 占位地址不可编辑：防止光标进入后删掉半截地址丢失图片数据；
             // 删除整个图片节点仍由 Vditor 正常处理。
             marker.setAttribute('contenteditable', 'false');
-            return;
+            continue;
           }
           // blob 地址被光标编辑坏了：img.src 属性里还留着有效地址，据此恢复。
-          if (uri.indexOf('blob:') !== 0) return;
+          if (uri.indexOf('blob:') !== 0) continue;
           const node = marker.closest('.vditor-ir__node');
-          if (!node || node.getAttribute('data-type') !== 'img') return;
+          if (!node || node.getAttribute('data-type') !== 'img') continue;
           const img = node.querySelector('img');
           const shown = img && img.getAttribute('src') || '';
-          if (!blobUriCache.has(shown)) return;
+          if (!blobUriCache.has(shown)) continue;
           marker.textContent = shown;
           marker.setAttribute('contenteditable', 'false');
-        });
+        }
       },
       // 初始值也先折叠：Vditor 首次 spin 不必同步解析 MB 级 base64，
       // 且 img.src 一开始就是可加载的 blob，没有裂图闪烁。
       foldSource: function (text) {
-        return swapDataUrisForRender(normalizeImageLinks(normalizeTaskLists(text)));
+        return swapDataUrisForRenderFast(normalizeImageLinks(normalizeTaskLists(text)));
       },
       expandToken: function (value) {
         const text = String(value || '');
@@ -4952,13 +5034,18 @@
           if (value === null) return;
           setValue(value);
           markDirty();
-        }, folding);
+        }, folding).catch(function () { /* 折叠失败不影响编辑 */ });
       }, 120);
     }
+    // 含 MB 级内嵌图时先建空编辑器，异步折叠后再填值：首次 spin 不同步解析大 base64。
+    // 用 indexOf 判定而不是整串正则 test：MB 级无匹配文本会让回溯型量词栈溢出。
+    const normalizedInitial = normalizeImageLinks(normalizeTaskLists(initial));
+    const seedAsync = normalizedInitial.indexOf('](data:image/') >= 0;
+    let seeding = seedAsync;
     try {
       const editor = new window.Vditor(host, {
         mode: 'ir',
-        value: folding.foldSource(initial),
+        value: seedAsync ? '' : normalizedInitial,
         height: height,
         placeholder: placeholder,
         cdn: 'assets/vendor/vditor',
@@ -4976,7 +5063,7 @@
           math: { engine: 'KaTeX' }
         },
         input: function (value) {
-          if (!ready) return;
+          if (!ready || seeding) return;
           setValue(normalizeTaskLists(folding.expand(value)));
           markDirty();
           scheduleImageUpgrade();
@@ -4987,6 +5074,13 @@
           scheduleImageUpgrade();
         }
       });
+      if (seedAsync) {
+        folding.foldSource(initial).then(function (folded) {
+          try { editor.setValue(folded); } catch (err) { /* 忽略 */ }
+          seeding = false;
+          scheduleImageUpgrade();
+        }).catch(function () { seeding = false; });
+      }
       /* 粘贴/拖入图片一律在捕获阶段接管：Vditor 原生粘贴会把整段 MB 级
        * base64 execCommand 进 contenteditable 再同步 spin，大图直接卡死页面。
        * 这里先换成会话 blob 短地址（真实 data URI 只留在折叠缓存，取值时还原），
@@ -5019,7 +5113,7 @@
         for (let i = 0; i < files.length; i += 1) {
           try {
             const dataUrl = await blobToDataUrl(files[i]);
-            tokens.push({ blob: files[i], url: dataUriToBlobUrl(dataUrl) || dataUrl });
+            tokens.push({ blob: files[i], url: (await dataUriToBlobUrlFast(dataUrl)) || dataUrl });
           } catch (err) { /* 忽略读不出的文件 */ }
         }
         const containerWidth = editorContainerWidth();
@@ -5048,7 +5142,7 @@
             const src = img.getAttribute('src') || '';
             let token = null;
             if (/^data:image\//i.test(src)) {
-              token = { blob: null, url: dataUriToBlobUrl(src) || src, dataUrl: src };
+              token = { blob: null, url: (await dataUriToBlobUrlFast(src)) || src, dataUrl: src };
             } else if ((src.indexOf('blob:') === 0 && !blobUriCache.has(src)) ||
                        /^file:\/\//i.test(src)) {
               // 跨文档失效的 blob / 本机 file:// 地址：用同次粘贴携带的位图文件顶替。
@@ -5060,8 +5154,7 @@
             if (token && !img.getAttribute('title')) {
               let blob = token.blob;
               if (!blob && token.dataUrl) {
-                const bytes = dataUrlToBytes(token.dataUrl);
-                if (bytes) blob = new Blob([bytes], { type: dataUrlMime(token.dataUrl) });
+                blob = await blobFromUri(token.dataUrl);
               }
               const title = autoSizeTitle(await imageNaturalWidth(blob), containerWidth);
               // HTML title 属性值不带引号；带引号会被 HTML2Md 再包一层成 ""w=45%""。
@@ -5081,7 +5174,7 @@
             md += (md ? '\n' : '') + await imageMarkdown(tokens[i], containerWidth);
           }
         } else if (plain) {
-          md = swapDataUrisForRender(normalizeImageLinks(plain));
+          md = await swapDataUrisForRenderFast(normalizeImageLinks(plain));
         }
         if (md) insertMarkdownAtCaret(md);
       }
@@ -5399,11 +5492,13 @@
         lastValue: initial,
         expand: folding.expand,
         sync: function () { syncTaskCheckboxState(host); },
-        isReady: function () { return ready; },
+        isReady: function () { return ready && !seeding; },
         // 全屏浮层关闭后把内嵌编辑器刷成最新模型值（走折叠链路，大图不进 DOM）。
         refresh: function (value) {
-          try { editor.setValue(folding.foldSource(value || '')); } catch (err) { /* 忽略 */ }
           field.lastValue = value || '';
+          folding.foldSource(value || '').then(function (folded) {
+            try { editor.setValue(folded); } catch (err) { /* 忽略 */ }
+          }).catch(function () { /* 忽略 */ });
         }
       };
       vditorFields.push(field);
@@ -5515,7 +5610,7 @@
     window.addEventListener('hashchange', close);
   }
 
-  function reviewMarkup(kind, year, month, day) {
+  async function reviewMarkup(kind, year, month, day) {
     if (kind === 'year') {
       const prevYear = year - 1;
       if (!yearReachable(prevYear)) {
@@ -5527,7 +5622,7 @@
         '<div class="review-head"><h3>' + prevYear + ' 年 · 年度计划</h3>' +
         '<a class="review-link" href="#/' + prevYear + '">前往 ' + prevYear + ' 年</a></div>' +
         (text
-          ? '<div class="md-body">' + renderMarkdown(text) + '</div>'
+          ? '<div class="md-body">' + await renderMarkdown(text) + '</div>'
           : '<p class="review-empty">这一年还没有写下年度计划。</p>') +
         '</aside>';
     }
@@ -5545,7 +5640,7 @@
         '<div class="review-head"><h3>' + prev.y + ' 年 ' + prev.m + ' 月 · 月计划</h3>' +
         '<a class="review-link" href="#/' + prev.y + '/' + prev.m + '">前往 ' + prev.m + ' 月</a></div>' +
         (text
-          ? '<div class="md-body">' + renderMarkdown(text) + '</div>'
+          ? '<div class="md-body">' + await renderMarkdown(text) + '</div>'
           : '<p class="review-empty">这个月还没有写下月计划。</p>') +
         '<p class="review-meta">当月记录 ' + recorded + ' 天</p></aside>';
     }
@@ -5573,15 +5668,15 @@
     }
     if (journal) {
       blocks += '<div class="review-block"><h4>今日记录</h4><div class="md-body">' +
-        renderMarkdown(journal) + '</div></div>';
+        await renderMarkdown(journal) + '</div></div>';
     }
     if (highlights) {
       blocks += '<div class="review-block"><h4>值得记住的小事</h4><div class="md-body">' +
-        renderMarkdown(highlights) + '</div></div>';
+        await renderMarkdown(highlights) + '</div></div>';
     }
     if (plan) {
       blocks += '<div class="review-block"><h4>当时写下的明日计划</h4><div class="md-body">' +
-        renderMarkdown(plan) + '</div></div>';
+        await renderMarkdown(plan) + '</div></div>';
     }
     if (!blocks) {
       blocks = '<p class="review-empty">这一天没有记录。</p>';
@@ -5600,7 +5695,7 @@
     const slot = app.querySelector('#review-slot');
     if (!btn || !slot) return;
 
-    btn.addEventListener('click', function () {
+    btn.addEventListener('click', async function () {
       const isOpen = btn.getAttribute('aria-expanded') === 'true';
       if (isOpen) {
         btn.setAttribute('aria-expanded', 'false');
@@ -5608,7 +5703,7 @@
         requestAnimationFrame(updateWeatherOverlaySize);
         return;
       }
-      slot.innerHTML = reviewMarkup(kind, year, month, day);
+      slot.innerHTML = await reviewMarkup(kind, year, month, day);
       decorateMarkdown(slot);
       btn.setAttribute('aria-expanded', 'true');
       requestAnimationFrame(updateWeatherOverlaySize);
@@ -8710,11 +8805,12 @@
       if (!data) {
         const resolved = await resolveLocalImage(ref);
         if (resolved) {
-          const bytes = dataUrlToBytes(resolved);
-          if (bytes) data = { bytes: bytes, mime: dataUrlMime(resolved) };
+          // resolveLocalImage 已给出 data URI，直接复用，不再解码重编码。
+          replacements.set(ref, resolved);
+          continue;
         }
       }
-      if (data) replacements.set(ref, bytesToDataUrl(data.bytes, data.mime || mimeForAssetRef(ref)));
+      if (data) replacements.set(ref, await bytesToDataUrlFast(data.bytes, data.mime || mimeForAssetRef(ref)));
       else missing += 1;
     }
     let out = String(text);
@@ -8804,6 +8900,8 @@
   let migratingImages = false;
   async function migrateInlineImages() {
     if (migratingImages) return;
+    // 用户主动外置：允许重新选择附件文件夹（此前取消过也不再追问的限制解除）。
+    assetsDirDeclined = false;
     if (flushVditorEditors()) {
       dirty = true;
       editRevision += 1;
@@ -8820,10 +8918,9 @@
     try {
       for (let i = 0; i < uris.length; i += 1) {
         const uri = uris[i];
-        const bytes = dataUrlToBytes(uri);
-        if (!bytes) { failed += 1; continue; }
-        const blob = new Blob([bytes], { type: dataUrlMime(uri) });
-        const result = await ingestImageBlob(blob, true);
+        const blob = await blobFromUri(uri);
+        if (!blob) { failed += 1; continue; }
+        const result = await ingestImageOnce(uri, blob, true);
         if (result.ref) replacements.set(uri, result.ref);
         else failed += 1;
       }
