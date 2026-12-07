@@ -10,6 +10,7 @@
 __pycache__/
 .run/
 .venv/
+bun/
 
 # 工具链与构建产物（不入库）
 .tools/

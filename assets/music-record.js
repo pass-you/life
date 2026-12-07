@@ -1,0 +1,230 @@
+/* 音乐收藏：同一首歌的认定 + Markdown 行格式（解析 / 生成）。
+ *
+ * 曲库只有一个（Apple Music / iTunes），但同一首歌在不同商店（US / TW / JP / HK）
+ * 是不同数字 id，所以 id 统一写成「商店:数字」（如 TW:1445928299）。
+ * 跨商店认同一首歌靠「歌名 + 歌手」（年份两边都有时必须一致）。
+ *
+ * 一行示例：
+ *   - 晴天 · 周杰倫 · 2003 · itunes=TW:1445928299 · 2026-12-07 · https://… · 类型=华语流行 · 专辑=葉惠美
+ * 尾部可选字段从后往前剥离，歌名里带「·」在写入时会被替换成空格。
+ */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  if (root) root.MusicRecord = api;
+})(typeof window !== 'undefined' ? window : null, function () {
+  'use strict';
+
+  const ID_RE = /^(US|TW|JP|HK):\d{1,12}$/i;
+
+  function textKey(value) {
+    return String(value || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function trackIdOf(item) {
+    if (!item) return '';
+    const id = String(item.id || '').trim();
+    if (ID_RE.test(id)) return id.toUpperCase();
+    if (/^\d{1,12}$/.test(id)) return 'US:' + id;
+    return '';
+  }
+
+  function trackKeyOf(item) {
+    if (!item) return '';
+    const title = textKey(item.title);
+    const artist = textKey(item.artist);
+    if (title && artist) return title + '|' + artist;
+    return trackIdOf(item);
+  }
+
+  function sameTrack(a, b) {
+    if (!a || !b) return false;
+    const aId = trackIdOf(a);
+    const bId = trackIdOf(b);
+    if (aId && bId && aId === bId) return true;
+    const aTitle = textKey(a.title);
+    const bTitle = textKey(b.title);
+    const aArtist = textKey(a.artist);
+    const bArtist = textKey(b.artist);
+    if (!aTitle || !bTitle || !aArtist || !bArtist) return false;
+    if (aTitle !== bTitle || aArtist !== bArtist) return false;
+    const aYear = String(a.year || '');
+    const bYear = String(b.year || '');
+    return !aYear || !bYear || aYear === bYear;
+  }
+
+  // 合并同一首歌的两条记录：保留更完整的一条，另一条只用来补空缺。
+  function mergeTrack(target, source) {
+    if (!target || !source) return;
+    ['album', 'preview'].forEach(function (field) {
+      if (!target[field] && source[field]) target[field] = source[field];
+    });
+    if (!target.year && source.year) target.year = source.year;
+    if (!target.duration && source.duration) target.duration = source.duration;
+    if (!target.cover && source.cover) target.cover = source.cover;
+    if (!target.id && source.id) target.id = source.id;
+    // 中文商店的歌名 / 歌手名优先展示（与电影清单同一口径）。
+    if (source.title && /[\u3400-\u9fff]/.test(source.title) &&
+        !/[\u3400-\u9fff]/.test(target.title || '')) {
+      target.title = source.title;
+      if (source.artist) target.artist = source.artist;
+    }
+    if (!target.artist && source.artist) target.artist = source.artist;
+    if (!(target.genres || []).length && (source.genres || []).length) {
+      target.genres = source.genres.slice(0, 2);
+    }
+    if (!(target.regions || []).length && (source.regions || []).length) {
+      target.regions = source.regions.slice(0, 2);
+    }
+    if (source.added && (!target.added || source.added < target.added)) {
+      target.added = source.added;
+    }
+  }
+
+  function uniqueTracks(list) {
+    let out = (Array.isArray(list) ? list : []).filter(Boolean);
+    let merged = true;
+    while (merged) {
+      merged = false;
+      const next = [];
+      out.forEach(function (entry) {
+        const hit = next.filter(function (kept) { return sameTrack(kept, entry); })[0];
+        if (hit) {
+          mergeTrack(hit, entry);
+          merged = true;
+          return;
+        }
+        next.push(Object.assign({}, entry));
+      });
+      out = next;
+    }
+    return out;
+  }
+
+  function normalizeTagList(value, limit) {
+    const list = Array.isArray(value) ? value : (typeof value === 'string' ? value.split(/[\/、,]/) : []);
+    const out = [];
+    list.forEach(function (entry) {
+      const text = typeof entry === 'string' ? entry.replace(/\s+/g, ' ').trim() : '';
+      if (text && out.indexOf(text) < 0 && out.length < limit) out.push(text);
+    });
+    return out;
+  }
+
+  function durationText(seconds) {
+    const total = Math.max(0, Math.round(Number(seconds) || 0));
+    if (!total) return '';
+    return Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0');
+  }
+
+  function parseDuration(value) {
+    const match = /^(\d{1,3}):([0-5]\d)$/.exec(String(value || '').trim());
+    return match ? Number(match[1]) * 60 + Number(match[2]) : 0;
+  }
+
+  function normalizeTrackItem(item) {
+    const raw = item && typeof item === 'object' ? item : {};
+    const clean = function (value) {
+      return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+    };
+    const url = function (value) {
+      return typeof value === 'string' && /^https?:\/\//.test(value) ? value : '';
+    };
+    return {
+      id: trackIdOf(raw),
+      title: clean(raw.title),
+      artist: clean(raw.artist),
+      album: clean(raw.album),
+      year: /^\d{4}$/.test(raw.year || '') ? String(raw.year) : '',
+      duration: Number.isFinite(raw.duration) && raw.duration > 0 ? Math.round(raw.duration) : 0,
+      cover: url(raw.cover),
+      preview: url(raw.preview),
+      added: /^\d{4}-\d{2}-\d{2}$/.test(raw.added || '') ? raw.added : '',
+      genres: normalizeTagList(raw.genres, 2),
+      regions: normalizeTagList(raw.regions, 2)
+    };
+  }
+
+  function parseMusicLine(line, fallbackDate) {
+    const text = String(line || '').replace(/^\s*-\s*/, '').replace(/\s+$/, '');
+    if (!text) return null;
+    let parts = text.split(/\s+·\s+/).map(function (part) { return part.trim(); });
+    const item = {
+      title: '', artist: '', album: '', year: '', duration: 0,
+      cover: '', added: fallbackDate || '', genres: [], regions: []
+    };
+    // 带标签的字段写在行尾，从后往前剥离；歌名 / 歌手名里不会有「xxx=」形态。
+    for (let index = parts.length - 1; index >= 0; index -= 1) {
+      const tagged = /^(itunes|类型|地区|专辑|时长)=(.+)$/.exec(parts[index]);
+      if (!tagged) continue;
+      if (tagged[1] === 'itunes') {
+        const id = trackIdOf({ id: tagged[2].trim() });
+        if (id) item.id = id;
+      } else if (tagged[1] === '类型') {
+        item.genres = normalizeTagList(tagged[2], 2);
+      } else if (tagged[1] === '地区') {
+        item.regions = normalizeTagList(tagged[2], 2);
+      } else if (tagged[1] === '专辑') {
+        item.album = tagged[2].trim();
+      } else if (tagged[1] === '时长') {
+        item.duration = parseDuration(tagged[2]);
+      }
+      parts.splice(index, 1);
+    }
+    if (parts.length > 1 && /^https?:\/\/\S+$/.test(parts[parts.length - 1])) item.cover = parts.pop();
+    if (parts.length > 1 && /^\d{4}-\d{2}-\d{2}$/.test(parts[parts.length - 1])) item.added = parts.pop();
+    if (parts.length > 1 && /^\d{4}$/.test(parts[parts.length - 1])) item.year = parts.pop();
+    if (parts.length > 1) item.artist = parts.pop();
+    item.title = parts.join(' · ').trim();
+    if (!item.title) return null;
+    return normalizeTrackItem(item);
+  }
+
+  function parseMusicLines(value) {
+    const items = [];
+    String(value || '').split('\n').forEach(function (line) {
+      if (!/^\s*-/.test(line)) return;
+      const item = parseMusicLine(line, '');
+      if (item) items.push(item);
+    });
+    return items;
+  }
+
+  function musicRecordLine(item) {
+    const clean = function (value) {
+      return String(value || '').replace(/\s*·\s*/g, ' ').replace(/\s+/g, ' ').trim();
+    };
+    const bits = [clean(item.title)];
+    if (item.artist) bits.push(clean(item.artist));
+    if (item.year) bits.push(item.year);
+    const id = trackIdOf(item);
+    if (id) bits.push('itunes=' + id);
+    if (item.duration) bits.push('时长=' + durationText(item.duration));
+    if (item.added) bits.push(item.added);
+    if (item.cover) bits.push(item.cover);
+    if (item.genres && item.genres.length) bits.push('类型=' + item.genres.join('/'));
+    if (item.regions && item.regions.length) bits.push('地区=' + item.regions.join('/'));
+    if (item.album) bits.push('专辑=' + clean(item.album));
+    return '- ' + bits.join(' · ');
+  }
+
+  return {
+    trackIdOf: trackIdOf,
+    trackKeyOf: trackKeyOf,
+    textKey: textKey,
+    sameTrack: sameTrack,
+    mergeTrack: mergeTrack,
+    uniqueTracks: uniqueTracks,
+    normalizeTrackItem: normalizeTrackItem,
+    parseMusicLine: parseMusicLine,
+    parseMusicLines: parseMusicLines,
+    musicRecordLine: musicRecordLine,
+    durationText: durationText
+  };
+});
