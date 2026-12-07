@@ -6565,11 +6565,139 @@
     return Math.floor(ms / 60000) * 60000;
   }
 
-  function planLocalInput(ms) {
-    const d = new Date(ms);
-    const base = d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
-      'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
-    return d.getSeconds() ? base + ':' + pad2(d.getSeconds()) : base;
+  // 主题色日期时间选择器：替代原生 datetime-local 弹层（原生样式无法跟随主题色）。
+  // 月历 + 时/分/秒三列，全部用 --accent 主题变量；onPick(null) 表示清除。
+  function openPlanDatePicker(initialMs, label, onPick) {
+    const base = initialMs !== null ? new Date(initialMs) : new Date();
+    const sel = {
+      y: base.getFullYear(), m: base.getMonth() + 1, d: base.getDate(),
+      h: base.getHours(), mi: base.getMinutes(), s: base.getSeconds()
+    };
+    let viewY = sel.y;
+    let viewM = sel.m;
+    const overlay = document.createElement('div');
+    overlay.className = 'plan-dtp-overlay';
+    function timeCol(unit, count, name) {
+      let cells = '';
+      for (let n = 0; n < count; n += 1) {
+        cells += '<button type="button" class="dtp-cell" data-unit="' + unit +
+          '" data-n="' + n + '">' + pad2(n) + '</button>';
+      }
+      return '<div class="dtp-col-wrap"><span>' + name + '</span>' +
+        '<div class="dtp-col" data-col="' + unit + '">' + cells + '</div></div>';
+    }
+    overlay.innerHTML =
+      '<div class="plan-dtp" role="dialog" aria-modal="true" aria-label="' + label + '">' +
+      '<div class="dtp-head">' +
+      '<button type="button" class="dtp-nav" data-nav="-12" aria-label="上一年">«</button>' +
+      '<button type="button" class="dtp-nav" data-nav="-1" aria-label="上个月">‹</button>' +
+      '<strong class="dtp-title"></strong>' +
+      '<button type="button" class="dtp-nav" data-nav="1" aria-label="下个月">›</button>' +
+      '<button type="button" class="dtp-nav" data-nav="12" aria-label="下一年">»</button>' +
+      '</div>' +
+      '<div class="dtp-week">' +
+      WEEKDAYS.map(function (w) { return '<span>' + w + '</span>'; }).join('') + '</div>' +
+      '<div class="dtp-days"></div>' +
+      '<div class="dtp-time">' + timeCol('h', 24, '时') + timeCol('mi', 60, '分') +
+      timeCol('s', 60, '秒') + '</div>' +
+      '<div class="dtp-foot">' +
+      '<button type="button" class="btn btn-sm" data-dtp="clear">清除</button>' +
+      '<button type="button" class="btn btn-sm" data-dtp="now">此刻</button>' +
+      '<button type="button" class="btn btn-sm btn-primary" data-dtp="ok">确定</button>' +
+      '</div></div>';
+    document.body.appendChild(overlay);
+    const title = overlay.querySelector('.dtp-title');
+    const daysEl = overlay.querySelector('.dtp-days');
+
+    function renderDays() {
+      title.textContent = viewY + ' 年 ' + viewM + ' 月';
+      const offset = new Date(viewY, viewM - 1, 1).getDay();
+      const today = new Date();
+      let html = '';
+      // 固定 42 格：上/下月补位淡显，点击补位日直接跳到对应月。
+      for (let i = 0; i < 42; i += 1) {
+        const date = new Date(viewY, viewM - 1, i - offset + 1);
+        const y = date.getFullYear();
+        const m = date.getMonth() + 1;
+        const d = date.getDate();
+        const out = m !== viewM || y !== viewY;
+        const selected = y === sel.y && m === sel.m && d === sel.d;
+        const isToday = y === today.getFullYear() && m === today.getMonth() + 1 &&
+          d === today.getDate();
+        html += '<button type="button" class="dtp-day' + (out ? ' is-out' : '') +
+          (selected ? ' is-selected' : '') + (isToday ? ' is-today' : '') +
+          '" data-y="' + y + '" data-m="' + m + '" data-d="' + d + '">' + d + '</button>';
+      }
+      daysEl.innerHTML = html;
+    }
+    function syncTimeCols(scroll) {
+      ['h', 'mi', 's'].forEach(function (unit) {
+        const colEl = overlay.querySelector('[data-col="' + unit + '"]');
+        Array.prototype.forEach.call(colEl.children, function (cell) {
+          cell.classList.toggle('is-selected', Number(cell.dataset.n) === sel[unit]);
+        });
+        if (scroll) {
+          const active = colEl.querySelector('.is-selected');
+          if (active) {
+            colEl.scrollTop = active.offsetTop - colEl.clientHeight / 2 + active.clientHeight / 2;
+          }
+        }
+      });
+    }
+    renderDays();
+    syncTimeCols(true);
+
+    function close() {
+      overlay.remove();
+      document.removeEventListener('keydown', onKey);
+    }
+    function onKey(event) {
+      if (event.key === 'Escape') close();
+    }
+    document.addEventListener('keydown', onKey);
+    overlay.addEventListener('click', function (event) {
+      if (event.target === overlay) { close(); return; }
+      const nav = event.target.closest('.dtp-nav');
+      if (nav) {
+        const next = new Date(viewY, viewM - 1 + Number(nav.dataset.nav), 1);
+        if (next.getFullYear() >= 1900 && next.getFullYear() <= 2200) {
+          viewY = next.getFullYear();
+          viewM = next.getMonth() + 1;
+          renderDays();
+        }
+        return;
+      }
+      const day = event.target.closest('.dtp-day');
+      if (day) {
+        sel.y = Number(day.dataset.y);
+        sel.m = Number(day.dataset.m);
+        sel.d = Number(day.dataset.d);
+        viewY = sel.y;
+        viewM = sel.m;
+        renderDays();
+        return;
+      }
+      const cell = event.target.closest('.dtp-cell');
+      if (cell) {
+        sel[cell.dataset.unit] = Number(cell.dataset.n);
+        syncTimeCols(false);
+        return;
+      }
+      const act = event.target.closest('[data-dtp]');
+      if (!act) return;
+      if (act.dataset.dtp === 'clear') { close(); onPick(null); return; }
+      if (act.dataset.dtp === 'now') {
+        const now = new Date();
+        sel.y = now.getFullYear(); sel.m = now.getMonth() + 1; sel.d = now.getDate();
+        sel.h = now.getHours(); sel.mi = now.getMinutes(); sel.s = now.getSeconds();
+        viewY = sel.y; viewM = sel.m;
+        renderDays();
+        syncTimeCols(true);
+        return;
+      }
+      close();
+      onPick(new Date(sel.y, sel.m - 1, sel.d, sel.h, sel.mi, sel.s).getTime());
+    });
   }
 
   function openPlanModal() {
@@ -6690,12 +6818,10 @@
         '<button type="button" class="btn btn-sm" id="plan-back">返回列表</button></div>' +
         '<div class="md-field"><div class="vditor-host" id="plan-text-md"></div></div>' +
         '<div class="plan-form">' +
-        '<label class="plan-field"><span>开始时间</span>' +
-        '<input type="datetime-local" step="1" id="plan-start" value="' +
-        (node.start !== null ? planLocalInput(node.start) : '') + '"></label>' +
-        '<label class="plan-field"><span>结束时间</span>' +
-        '<input type="datetime-local" step="1" id="plan-end" value="' +
-        (node.end !== null ? planLocalInput(node.end) : '') + '"></label>' +
+        '<div class="plan-field"><span>开始时间</span>' +
+        '<button type="button" class="plan-time-btn" id="plan-start" aria-haspopup="dialog"></button></div>' +
+        '<div class="plan-field"><span>结束时间</span>' +
+        '<button type="button" class="plan-time-btn" id="plan-end" aria-haspopup="dialog"></button></div>' +
         '<div class="plan-quick"><span>快速时长</span>' +
         '<input type="number" id="plan-amount" min="0.001" step="any" value="1" aria-label="时长数量">' +
         '<select id="plan-unit" aria-label="时长单位">' +
@@ -6707,19 +6833,40 @@
         '<div class="plan-progress-row"><span>状态</span>' +
         '<button type="button" class="btn btn-sm" id="plan-set-todo">未开始</button>' +
         '<input type="range" id="plan-progress" min="0" max="100" step="1" value="' + node.progress +
-        '" aria-label="完成度">' +
-        '<button type="button" class="btn btn-sm" id="plan-set-done">已完成</button>' +
-        '<strong id="plan-progress-label">' + PlanRecord.statusLabel(node.progress) + '</strong></div>' +
+        '" aria-label="完成度滑杆">' +
+        '<span class="plan-progress-num"><input type="number" id="plan-progress-num" min="0" max="100" step="1" value="' +
+        node.progress + '" aria-label="完成度百分比"><i>%</i></span>' +
+        '<button type="button" class="btn btn-sm" id="plan-set-done">已完成</button></div>' +
         '<p class="plan-error" id="plan-error" role="alert" hidden></p>' +
         '<div class="plan-edit-actions">' +
         '<button type="button" class="btn btn-primary" id="plan-save">保存</button>' +
         '</div></div></div>';
 
-      const startInput = body.querySelector('#plan-start');
-      const endInput = body.querySelector('#plan-end');
+      const startBtn = body.querySelector('#plan-start');
+      const endBtn = body.querySelector('#plan-end');
+      const times = { start: node.start, end: node.end };
       const range = body.querySelector('#plan-progress');
-      const rangeLabel = body.querySelector('#plan-progress-label');
+      const progressNum = body.querySelector('#plan-progress-num');
       const errorEl = body.querySelector('#plan-error');
+
+      function renderTimeBtn(btn, ms, emptyText) {
+        btn.textContent = ms !== null ? PlanRecord.formatTime(ms) : emptyText;
+        btn.classList.toggle('is-empty', ms === null);
+      }
+      renderTimeBtn(startBtn, times.start, '点击设置开始时间');
+      renderTimeBtn(endBtn, times.end, '点击设置结束时间');
+      startBtn.addEventListener('click', function () {
+        openPlanDatePicker(times.start, '选择开始时间', function (ms) {
+          times.start = ms;
+          renderTimeBtn(startBtn, ms, '点击设置开始时间');
+        });
+      });
+      endBtn.addEventListener('click', function () {
+        openPlanDatePicker(times.end, '选择结束时间', function (ms) {
+          times.end = ms;
+          renderTimeBtn(endBtn, ms, '点击设置结束时间');
+        });
+      });
 
       editField = bindVditorField(body.querySelector('#plan-text-md'), function () {
         return node.text;
@@ -6731,27 +6878,41 @@
         errorEl.textContent = text;
         errorEl.hidden = !text;
       }
-      function syncRangeLabel() {
-        rangeLabel.textContent = PlanRecord.statusLabel(Number(range.value));
+      function clampPercent(value) {
+        return Math.min(100, Math.max(0, Math.round(Number(value) || 0)));
       }
-      range.addEventListener('input', syncRangeLabel);
-      body.querySelector('#plan-set-todo').addEventListener('click', function () {
-        range.value = '0';
-        syncRangeLabel();
+      function syncProgress(value) {
+        const v = clampPercent(value);
+        range.value = String(v);
+        range.style.setProperty('--fill', v + '%');
+        progressNum.value = String(v);
+      }
+      range.addEventListener('input', function () {
+        // 拖动时只同步数字与填充色，不回写 range，避免拇指跳动。
+        progressNum.value = range.value;
+        range.style.setProperty('--fill', range.value + '%');
       });
-      body.querySelector('#plan-set-done').addEventListener('click', function () {
-        range.value = '100';
-        syncRangeLabel();
+      progressNum.addEventListener('input', function () {
+        if (progressNum.value === '') return;
+        const v = clampPercent(progressNum.value);
+        range.value = String(v);
+        range.style.setProperty('--fill', v + '%');
       });
+      progressNum.addEventListener('change', function () { syncProgress(progressNum.value); });
+      syncProgress(node.progress);
+      body.querySelector('#plan-set-todo').addEventListener('click', function () { syncProgress(0); });
+      body.querySelector('#plan-set-done').addEventListener('click', function () { syncProgress(100); });
       body.querySelector('#plan-apply').addEventListener('click', function () {
         const amount = Number(body.querySelector('#plan-amount').value);
         const unit = body.querySelector('#plan-unit').value;
         const span = PlanRecord.durationMs(amount, unit);
         if (!span) { showError('时长要大于 0'); return; }
-        const start = startInput.value ? PlanRecord.parseTime(startInput.value) : Date.now();
-        if (start === null) { showError('开始时间格式不正确'); return; }
-        if (!startInput.value) startInput.value = planLocalInput(planRoundMinute(start));
-        endInput.value = planLocalInput(start + span);
+        if (times.start === null) {
+          times.start = planRoundMinute(Date.now());
+          renderTimeBtn(startBtn, times.start, '点击设置开始时间');
+        }
+        times.end = times.start + span;
+        renderTimeBtn(endBtn, times.end, '点击设置结束时间');
         showError('');
       });
       body.querySelector('#plan-back').addEventListener('click', function () {
@@ -6759,10 +6920,8 @@
       });
       body.querySelector('#plan-save').addEventListener('click', function () {
         flushVditorEditors();
-        const start = startInput.value ? PlanRecord.parseTime(startInput.value) : null;
-        const end = endInput.value ? PlanRecord.parseTime(endInput.value) : null;
-        if (startInput.value && start === null) { showError('开始时间格式不正确'); return; }
-        if (endInput.value && end === null) { showError('结束时间格式不正确'); return; }
+        const start = times.start;
+        const end = times.end;
         if (start !== null && end !== null && end < start) {
           showError('结束时间不能早于开始时间');
           return;
@@ -6773,7 +6932,7 @@
         }
         node.start = start;
         node.end = end;
-        node.progress = Number(range.value);
+        node.progress = clampPercent(progressNum.value);
         if (isNew) {
           const list = parentPath ? (planNodeAt(parentPath) || {}).children : state.plans;
           if (!list) { renderList(); return; }
@@ -6835,8 +6994,9 @@
 
     function close() {
       if (!overlay.isConnected) return;
+      const dtp = document.querySelector('.plan-dtp-overlay');
+      if (dtp) dtp.remove();
       flushVditorEditors();
-      releaseEdit();
       clearInterval(tick);
       overlay.remove();
       document.removeEventListener('keydown', onKey);
@@ -6849,6 +7009,7 @@
     function onKey(event) {
       if (event.key !== 'Escape') return;
       if (document.querySelector('.img-lightbox')) return;
+      if (document.querySelector('.plan-dtp-overlay')) return;
       close();
     }
     overlay.querySelector('.expense-close').addEventListener('click', close);

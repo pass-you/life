@@ -3272,12 +3272,26 @@ body.modal-open {
   background: var(--accent-soft);
 }
 
+/* 计划全屏页：与全屏记录/找电影同款整页布局，不再是小卡片 */
+.expense-modal.plan-modal {
+  --plan-gutter: max(24px, calc((100% - 980px) / 2));
+  padding: 0;
+  background: var(--bg);
+}
+
 .plan-sheet {
   display: flex;
   flex-direction: column;
-  width: min(680px, 100%);
-  max-height: min(88vh, 820px);
+  width: 100%;
+  height: 100%;
+  max-height: none;
   overflow: hidden;
+  padding: 20px var(--plan-gutter) 16px;
+  border: none;
+  border-radius: 0;
+  background: var(--bg);
+  box-shadow: none;
+  animation: moviePageIn 0.22s ease both;
 }
 
 .plan-body {
@@ -3285,6 +3299,50 @@ body.modal-open {
   min-height: 0;
   overflow: auto;
   margin-top: 14px;
+}
+
+/* 编辑视图：编辑器占满剩余高度，表单固定在下方 */
+.plan-edit {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.plan-edit .md-field {
+  flex: 1;
+  min-height: 220px;
+  display: flex;
+  flex-direction: column;
+}
+
+.plan-edit .vditor-host {
+  flex: 1;
+  min-height: 0;
+}
+
+.plan-edit .vditor {
+  display: flex;
+  flex-direction: column;
+  height: 100% !important;
+}
+
+.plan-edit .vditor-content {
+  flex: 1;
+  min-height: 0;
+  height: auto !important;
+}
+
+.plan-edit .vditor-ir {
+  height: 100%;
+}
+
+.plan-edit .vditor-ir pre.vditor-reset {
+  height: 100% !important;
+  overflow: auto;
+}
+
+.plan-edit .plan-form {
+  flex: none;
 }
 
 .plan-empty {
@@ -3473,21 +3531,34 @@ body.modal-open {
   color: var(--muted);
 }
 
-.plan-field input {
+.plan-time-btn {
   flex: 1;
   min-width: 0;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--surface);
-  color: var(--ink);
+  color: var(--ink, var(--text));
   font: inherit;
   font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s ease, background 0.15s ease;
 }
 
-.plan-field input:focus {
+.plan-time-btn:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-ghost);
+}
+
+.plan-time-btn:focus-visible {
   outline: none;
   border-color: var(--accent);
+}
+
+.plan-time-btn.is-empty {
+  color: var(--muted);
 }
 
 .plan-quick {
@@ -3547,16 +3618,79 @@ body.modal-open {
 .plan-progress-row input[type="range"] {
   flex: 1;
   min-width: 60px;
-  accent-color: var(--accent);
+  height: 6px;
+  border-radius: 3px;
+  -webkit-appearance: none;
+  appearance: none;
+  background: linear-gradient(to right,
+    var(--accent) var(--fill, 0%), var(--accent-ghost) var(--fill, 0%));
+  cursor: pointer;
 }
 
-.plan-progress-row strong {
+.plan-progress-row input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 3px solid var(--surface);
+  box-shadow: 0 1px 4px var(--accent-glow);
+}
+
+.plan-progress-row input[type="range"]::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 3px solid var(--surface);
+  box-shadow: 0 1px 4px var(--accent-glow);
+}
+
+.plan-progress-num {
   flex: none;
-  min-width: 52px;
-  text-align: right;
-  font-size: 12.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.plan-progress-num:focus-within {
+  border-color: var(--accent);
+}
+
+.plan-progress-num input {
+  width: 44px;
+  padding: 0;
+  border: none;
+  background: transparent;
   color: var(--accent-ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: right;
   font-variant-numeric: tabular-nums;
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+.plan-progress-num input::-webkit-outer-spin-button,
+.plan-progress-num input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.plan-progress-num input:focus {
+  outline: none;
+}
+
+.plan-progress-num i {
+  font-style: normal;
+  font-size: 12px;
+  color: var(--muted);
 }
 
 .plan-error {
@@ -3571,14 +3705,12 @@ body.modal-open {
 }
 
 @media (max-width: 720px) {
+  .expense-modal.plan-modal {
+    --plan-gutter: 14px;
+  }
+
   .plan-sheet {
-    display: flex;
-    flex-direction: column;
-    width: 100%;
-    height: 100%;
-    max-height: none;
-    border-radius: 0;
-    padding: 18px 16px calc(16px + env(safe-area-inset-bottom));
+    padding: 14px var(--plan-gutter) calc(12px + env(safe-area-inset-bottom, 0px));
   }
 
   .plan-entry svg {
@@ -3594,6 +3726,211 @@ body.modal-open {
   .plan-quick > span,
   .plan-progress-row > span {
     width: 56px;
+  }
+
+  .plan-progress-row {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .plan-progress-row input[type="range"] {
+    min-width: 40px;
+  }
+
+  .plan-progress-num {
+    padding: 4px 6px;
+  }
+
+  .plan-progress-num input {
+    width: 36px;
+  }
+}
+
+/* ---- 主题色日期时间选择器 ---- */
+
+.plan-dtp-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1150;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(38, 30, 33, 0.35);
+}
+
+.plan-dtp {
+  width: min(400px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  padding: 16px 18px;
+  border: 1px solid var(--accent-line);
+  border-radius: 18px;
+  background: var(--surface);
+  box-shadow: 0 24px 70px rgba(50, 35, 40, 0.25);
+  animation: panelIn 0.2s ease both;
+}
+
+.dtp-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.dtp-title {
+  flex: 1;
+  text-align: center;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--accent-ink);
+}
+
+.dtp-nav {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.dtp-nav:hover {
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+  background: var(--accent-ghost);
+}
+
+.dtp-week {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.dtp-days {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+
+.dtp-day {
+  height: 34px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.dtp-day:hover {
+  background: var(--accent-ghost);
+}
+
+.dtp-day.is-out {
+  color: var(--muted);
+  opacity: 0.55;
+}
+
+.dtp-day.is-today {
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.dtp-day.is-selected {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.dtp-time {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.dtp-col-wrap > span {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.dtp-col {
+  height: 168px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  scrollbar-width: thin;
+}
+
+.dtp-cell {
+  display: block;
+  width: 100%;
+  padding: 6px 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.dtp-cell:hover {
+  background: var(--accent-ghost);
+}
+
+.dtp-cell.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.dtp-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.dtp-foot [data-dtp="clear"] {
+  margin-right: auto;
+}
+
+@media (max-width: 720px) {
+  .plan-dtp-overlay {
+    padding: 12px;
+  }
+
+  .plan-dtp {
+    padding: 14px;
+  }
+
+  .dtp-day {
+    height: 38px;
+  }
+
+  .dtp-col {
+    height: 140px;
   }
 }
 
