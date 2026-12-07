@@ -214,6 +214,98 @@
     return v.toLocaleString('zh-CN', { maximumFractionDigits: d });
   }
 
+  /* ---------- 留学详细资料与实时更新 ---------- */
+
+  // 详细留学资料：本地打包 assets/world-study.js（window.WorldStudy），
+  // 打开地图时从 GitHub Pages 拉取同名文件热更新（CORS *），远端更新无需发版。
+  // 远端结果缓存 sessionStorage 24 小时；失败静默回退本地资料。
+  var STUDY_REMOTE_URL = 'https://pass-you.github.io/life/assets/world-study.js';
+  var studyRemote = null;
+  var studyRemotePending = null;
+
+  function parseStudyJs(text) {
+    var m = /window\.WorldStudy\s*=\s*(\{[\s\S]*\})\s*;?\s*$/.exec(String(text));
+    if (!m) throw new Error('bad payload');
+    var obj = JSON.parse(m[1]);
+    if (!obj || typeof obj !== 'object') throw new Error('bad payload');
+    return obj;
+  }
+
+  function loadStudyRemote(force) {
+    if (!force && studyRemote) return Promise.resolve(studyRemote);
+    if (studyRemotePending) return studyRemotePending;
+    if (!force) {
+      try {
+        var saved = JSON.parse(sessionStorage.getItem('world-study-remote') || 'null');
+        if (saved && saved.data && Date.now() - saved.at < 24 * 3600 * 1000) {
+          studyRemote = saved.data;
+          return Promise.resolve(studyRemote);
+        }
+      } catch (e) { /* 存储不可用则直接走网络 */ }
+    }
+    studyRemotePending = fetch(STUDY_REMOTE_URL, { cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+      .then(function (t) {
+        studyRemote = parseStudyJs(t);
+        try {
+          sessionStorage.setItem('world-study-remote', JSON.stringify({ at: Date.now(), data: studyRemote }));
+        } catch (e) { /* 忽略存储失败 */ }
+        return studyRemote;
+      })
+      .then(function (d) { studyRemotePending = null; return d; },
+            function (e) { studyRemotePending = null; throw e; });
+    return studyRemotePending;
+  }
+
+  function studyOf(code) {
+    if (studyRemote && studyRemote[code]) return studyRemote[code];
+    return (root.WorldStudy && root.WorldStudy[code]) || null;
+  }
+
+  // 留学动态：必应新闻 RSS 经 rss2json 转 JSON（CORS 反射任意 Origin，
+  // GitHub Pages / 本机 / file:// 均可直连），按国家名检索留学政策新闻。
+  // 模块级缓存 30 分钟，「刷新」强制回源；失败保留旧结果并提示。
+  var newsCache = {};    // code → { items, at }
+  var newsPending = {};  // code → Promise
+
+  function fetchStudyNews(d, force) {
+    var c = newsCache[d.code];
+    if (!force && c && Date.now() - c.at < 30 * 60 * 1000) return Promise.resolve(c);
+    if (newsPending[d.code]) return newsPending[d.code];
+    var rss = 'https://www.bing.com/news/search?q=' + encodeURIComponent(d.name + ' 留学 政策') + '&format=rss';
+    var url = 'https://api.rss2json.com/v1/api.json?rss_url=' + encodeURIComponent(rss);
+    var p = fetch(url, { cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (j) {
+        if (!j || j.status !== 'ok' || !Array.isArray(j.items)) throw new Error('bad payload');
+        var seen = {}, items = [];
+        j.items.forEach(function (it) {
+          var title = String(it.title || '').trim();
+          var link = String(it.link || '');
+          if (!title || !/^https?:\/\//i.test(link)) return;
+          var key = title.replace(/\s+/g, '');
+          if (seen[key]) return;
+          seen[key] = 1;
+          var t = Date.parse(String(it.pubDate || '').replace(' ', 'T'));
+          items.push({ title: title, link: link, ts: isFinite(t) ? t : 0 });
+        });
+        items.sort(function (a, b) { return b.ts - a.ts; });
+        var entry = { items: items.slice(0, 8), at: Date.now() };
+        newsCache[d.code] = entry;
+        return entry;
+      })
+      .then(function (e) { delete newsPending[d.code]; return e; },
+            function (e) { delete newsPending[d.code]; throw e; });
+    newsPending[d.code] = p;
+    return p;
+  }
+
+  function newsDate(ts) {
+    if (!ts) return '';
+    var dt = new Date(ts);
+    return dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0') + '-' + String(dt.getDate()).padStart(2, '0');
+  }
+
   /* ---------- 地图 ---------- */
 
   var session = null; // 当前打开的地图实例（单例）
@@ -904,6 +996,113 @@
       load(false);
     }
 
+    /* 留学详细资料（有打包/热更新数据时展开为完整攻略，否则回退基础三段） */
+    function studyDetailInner(d) {
+      var s = studyOf(d.code);
+      var reqHtml = '<h4 class="world-req-title">申请条件</h4>' + studyReqHtml(d.studyReq);
+      if (!s) {
+        return '<div class="world-req"><h4>可行性</h4><p>' + esc(d.studyFeasibility) + '</p></div>' +
+          '<div class="world-req"><h4>留学成本</h4><p>' + esc(d.studyCost) + '</p></div>' + reqHtml;
+      }
+      var h = '';
+      if (s.overview) h += '<div class="world-req"><h4>总览</h4><p>' + esc(s.overview) + '</p></div>';
+      if (s.system) h += '<div class="world-req"><h4>教育体系与学制</h4><p>' + esc(s.system) + '</p></div>';
+      if (Array.isArray(s.unis) && s.unis.length) {
+        h += '<h4 class="world-req-title">代表院校（QS 世界排名）</h4>' +
+          '<div class="world-table-wrap"><table class="world-table"><thead><tr>' +
+          '<th>院校</th><th>QS</th><th>城市</th><th>优势专业</th></tr></thead><tbody>' +
+          s.unis.map(function (u) {
+            return '<tr><td><strong>' + esc(u.name) + '</strong><span class="world-table-en">' + esc(u.en || '') + '</span></td>' +
+              '<td class="world-table-num">' + (u.qs ? esc(String(u.qs)) : '—') + '</td>' +
+              '<td>' + esc(u.city || '') + '</td><td>' + esc(u.strengths || '') + '</td></tr>';
+          }).join('') + '</tbody></table></div>';
+      }
+      if (Array.isArray(s.costs) && s.costs.length) {
+        h += '<h4 class="world-req-title">费用明细（参考区间）</h4>' +
+          '<div class="world-table-wrap"><table class="world-table"><thead><tr>' +
+          '<th>项目</th><th>当地货币</th><th>约合人民币</th></tr></thead><tbody>' +
+          s.costs.map(function (r) {
+            return '<tr><td>' + esc(r.item) + '</td><td>' + esc(r.local) + '</td><td>' + esc(r.cny) + '</td></tr>';
+          }).join('') + '</tbody></table></div>';
+      }
+      if (s.lang) h += '<div class="world-req"><h4>语言与标化考试</h4><p>' + esc(s.lang) + '</p></div>';
+      if (Array.isArray(s.timeline) && s.timeline.length) {
+        h += '<h4 class="world-req-title">申请时间线</h4><ol class="world-timeline">' +
+          s.timeline.map(function (t) {
+            return '<li><span class="world-timeline-when">' + esc(t.when) + '</span><span>' + esc(t.todo) + '</span></li>';
+          }).join('') + '</ol>';
+      }
+      if (s.visa) h += '<div class="world-req"><h4>学生签证</h4><p>' + esc(s.visa) + '</p></div>';
+      if (s.scholarship) h += '<div class="world-req"><h4>奖学金</h4><p>' + esc(s.scholarship) + '</p></div>';
+      if (s.work) h += '<div class="world-req"><h4>打工与毕业去向</h4><p>' + esc(s.work) + '</p></div>';
+      if (s.tips) h += '<div class="world-req"><h4>实用建议</h4><p>' + esc(s.tips) + '</p></div>';
+      h += reqHtml;
+      if (s.updated) h += '<p class="world-study-updated">资料整理于 ' + esc(s.updated) + ' · 联网时自动获取最新版</p>';
+      return h;
+    }
+
+    function studyNewsHtml() {
+      return '<section class="world-sec"><h3>留学动态</h3>' +
+        '<div class="world-news">' +
+        '<div class="world-news-status">正在获取最新留学动态…</div>' +
+        '<ul class="world-news-list" hidden></ul>' +
+        '<div class="world-news-foot"><span class="world-news-date"></span>' +
+        '<button type="button" class="world-news-refresh">刷新动态</button></div>' +
+        '</div></section>';
+    }
+
+    function wireStudyNews(d) {
+      var box = countryEl.querySelector('.world-news');
+      if (!box) return;
+      var status = box.querySelector('.world-news-status');
+      var list = box.querySelector('.world-news-list');
+      var dateEl = box.querySelector('.world-news-date');
+      var btn = box.querySelector('.world-news-refresh');
+
+      function render(entry, staleNote) {
+        if (!entry.items.length) {
+          list.hidden = true;
+          status.hidden = false;
+          status.textContent = '暂时没有检索到近期留学新闻，可稍后点「刷新动态」重试。';
+        } else {
+          status.hidden = !staleNote;
+          if (staleNote) status.textContent = staleNote;
+          list.hidden = false;
+          list.innerHTML = entry.items.map(function (it) {
+            return '<li><a href="' + esc(it.link) + '" target="_blank" rel="noopener noreferrer">' +
+              esc(it.title) + '</a>' + (it.ts ? '<time>' + newsDate(it.ts) + '</time>' : '') + '</li>';
+          }).join('');
+        }
+        var dt = new Date(entry.at);
+        dateEl.textContent = '动态抓取于 ' + String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0') +
+          ' · 来源：必应新闻 · 点击标题查看原文';
+      }
+
+      function load(force) {
+        status.hidden = false;
+        status.textContent = '正在获取最新留学动态…';
+        list.hidden = true;
+        btn.disabled = true;
+        fetchStudyNews(d, force).then(function (entry) {
+          if (!box.isConnected) return;
+          btn.disabled = false;
+          render(entry);
+        }, function () {
+          if (!box.isConnected) return;
+          btn.disabled = false;
+          var old = newsCache[d.code];
+          if (old) render(old, '最新获取失败，显示的是之前抓取的动态；可点「刷新动态」重试。');
+          else {
+            status.textContent = '留学动态获取失败：请检查网络后点「刷新动态」重试。';
+            dateEl.textContent = '';
+          }
+        });
+      }
+
+      btn.addEventListener('click', function () { load(true); });
+      load(false);
+    }
+
     function openCountry(code) {
       var c = byCode[code];
       if (!c) return;
@@ -913,10 +1112,11 @@
       var lc = code.toLowerCase();
       countryEl.innerHTML =
         '<div class="world-country-scroll">' +
+        '<div class="world-country-inner">' +
         '<div class="world-country-head">' +
         '<img class="world-country-flag" src="assets/vendor/flags/' + lc + '-160.png" alt="' + esc(d.name) + '国旗">' +
         '<div><h2>' + esc(d.name) + '</h2><p class="world-country-en">' + esc(d.en) + '</p></div>' +
-        '<button type="button" class="world-country-close" aria-label="关闭国家详情">×</button>' +
+        '<button type="button" class="world-country-close" aria-label="返回地图">× 返回地图</button>' +
         '</div>' +
         '<dl class="world-meta">' +
         (d.capital ? '<div><dt>首都</dt><dd>' + esc(d.capital) + '</dd></div>' : '') +
@@ -931,22 +1131,21 @@
         '<div class="world-req"><h4>民间使用</h4><p>' + esc(d.langFolk) + '</p></div>' +
         '</section>' +
         '<section class="world-sec"><h3>留学</h3>' +
-        '<div class="world-req"><h4>可行性</h4><p>' + esc(d.studyFeasibility) + '</p></div>' +
-        '<div class="world-req"><h4>留学成本</h4><p>' + esc(d.studyCost) + '</p></div>' +
-        '<h4 class="world-req-title">申请条件</h4>' + studyReqHtml(d.studyReq) +
+        '<div class="world-study-detail">' + studyDetailInner(d) + '</div>' +
         '</section>' +
+        studyNewsHtml() +
         '<section class="world-sec"><h3>生活成本</h3><p>' + esc(d.livingCost) + '</p></section>' +
         fxSectionHtml(d) +
-        '<p class="world-note">以上为 2025–2026 年参考信息，费用为估算区间；申请前请以院校官网与使领馆最新要求为准。</p>' +
-        '</div>';
+        '<p class="world-note">费用为估算区间，申请前请以院校官网与使领馆最新要求为准；留学动态来自公开新闻检索，仅供参考。</p>' +
+        '</div></div>';
       countryEl.hidden = false;
       overlay.classList.add('has-country');
       countryEl.querySelector('.world-country-close').addEventListener('click', closeCountry);
+      countryEl.querySelector('.world-country-scroll').scrollTop = 0;
       wireFx();
-      // 桌面右侧栏：国家飞到左侧可见区中央；手机底部抽屉：飞到抽屉上方，国旗不被遮挡、可再点关闭
-      var offsetX = W > 720 ? countryEl.offsetWidth / 2 : 0;
-      var offsetY = W > 720 ? 0 : countryEl.offsetHeight / 2;
-      flyTo(c.mx, c.my, Math.max(countryZoom(c), Math.min(view.z, 8)), offsetX, offsetY);
+      wireStudyNews(d);
+      // 全屏详情盖住地图；先把视野飞到该国，关闭详情回到地图时即为该国视角
+      flyTo(c.mx, c.my, Math.max(countryZoom(c), Math.min(view.z, 8)), 0, 0);
     }
 
     function closeCountry() {
@@ -980,6 +1179,14 @@
     overlay.querySelector('.world-close').addEventListener('click', close);
     document.addEventListener('keydown', onKey);
     window.addEventListener('hashchange', close);
+
+    // 打开地图即静默检查远端留学资料更新；有新数据且详情页开着时原位刷新留学区块
+    loadStudyRemote(false).then(function (remote) {
+      if (closed || !remote || countryEl.hidden || !openCode) return;
+      var box = countryEl.querySelector('.world-study-detail');
+      var c = byCode[openCode];
+      if (box && c) box.innerHTML = studyDetailInner(c.data);
+    }, function () { /* 离线/远端不可达：静默用本地打包资料 */ });
 
     var resizeObserver = new ResizeObserver(function () {
       measure();

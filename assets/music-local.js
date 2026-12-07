@@ -1,0 +1,870 @@
+/* music-local.js —— 本地音乐库：导入入库 / 音频存储 / 播放引擎
+ *
+ * 存储：音频统一存 MD 同目录的 <MD名>.music/ 文件夹（内容哈希命名，永不进 git）。
+ * 写入/读取通道按环境自动选择：桌面/安卓原生桥 → 浏览器目录句柄(FSA)
+ *   → 本机服务 /api/music（支持 Range 流式播放）→ 浏览器 OPFS（静态托管兜底）。
+ * 元数据全进 MD（music-record.js 的「本地音乐」行），本模块只管文件与播放。
+ *
+ * 播放引擎：整曲播放，进度/倍速/倒放/上下首/随机/循环/音量。
+ *   正向用 HTMLAudioElement；倒放用 Web Audio 解码后反转 PCM 播放（浏览器不支持负倍速）。
+ *   引擎是模块级单例：关掉播放页/音乐页音乐继续播，迷你条与播放页共享同一状态。
+ */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  if (root) root.MusicLocal = api;
+})(typeof window !== 'undefined' ? window : null, function () {
+  'use strict';
+
+  const AUDIO_EXTS = ['mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'wav', 'webm'];
+  const AUDIO_MIME = {
+    mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac',
+    ogg: 'audio/ogg', opus: 'audio/ogg', wav: 'audio/wav', webm: 'audio/webm'
+  };
+  const NAME_RE = /^[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)$/;
+
+  let cfg = null;
+  function configure(options) { cfg = options; }
+  function dirName() { return cfg && cfg.dir ? cfg.dir() : '人生日历.music'; }
+
+  /* ---------------- 存储通道 ---------------- */
+
+  let serveReady = null; // null 未探测 / false 不可用 / true 可用
+  async function probeServe() {
+    if (serveReady !== null) return serveReady;
+    try {
+      const resp = await fetch('/api/music/info', { cache: 'no-store' });
+      const data = await resp.json();
+      serveReady = !!(data && data.ok);
+    } catch (err) { serveReady = false; }
+    return serveReady;
+  }
+
+  async function fsMusicDir(create) {
+    if (!cfg || !cfg.fsDir) return null;
+    try {
+      const parent = await cfg.fsDir(false);
+      if (!parent) return null;
+      return await parent.getDirectoryHandle(dirName(), { create: !!create });
+    } catch (err) { return null; }
+  }
+
+  async function opfsDir(create) {
+    try {
+      if (!navigator.storage || !navigator.storage.getDirectory) return null;
+      const rootDir = await navigator.storage.getDirectory();
+      return await rootDir.getDirectoryHandle(dirName(), { create: !!create });
+    } catch (err) { return null; }
+  }
+
+  function bridgeOn() { return !!(cfg && cfg.bridge && cfg.bridge()); }
+
+  async function dataUrlToBytes(dataUrl) {
+    const resp = await fetch(dataUrl);
+    return new Uint8Array(await resp.arrayBuffer());
+  }
+
+  function bytesToDataUrl(bytes, mime) {
+    return new Promise(function (resolve, reject) {
+      const reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result)); };
+      reader.onerror = function () { reject(reader.error || new Error('编码失败')); };
+      reader.readAsDataURL(new Blob([bytes], { type: mime || 'application/octet-stream' }));
+    });
+  }
+
+  /* 写文件：name 必须是 哈希.ext；无总量上限，只受磁盘约束。 */
+  async function saveFile(name, bytes, mime) {
+    if (!NAME_RE.test(name)) throw new Error('文件名不合法');
+    if (bridgeOn()) {
+      const dataUrl = await bytesToDataUrl(bytes, mime);
+      let res = await cfg.call('save_music', { dir: dirName(), name: name, dataUrl: dataUrl });
+      if (res && res.needTree) {
+        const pick = await cfg.call('pick_assets_dir', {});
+        if (pick && pick.ok) {
+          res = await cfg.call('save_music', { dir: dirName(), name: name, dataUrl: dataUrl });
+        }
+      }
+      if (res && res.ok) { present.add(name); return 'bridge'; }
+      throw new Error((res && res.error) || '保存音频失败');
+    }
+    const fs = await fsMusicDir(true);
+    if (fs) {
+      try {
+        const handle = await fs.getFileHandle(name, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(bytes);
+        await writable.close();
+        present.add(name);
+        return 'fs';
+      } catch (err) { /* 落到其余通道 */ }
+    }
+    if (await probeServe()) {
+      const resp = await fetch('/api/music/write?dir=' + encodeURIComponent(dirName()) +
+        '&name=' + encodeURIComponent(name), {
+        method: 'POST',
+        headers: { 'Content-Type': mime || 'application/octet-stream' },
+        body: bytes
+      });
+      const data = await resp.json().catch(function () { return null; });
+      if (data && data.ok) { present.add(name); return 'serve'; }
+      throw new Error((data && data.error) || '保存音频失败（磁盘空间不足？）');
+    }
+    const opfs = await opfsDir(true);
+    if (opfs) {
+      const handle = await opfs.getFileHandle(name, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(bytes);
+      await writable.close();
+      present.add(name);
+      return 'opfs';
+    }
+    throw new Error('当前环境没有可用的音频存储通道');
+  }
+
+  /* 读字节：桥 → FSA → 本机服务 → OPFS；都没有返回 null。 */
+  async function readFile(name) {
+    if (!NAME_RE.test(name)) return null;
+    if (bridgeOn()) {
+      const res = await cfg.call('read_music', { dir: dirName(), name: name });
+      if (res && res.ok && res.dataUrl) {
+        present.add(name);
+        return await dataUrlToBytes(res.dataUrl);
+      }
+    }
+    const fs = await fsMusicDir(false);
+    if (fs) {
+      try {
+        const handle = await fs.getFileHandle(name);
+        const file = await handle.getFile();
+        present.add(name);
+        return new Uint8Array(await file.arrayBuffer());
+      } catch (err) { /* 下一通道 */ }
+    }
+    if (await probeServe()) {
+      try {
+        const resp = await fetch(fileUrl(name));
+        if (resp.ok) {
+          present.add(name);
+          return new Uint8Array(await resp.arrayBuffer());
+        }
+      } catch (err) { /* 下一通道 */ }
+    }
+    const opfs = await opfsDir(false);
+    if (opfs) {
+      try {
+        const handle = await opfs.getFileHandle(name);
+        const file = await handle.getFile();
+        present.add(name);
+        return new Uint8Array(await file.arrayBuffer());
+      } catch (err) { /* 缺失 */ }
+    }
+    return null;
+  }
+
+  function fileUrl(name) {
+    return '/api/music/file?dir=' + encodeURIComponent(dirName()) + '&name=' + encodeURIComponent(name);
+  }
+
+  /* 本机已有文件清单（并集）：用于存在性判断与释放统计。 */
+  const present = new Set();
+  let listedAt = 0;
+  async function listPresent(force) {
+    if (!force && Date.now() - listedAt < 4000) return present;
+    listedAt = Date.now();
+    if (bridgeOn()) {
+      const res = await cfg.call('list_music', { dir: dirName() });
+      if (res && res.ok && Array.isArray(res.files)) {
+        res.files.forEach(function (entry) { if (entry && entry.name) present.add(entry.name); });
+      }
+    }
+    const fs = await fsMusicDir(false);
+    if (fs) {
+      try {
+        for await (const entry of fs.values()) {
+          if (entry.kind === 'file' && NAME_RE.test(entry.name)) present.add(entry.name);
+        }
+      } catch (err) { /* 忽略 */ }
+    }
+    if (await probeServe()) {
+      try {
+        const resp = await fetch('/api/music/list?dir=' + encodeURIComponent(dirName()), { cache: 'no-store' });
+        const data = await resp.json();
+        if (data && data.ok && Array.isArray(data.files)) {
+          // 服务目录是权威清单：服务端删掉的文件不再算本机持有。
+          data.files.forEach(function (entry) { if (entry && entry.name) present.add(entry.name); });
+        }
+      } catch (err) { /* 忽略 */ }
+    }
+    const opfs = await opfsDir(false);
+    if (opfs) {
+      try {
+        for await (const entry of opfs.values()) {
+          if (entry.kind === 'file' && NAME_RE.test(entry.name)) present.add(entry.name);
+        }
+      } catch (err) { /* 忽略 */ }
+    }
+    return present;
+  }
+
+  async function hasFile(name) {
+    if (present.has(name)) return true;
+    await listPresent(true);
+    return present.has(name);
+  }
+
+  /* 删除本机文件（释放空间 / 移除歌曲连带清理）。所有通道都删，防孤儿。 */
+  async function deleteFile(name) {
+    if (!NAME_RE.test(name)) return false;
+    let done = false;
+    if (bridgeOn()) {
+      const res = await cfg.call('delete_music', { dir: dirName(), names: [name] });
+      if (res && res.ok) done = true;
+    }
+    const fs = await fsMusicDir(false);
+    if (fs) { try { await fs.removeEntry(name); done = true; } catch (err) { /* 不存在 */ } }
+    if (await probeServe()) {
+      try {
+        const resp = await fetch('/api/music/delete', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dir: dirName(), names: [name] })
+        });
+        const data = await resp.json();
+        if (data && data.ok) done = true;
+      } catch (err) { /* 忽略 */ }
+    }
+    const opfs = await opfsDir(false);
+    if (opfs) { try { await opfs.removeEntry(name); done = true; } catch (err) { /* 不存在 */ } }
+    present.delete(name);
+    dropUrl(name);
+    return done;
+  }
+
+  /* 播放地址：本机服务在且文件在 → 流式 URL（Range，秒开不占内存）；
+   * 其余通道读字节转 blob URL（缓存，切歌不重复读盘）。 */
+  const urlCache = new Map(); // name -> {url, blob:boolean}
+  function dropUrl(name) {
+    const hit = urlCache.get(name);
+    if (hit && hit.blob) URL.revokeObjectURL(hit.url);
+    urlCache.delete(name);
+  }
+  async function audioSrc(item) {
+    const name = item.hash + '.' + item.ext;
+    const cached = urlCache.get(name);
+    if (cached) return cached.url;
+    if (await probeServe()) {
+      try {
+        const head = await fetch(fileUrl(name), { method: 'HEAD' });
+        if (head.ok) {
+          const url = fileUrl(name);
+          urlCache.set(name, { url: url, blob: false });
+          present.add(name);
+          return url;
+        }
+      } catch (err) { /* 落到字节通道 */ }
+    }
+    const bytes = await readFile(name);
+    if (!bytes) return null;
+    const url = URL.createObjectURL(new Blob([bytes], { type: AUDIO_MIME[item.ext] || 'audio/mpeg' }));
+    urlCache.set(name, { url: url, blob: true });
+    return url;
+  }
+
+  async function coverSrc(item) {
+    if (!item.cover) return null;
+    const cached = urlCache.get(item.cover);
+    if (cached) return cached.url;
+    const bytes = await readFile(item.cover);
+    if (!bytes) return null;
+    const ext = item.cover.split('.').pop();
+    const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+    const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    urlCache.set(item.cover, { url: url, blob: true });
+    return url;
+  }
+
+  /* ---------------- 导入入库 ---------------- */
+
+  function extOf(fileName) {
+    const match = /\.([a-z0-9]+)$/i.exec(String(fileName || ''));
+    return match ? match[1].toLowerCase() : '';
+  }
+
+  function probeDuration(bytes, mime) {
+    return new Promise(function (resolve) {
+      const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      const audio = new Audio();
+      let settled = false;
+      const finish = function (value) {
+        if (settled) return;
+        settled = true;
+        audio.removeAttribute('src');
+        URL.revokeObjectURL(url);
+        resolve(value);
+      };
+      audio.addEventListener('loadedmetadata', function () {
+        finish(Number.isFinite(audio.duration) ? Math.round(audio.duration) : 0);
+      });
+      audio.addEventListener('error', function () { finish(0); });
+      setTimeout(function () { finish(0); }, 8000);
+      audio.preload = 'metadata';
+      audio.src = url;
+    });
+  }
+
+  /* files: File[]；knownHashes: Set（库里已有的哈希，去重）。
+   * onProgress(done, total, label)。返回 {added, dup, failed}。 */
+  async function importFiles(files, knownHashes, onProgress) {
+    const added = [];
+    const failed = [];
+    let dup = 0;
+    const list = Array.from(files || []);
+    for (let index = 0; index < list.length; index += 1) {
+      const file = list[index];
+      const ext = extOf(file.name);
+      const label = file.name || ('文件 ' + (index + 1));
+      if (onProgress) onProgress(index, list.length, label);
+      if (AUDIO_EXTS.indexOf(ext) < 0) {
+        failed.push({ name: label, error: '不支持的格式（可导入 MP3/M4A/AAC/FLAC/OGG/Opus/WAV/WebM）' });
+        continue;
+      }
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const hash = (await cfg.hash(bytes)).slice(0, 16);
+        if (knownHashes.has(hash)) { dup += 1; continue; }
+        const tags = window.MusicTags ? await MusicTags.parse(file) : {};
+        const fallback = window.MusicTags ? MusicTags.fromFileName(file.name) : { title: label, artist: '' };
+        const mime = AUDIO_MIME[ext];
+        await saveFile(hash + '.' + ext, bytes, mime);
+        let cover = '';
+        if (tags.cover && tags.cover.size && tags.cover.size <= 4 * 1024 * 1024) {
+          const coverExt = tags.cover.type === 'image/png' ? 'png' : 'jpg';
+          const coverBytes = new Uint8Array(await tags.cover.arrayBuffer());
+          try {
+            await saveFile(hash + '.' + coverExt, coverBytes, tags.cover.type);
+            cover = hash + '.' + coverExt;
+          } catch (err) { /* 封面失败不拦歌曲 */ }
+        }
+        const duration = await probeDuration(bytes, mime);
+        knownHashes.add(hash);
+        added.push({
+          hash: hash, ext: ext,
+          title: tags.title || fallback.title,
+          artist: tags.artist || fallback.artist || '未知歌手',
+          album: tags.album || '',
+          year: tags.year || '',
+          duration: duration,
+          size: bytes.length,
+          cover: cover,
+          added: ''
+        });
+      } catch (err) {
+        failed.push({ name: label, error: err && err.message ? err.message : '导入失败' });
+      }
+    }
+    if (onProgress) onProgress(list.length, list.length, '');
+    return { added: added, dup: dup, failed: failed };
+  }
+
+  /* ---------------- 局域网互取 ---------------- */
+
+  const PEER_KEY = 'life.music.peers';
+  function peers() {
+    try { return JSON.parse(localStorage.getItem(PEER_KEY) || '[]') || []; }
+    catch (err) { return []; }
+  }
+  function savePeers(list) {
+    try { localStorage.setItem(PEER_KEY, JSON.stringify(list.slice(0, 8))); } catch (err) { /* 隐私模式 */ }
+  }
+
+  async function localInfo() {
+    if (bridgeOn()) {
+      const res = await cfg.call('music_info', {});
+      if (res && res.ok) return res;
+    }
+    if (await probeServe()) {
+      try {
+        const resp = await fetch('/api/music/info', { cache: 'no-store' });
+        const data = await resp.json();
+        if (data && data.ok) return data;
+      } catch (err) { /* 忽略 */ }
+    }
+    return null;
+  }
+
+  function peerBase(address) {
+    let value = String(address || '').trim().replace(/\/+$/, '');
+    if (!/^https?:\/\//.test(value)) value = 'http://' + value;
+    if (!/:\d+$/.test(value.replace(/^https?:\/\//, ''))) value += ':8765';
+    return value;
+  }
+
+  async function peerList(address, key) {
+    const resp = await fetch(peerBase(address) + '/api/music/list?dir=' + encodeURIComponent(dirName()), {
+      headers: { 'X-Music-Key': String(key || '') }, cache: 'no-store'
+    });
+    const data = await resp.json().catch(function () { return null; });
+    if (!data || !data.ok) throw new Error((data && data.error) || '连接失败');
+    return data.files || [];
+  }
+
+  /* 增量拉取：只下载本机缺的文件；逐首回调进度。返回 {pulled, bytes, failed}。 */
+  async function pullMissing(items, address, key, onProgress) {
+    await listPresent(true);
+    const base = peerBase(address);
+    const wanted = [];
+    items.forEach(function (item) {
+      const name = item.hash + '.' + item.ext;
+      if (!present.has(name)) wanted.push(name);
+      if (item.cover && !present.has(item.cover)) wanted.push(item.cover);
+    });
+    let pulled = 0;
+    let bytes = 0;
+    const failed = [];
+    for (let index = 0; index < wanted.length; index += 1) {
+      const name = wanted[index];
+      if (onProgress) onProgress(index, wanted.length, name);
+      try {
+        const resp = await fetch(base + '/api/music/file?dir=' + encodeURIComponent(dirName()) +
+          '&name=' + encodeURIComponent(name), { headers: { 'X-Music-Key': String(key || '') } });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const data = new Uint8Array(await resp.arrayBuffer());
+        const ext = name.split('.').pop();
+        await saveFile(name, data, AUDIO_MIME[ext] || 'application/octet-stream');
+        pulled += 1;
+        bytes += data.length;
+      } catch (err) {
+        failed.push({ name: name, error: err && err.message ? err.message : '拉取失败' });
+      }
+    }
+    if (onProgress) onProgress(wanted.length, wanted.length, '');
+    return { pulled: pulled, bytes: bytes, failed: failed, total: wanted.length };
+  }
+
+  /* 哪些哈希在其他设备有副本（释放安全闸用）。返回 Set(hash)。 */
+  async function remoteCopies(items) {
+    const copies = new Set();
+    const list = peers();
+    for (let index = 0; index < list.length; index += 1) {
+      try {
+        const files = await peerList(list[index].address, list[index].key);
+        files.forEach(function (entry) {
+          const hash = String(entry.name || '').split('.')[0];
+          if (/^[0-9a-f]{16}$/.test(hash)) copies.add(hash);
+        });
+      } catch (err) { /* 该设备不在线 */ }
+    }
+    return copies;
+  }
+
+  /* ---------------- 播放引擎 ---------------- */
+
+  const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
+  const PREF_KEY = 'life.music.player';
+  const player = {
+    queue: [],
+    index: -1,
+    playing: false,
+    rate: 1,
+    reverse: false,
+    shuffle: false,
+    repeat: 'all', // all | one | off
+    volume: 0.9,
+    duration: 0,
+    position: 0,
+    loading: false,
+    error: ''
+  };
+  try {
+    const saved = JSON.parse(localStorage.getItem(PREF_KEY) || '{}');
+    if (RATES.indexOf(saved.rate) >= 0) player.rate = saved.rate;
+    if (typeof saved.volume === 'number') player.volume = Math.min(1, Math.max(0, saved.volume));
+    if (typeof saved.shuffle === 'boolean') player.shuffle = saved.shuffle;
+    if (['all', 'one', 'off'].indexOf(saved.repeat) >= 0) player.repeat = saved.repeat;
+  } catch (err) { /* 默认值 */ }
+
+  const listeners = new Set();
+  function emit() { listeners.forEach(function (fn) { try { fn(player); } catch (err) { /* UI 异常不拦引擎 */ } }); }
+  function onChange(fn) { listeners.add(fn); return function () { listeners.delete(fn); }; }
+  function savePrefs() {
+    try {
+      localStorage.setItem(PREF_KEY, JSON.stringify({
+        rate: player.rate, volume: player.volume, shuffle: player.shuffle, repeat: player.repeat
+      }));
+    } catch (err) { /* 隐私模式 */ }
+  }
+
+  const el = new Audio();
+  el.preload = 'auto';
+  let ctx = null;         // Web Audio（倒放）
+  let gain = null;
+  let source = null;
+  let reversedBuffer = null;
+  let reversedFor = '';   // 当前反转缓冲对应的 hash
+  let decodeTask = null;
+  let ctxStart = 0;       // 倒放起点（context 时间）
+  let posStart = 0;       // 倒放起点（歌曲时间）
+  let ticker = 0;
+  let playToken = 0;
+
+  function currentItem() { return player.queue[player.index] || null; }
+
+  function stopTicker() { if (ticker) { clearInterval(ticker); ticker = 0; } }
+  function startTicker() {
+    stopTicker();
+    ticker = setInterval(function () {
+      if (!player.playing) return;
+      if (player.reverse) {
+        const elapsed = (ctx.currentTime - ctxStart) * player.rate;
+        player.position = Math.max(0, posStart - elapsed);
+        if (player.position <= 0.05) { onEnded(); return; }
+      } else {
+        player.position = el.currentTime || 0;
+      }
+      emit();
+    }, 250);
+  }
+
+  function teardownReverse() {
+    if (source) {
+      try { source.onended = null; source.stop(); } catch (err) { /* 已停 */ }
+      source = null;
+    }
+  }
+
+  function ensureCtx() {
+    if (!ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      ctx = new AC();
+      gain = ctx.createGain();
+      gain.connect(ctx.destination);
+    }
+    gain.gain.value = player.volume;
+    if (ctx.state === 'suspended') ctx.resume();
+    return ctx;
+  }
+
+  async function reversedBufferFor(item) {
+    if (reversedBuffer && reversedFor === item.hash) return reversedBuffer;
+    if (decodeTask && decodeTask.hash === item.hash) return decodeTask.promise;
+    const promise = (async function () {
+      const bytes = await readFile(item.hash + '.' + item.ext);
+      if (!bytes) throw new Error('本机没有这首歌的音频文件');
+      const audioCtx = ensureCtx();
+      const buffer = await audioCtx.decodeAudioData(bytes.buffer.slice(0));
+      for (let channel = 0; channel < buffer.numberOfChannels; channel += 1) {
+        buffer.getChannelData(channel).reverse();
+      }
+      reversedBuffer = buffer;
+      reversedFor = item.hash;
+      return buffer;
+    })();
+    decodeTask = { hash: item.hash, promise: promise };
+    try { return await promise; } finally { decodeTask = null; }
+  }
+
+  function startReverseAt(pos) {
+    const buffer = reversedBuffer;
+    teardownReverse();
+    source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.playbackRate.value = player.rate;
+    source.connect(gain);
+    const offset = Math.min(buffer.duration, Math.max(0, buffer.duration - pos));
+    source.start(0, offset);
+    ctxStart = ctx.currentTime;
+    posStart = pos;
+    player.position = pos;
+    startTicker();
+  }
+
+  function startForwardAt(pos) {
+    el.playbackRate = player.rate;
+    el.volume = player.volume;
+    if (pos > 0 && Number.isFinite(el.duration)) el.currentTime = Math.min(pos, el.duration - 0.05);
+    const promise = el.play();
+    if (promise) promise.catch(function () {
+      player.playing = false;
+      player.error = '浏览器拒绝了播放，请再点一次播放';
+      emit();
+    });
+    startTicker();
+  }
+
+  async function loadAndPlay(item, startPos) {
+    const token = ++playToken;
+    player.loading = true;
+    player.error = '';
+    emit();
+    const src = await audioSrc(item);
+    if (token !== playToken) return;
+    if (!src) {
+      player.loading = false;
+      player.playing = false;
+      player.error = '本机没有这首歌的音频文件，先在「同步」里从其他设备拉取';
+      emit();
+      return;
+    }
+    el.src = src;
+    await new Promise(function (resolve) {
+      if (el.readyState >= 1) { resolve(); return; }
+      const done = function () { el.removeEventListener('loadedmetadata', done); el.removeEventListener('error', done); resolve(); };
+      el.addEventListener('loadedmetadata', done);
+      el.addEventListener('error', done);
+      setTimeout(done, 10000);
+    });
+    if (token !== playToken) return;
+    player.duration = Number.isFinite(el.duration) ? el.duration : (item.duration || 0);
+    player.loading = false;
+    player.playing = true;
+    const pos = Math.max(0, Math.min(startPos || 0, player.duration - 0.1));
+    if (player.reverse) {
+      try {
+        await reversedBufferFor(item);
+        if (token !== playToken) return;
+        el.pause();
+        startReverseAt(pos || player.duration);
+      } catch (err) {
+        player.reverse = false;
+        player.error = '倒放解码失败，已按正向播放';
+        startForwardAt(pos);
+      }
+    } else {
+      teardownReverse();
+      startForwardAt(pos);
+    }
+    emit();
+  }
+
+  function onEnded() {
+    stopTicker();
+    if (player.repeat === 'one') {
+      const item = currentItem();
+      if (item) loadAndPlay(item, player.reverse ? player.duration : 0);
+      return;
+    }
+    next(true);
+  }
+  el.addEventListener('ended', function () { if (!player.reverse) onEnded(); });
+  el.addEventListener('error', function () {
+    if (!el.src || player.reverse) return;
+    player.playing = false;
+    player.error = '音频读取失败，文件可能已损坏';
+    emit();
+  });
+
+  function playQueue(items, startIndex) {
+    player.queue = (items || []).slice();
+    player.index = Math.max(0, Math.min(startIndex || 0, player.queue.length - 1));
+    const item = currentItem();
+    if (item) loadAndPlay(item, player.reverse ? (item.duration || 0) : 0);
+    emit();
+  }
+
+  function playAt(index) {
+    if (index < 0 || index >= player.queue.length) return;
+    player.index = index;
+    const item = currentItem();
+    if (item) loadAndPlay(item, player.reverse ? (item.duration || 0) : 0);
+    emit();
+  }
+
+  function nextIndex(auto) {
+    const count = player.queue.length;
+    if (!count) return -1;
+    if (player.shuffle && count > 1) {
+      let pick = player.index;
+      while (pick === player.index) pick = Math.floor(Math.random() * count);
+      return pick;
+    }
+    const next = player.index + 1;
+    if (next < count) return next;
+    if (auto && player.repeat === 'off') return -1;
+    return 0;
+  }
+
+  function next(auto) {
+    const index = nextIndex(auto);
+    if (index < 0) {
+      player.playing = false;
+      player.position = player.reverse ? 0 : player.duration;
+      stopTicker();
+      emit();
+      return;
+    }
+    playAt(index);
+  }
+
+  function prev() {
+    // Spotify 习惯：播放超过 3 秒按上一首回到本曲起点（倒放的起点是曲尾）。
+    const played = player.reverse ? player.duration - player.position : player.position;
+    if (played > 3 && player.duration > 6) { seek(player.reverse ? player.duration : 0); return; }
+    const count = player.queue.length;
+    if (!count) return;
+    playAt(player.index > 0 ? player.index - 1 : count - 1);
+  }
+
+  function toggle() {
+    const item = currentItem();
+    if (!item) return;
+    if (player.loading) return;
+    if (!el.src && !source) { loadAndPlay(item, 0); return; }
+    if (player.playing) {
+      player.playing = false;
+      if (player.reverse) {
+        player.position = Math.max(0, posStart - (ctx.currentTime - ctxStart) * player.rate);
+        teardownReverse();
+      } else {
+        el.pause();
+      }
+      stopTicker();
+    } else {
+      player.playing = true;
+      if (player.reverse && reversedBuffer) startReverseAt(player.position || player.duration);
+      else if (player.reverse) { loadAndPlay(item, player.position || player.duration); return; }
+      else startForwardAt(player.position);
+    }
+    emit();
+  }
+
+  function seek(pos) {
+    const item = currentItem();
+    if (!item || !player.duration) return;
+    const target = Math.max(0, Math.min(pos, player.duration - 0.05));
+    player.position = target;
+    if (player.reverse) {
+      if (player.playing && reversedBuffer) startReverseAt(target);
+      else { posStart = target; }
+    } else if (el.src) {
+      el.currentTime = target;
+    }
+    emit();
+  }
+
+  function seekBy(delta) { seek(player.position + delta); }
+
+  function setRate(rate) {
+    if (RATES.indexOf(rate) < 0) return;
+    if (player.reverse && player.playing && source && ctx) {
+      // 先用旧倍速结算已播进度，再换速重锚定，进度不跳。
+      player.position = Math.max(0, posStart - (ctx.currentTime - ctxStart) * player.rate);
+      ctxStart = ctx.currentTime;
+      posStart = player.position;
+      source.playbackRate.value = rate;
+    }
+    player.rate = rate;
+    savePrefs();
+    if (!player.reverse) el.playbackRate = rate;
+    emit();
+  }
+
+  async function toggleReverse() {
+    player.reverse = !player.reverse;
+    const item = currentItem();
+    if (!item || !player.duration) { emit(); return; }
+    const pos = player.position;
+    const wasPlaying = player.playing;
+    if (player.reverse) {
+      el.pause();
+      try {
+        player.loading = true;
+        emit();
+        await reversedBufferFor(item);
+        player.loading = false;
+        if (wasPlaying) startReverseAt(pos || player.duration);
+        else { posStart = pos; player.position = pos; }
+      } catch (err) {
+        player.loading = false;
+        player.reverse = false;
+        player.error = '这首歌无法解码倒放：' + (err && err.message ? err.message : '格式不支持');
+        if (wasPlaying) startForwardAt(pos);
+      }
+    } else {
+      teardownReverse();
+      player.position = pos;
+      if (wasPlaying) startForwardAt(pos);
+      else if (el.src) el.currentTime = pos;
+    }
+    emit();
+  }
+
+  function toggleShuffle() { player.shuffle = !player.shuffle; savePrefs(); emit(); }
+  function cycleRepeat() {
+    player.repeat = player.repeat === 'all' ? 'one' : player.repeat === 'one' ? 'off' : 'all';
+    savePrefs();
+    emit();
+  }
+  function setVolume(value) {
+    player.volume = Math.max(0, Math.min(1, value));
+    el.volume = player.volume;
+    if (gain) gain.gain.value = player.volume;
+    savePrefs();
+    emit();
+  }
+
+  function stop() {
+    playToken += 1;
+    el.pause();
+    el.removeAttribute('src');
+    teardownReverse();
+    stopTicker();
+    player.queue = [];
+    player.index = -1;
+    player.playing = false;
+    player.position = 0;
+    player.duration = 0;
+    player.error = '';
+    emit();
+  }
+
+  /* 从库中移除歌曲后：队列里同步剔除；正在播的被移除则停。 */
+  function pruneQueue(remainingHashes) {
+    const current = currentItem();
+    player.queue = player.queue.filter(function (item) { return remainingHashes.has(item.hash); });
+    if (current && !remainingHashes.has(current.hash)) {
+      stop();
+      return;
+    }
+    player.index = current ? player.queue.indexOf(current) : -1;
+    emit();
+  }
+
+  return {
+    configure: configure,
+    dirName: dirName,
+    AUDIO_EXTS: AUDIO_EXTS,
+    importFiles: importFiles,
+    saveFile: saveFile,
+    readFile: readFile,
+    deleteFile: deleteFile,
+    listPresent: listPresent,
+    hasFile: hasFile,
+    audioSrc: audioSrc,
+    coverSrc: coverSrc,
+    probeServe: probeServe,
+    localInfo: localInfo,
+    peers: peers,
+    savePeers: savePeers,
+    peerList: peerList,
+    pullMissing: pullMissing,
+    remoteCopies: remoteCopies,
+    RATES: RATES,
+    player: player,
+    currentItem: currentItem,
+    onChange: onChange,
+    playQueue: playQueue,
+    playAt: playAt,
+    toggle: toggle,
+    next: function () { next(false); },
+    prev: prev,
+    seek: seek,
+    seekBy: seekBy,
+    setRate: setRate,
+    toggleReverse: toggleReverse,
+    toggleShuffle: toggleShuffle,
+    cycleRepeat: cycleRepeat,
+    setVolume: setVolume,
+    stop: stop,
+    pruneQueue: pruneQueue
+  };
+});

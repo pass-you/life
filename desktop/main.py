@@ -84,6 +84,212 @@ def save_config(cfg: dict) -> None:
         pass
 
 
+# ---------------- 局域网音乐互取（只读音频，配对码鉴权） ----------------
+
+LAN_MUSIC_PORT = 8766
+MUSIC_NAME_RE = None  # 惰性编译，见 _music_name_re()
+MUSIC_BASE_DIR: Path = RESOURCE_DIR  # Bridge 连接 MD 后更新为其所在目录
+
+
+def _music_name_re():
+    global MUSIC_NAME_RE
+    if MUSIC_NAME_RE is None:
+        import re
+        MUSIC_NAME_RE = re.compile(
+            r"[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)")
+    return MUSIC_NAME_RE
+
+
+def music_pair_key() -> str:
+    import re
+    import secrets
+    key_file = CONFIG_DIR / "music-key"
+    try:
+        value = key_file.read_text(encoding="utf-8").strip()
+        if re.fullmatch(r"[0-9a-f]{16}", value):
+            return value
+    except OSError:
+        pass
+    value = secrets.token_hex(8)
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        key_file.write_text(value, encoding="utf-8")
+    except OSError:
+        pass
+    return value
+
+
+def lan_addresses(port: int) -> list:
+    out = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127.") and ip not in [a.split(":")[0] for a in out]:
+                out.append("%s:%d" % (ip, port))
+    except OSError:
+        pass
+    return out
+
+
+def music_dir_candidates() -> list:
+    """MD 同目录 + 资源目录下的所有 *.music 文件夹（换 MD 前的库也能被拉取）。"""
+    bases = []
+    for base in (MUSIC_BASE_DIR, RESOURCE_DIR):
+        if base not in bases:
+            bases.append(base)
+    folders = []
+    for base in bases:
+        try:
+            for entry in base.iterdir():
+                if entry.is_dir() and entry.name.endswith(".music") and entry not in folders:
+                    folders.append(entry)
+        except OSError:
+            pass
+    return folders
+
+
+def find_music_file(name: str):
+    if not _music_name_re().fullmatch(name):
+        return None
+    for folder in music_dir_candidates():
+        target = folder / name
+        if target.is_file():
+            return target
+    return None
+
+
+class MusicLanHandler(BaseHTTPRequestHandler):
+    """局域网只读音乐接口：list / file（Range），凭 X-Music-Key 配对码访问。"""
+
+    server_version = "LifeCalendarMusic/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args) -> None:  # noqa: N802
+        pass
+
+    def _json(self, status, payload, cors=False):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if cors:
+            self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") or "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _auth(self) -> bool:
+        import secrets as _secrets
+        remote = self.client_address[0] if self.client_address else ""
+        if remote in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            return True
+        key = (self.headers.get("X-Music-Key") or "").strip()
+        if key and _secrets.compare_digest(key, music_pair_key()):
+            return True
+        self._json(403, {"error": "配对码不正确或缺失"}, cors=True)
+        return False
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") or "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "X-Music-Key, Range")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._handle(True)
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._handle(False)
+
+    def _handle(self, head_only: bool) -> None:
+        import urllib.parse
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        if path not in ("/api/music/list", "/api/music/file", "/api/music/info"):
+            self._json(404, {"error": "not found"})
+            return
+        if path == "/api/music/info":
+            self._json(200, {"ok": True, "serve": True}, cors=True)
+            return
+        if not self._auth():
+            return
+        query = urllib.parse.parse_qs(parsed.query)
+        if path == "/api/music/list":
+            files = {}
+            for folder in music_dir_candidates():
+                try:
+                    for entry in folder.iterdir():
+                        if entry.is_file() and _music_name_re().fullmatch(entry.name):
+                            files[entry.name] = entry.stat().st_size
+                except OSError:
+                    pass
+            self._json(200, {"ok": True, "files": [
+                {"name": name, "size": size} for name, size in sorted(files.items())]}, cors=True)
+            return
+        name = (query.get("name") or [""])[0]
+        target = find_music_file(name)
+        if target is None:
+            self._json(404, {"error": "找不到音频文件"}, cors=True)
+            return
+        mime = Bridge.MUSIC_MIME.get(target.suffix.lower().lstrip("."), "application/octet-stream")
+        size = target.stat().st_size
+        start, end, status = 0, size - 1, 200
+        import re
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", (self.headers.get("Range") or "").strip())
+        if match and (match.group(1) or match.group(2)):
+            if match.group(1):
+                start = int(match.group(1))
+                end = min(int(match.group(2)), size - 1) if match.group(2) else size - 1
+            else:
+                start = max(0, size - int(match.group(2)))
+            if start >= size or start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "private, max-age=31536000, immutable")
+        self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") or "*")
+        self.send_header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length")
+        if status == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        self.end_headers()
+        if head_only:
+            return
+        try:
+            with open(target, "rb") as fh:
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def start_lan_music_server():
+    """独立端口只读音频；绑定失败不影响桌面壳。返回 server 或 None。"""
+    try:
+        server = LocalServer(("0.0.0.0", LAN_MUSIC_PORT), MusicLanHandler)
+    except OSError as exc:
+        log_line("局域网音乐端口 %d 不可用：%r" % (LAN_MUSIC_PORT, exc))
+        return None
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
 # ---------------- 内嵌静态服务（沿 serve.py 的实现） ----------------
 
 LOCAL_ORIGIN = "null"
@@ -240,6 +446,7 @@ class Bridge:
         if not path.lower().endswith((".md", ".markdown")):
             path += ".md"
         self.saved_path = path
+        self._sync_music_base()
         return result(name=Path(path).name, path=path)
 
     def op_open_file(self, args) -> str:
@@ -263,6 +470,7 @@ class Bridge:
         except UnicodeDecodeError:
             text = data.decode("utf-8", "replace")
         self.saved_path = path
+        self._sync_music_base()
         cfg = load_config()
         cfg["file"] = path
         save_config(cfg)
@@ -376,6 +584,126 @@ class Bridge:
             return result(False, error="写入失败：" + str(exc))
         return result()
 
+    # ---- 本地音乐库（<MD名>.music/，音频永不进 git） ----
+
+    MUSIC_EXTS = ("mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "webm")
+    MUSIC_MIME = {
+        "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac", "flac": "audio/flac",
+        "ogg": "audio/ogg", "opus": "audio/ogg", "wav": "audio/wav", "webm": "audio/webm",
+        "jpg": "image/jpeg", "png": "image/png", "webp": "image/webp",
+    }
+
+    def _music_base(self) -> Path:
+        """音乐文件夹的父目录：MD 所在目录；未连接文件时用资源目录。"""
+        return Path(self.saved_path).parent if self.saved_path else RESOURCE_DIR
+
+    def _sync_music_base(self) -> None:
+        """MD 换位置后，局域网音乐服务也跟着指向新目录。"""
+        global MUSIC_BASE_DIR
+        MUSIC_BASE_DIR = Path(self.saved_path).parent if self.saved_path else RESOURCE_DIR
+
+    def _music_check(self, args):
+        """返回 (目标路径, 错误)。目录固定为 <MD名>.music，文件名必须是 哈希.ext。"""
+        import re
+        dir_name = args.get("dir")
+        expected = (Path(self.saved_path).stem if self.saved_path else "人生日历") + ".music"
+        if (not isinstance(dir_name, str) or dir_name != expected
+                or "/" in dir_name or "\\" in dir_name or ".." in dir_name):
+            return None, "音乐目录名不合法"
+        name = args.get("name")
+        if not isinstance(name, str) or not re.fullmatch(
+                r"[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)", name):
+            return None, "音乐文件名不合法"
+        return self._music_base() / dir_name / name, ""
+
+    def op_save_music(self, args) -> str:
+        """写入音频/封面字节：无体积上限，只受磁盘约束。"""
+        import base64
+        target, error = self._music_check(args)
+        if error:
+            return result(False, error=error)
+        data_url = args.get("dataUrl")
+        if not isinstance(data_url, str) or ";base64," not in data_url:
+            return result(False, error="音频数据格式不正确")
+        try:
+            data = base64.b64decode(data_url.split(";base64,", 1)[1], validate=True)
+        except ValueError:
+            return result(False, error="音频数据不是合法的 base64")
+        if not data:
+            return result(False, error="音频数据为空")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_file() and target.stat().st_size == len(data):
+                return result()
+        except OSError as exc:
+            return result(False, error="写入失败：" + str(exc))
+        tmp = str(target) + ".tmp"
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, target)
+        except OSError as exc:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return result(False, error="写入失败（磁盘空间不足？）：" + str(exc))
+        return result()
+
+    def op_read_music(self, args) -> str:
+        target, error = self._music_check(args)
+        if error:
+            return result(False, error=error)
+        mime = self.MUSIC_MIME.get(target.suffix.lower().lstrip("."))
+        if not mime:
+            return result(False, error="不支持的文件类型")
+        if not target.is_file():
+            return result(False, error="找不到音频文件")
+        import base64
+        try:
+            data = target.read_bytes()
+        except OSError as exc:
+            return result(False, error="读取失败：" + str(exc))
+        return result(dataUrl="data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii")))
+
+    def op_list_music(self, args) -> str:
+        import re
+        dir_name = args.get("dir") or ""
+        if not isinstance(dir_name, str) or not re.fullmatch(r"[^\\/]{1,80}\.music", dir_name):
+            return result(False, error="音乐目录名不合法")
+        folder = self._music_base() / dir_name
+        files = []
+        if folder.is_dir():
+            for entry in sorted(folder.iterdir()):
+                if entry.is_file() and re.fullmatch(
+                        r"[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)", entry.name):
+                    files.append({"name": entry.name, "size": entry.stat().st_size})
+        return result(files=files, path=str(folder))
+
+    def op_delete_music(self, args) -> str:
+        import re
+        dir_name = args.get("dir") or ""
+        names = args.get("names")
+        if not isinstance(dir_name, str) or not re.fullmatch(r"[^\\/]{1,80}\.music", dir_name):
+            return result(False, error="音乐目录名不合法")
+        if not isinstance(names, list) or not names or len(names) > 5000:
+            return result(False, error="删除清单不合法")
+        removed = 0
+        for name in names:
+            if not isinstance(name, str) or not re.fullmatch(
+                    r"[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)", name):
+                continue
+            try:
+                (self._music_base() / dir_name / name).unlink()
+                removed += 1
+            except OSError:
+                pass
+        return result(removed=removed)
+
+    def op_music_info(self, args) -> str:
+        return result(serve=True, key=music_pair_key(), lan=lan_addresses(LAN_MUSIC_PORT),
+                      lanPort=LAN_MUSIC_PORT, dir=str(self._music_base()))
+
     def _release_url(self, relative_or_url: str) -> str:
         if relative_or_url.startswith("http"):
             return urllib.parse.quote(relative_or_url, safe=":/?#[]@!$&'()*+,;=%")
@@ -393,6 +721,7 @@ class Bridge:
         if len(data) > 20 * 1024 * 1024:
             return result(none=True)
         self.saved_path = path
+        self._sync_music_base()
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
@@ -1291,6 +1620,13 @@ def main() -> int:
                          args=([p for p in args.cleanup if p],), daemon=True).start()
     threading.Thread(target=cleanup_update_leftovers, daemon=True).start()
 
+    # 局域网音乐互取：MD 目录来自上次保存位置；只读音频，配对码鉴权。
+    global MUSIC_BASE_DIR
+    saved_file = load_config().get("file") or ""
+    if saved_file and Path(saved_file).is_file():
+        MUSIC_BASE_DIR = Path(saved_file).parent
+    lan_music_server = start_lan_music_server()
+
     try:
         server, url = start_server(args.port)
     except Exception as exc:  # noqa: BLE001
@@ -1316,6 +1652,11 @@ def main() -> int:
             server.shutdown()
         except Exception:  # noqa: BLE001
             pass
+        if lan_music_server is not None:
+            try:
+                lan_music_server.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 if __name__ == "__main__":

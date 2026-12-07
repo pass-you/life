@@ -584,6 +584,8 @@
     years: {},
     library: { wish: [], watched: [] },
     musicLibrary: { wish: [], listened: [] },
+    // 本地音乐库：元数据随 MD 走，音频本体存各设备 <MD名>.music/ 文件夹（永不进 git）。
+    localMusic: [],
     // 计划：全局列表（时间段可跨月/跨年），每项 { text, start, end, progress, children }
     plans: [],
     // 未识别的二级章节（未来功能 / 新版数据）：原样保留并写回，绝不能在导入时丢弃。
@@ -1433,7 +1435,11 @@
     maxTimer: 0,
     inflight: false,
     queued: false,
-    retryDelay: 0
+    retryDelay: 0,
+    offlineNoticeAt: 0,
+    conflictSeenSha: null,
+    conflictSha: null,
+    lastPullAt: 0
   };
 
   const supportsFsa = typeof window.showOpenFilePicker === 'function' &&
@@ -1600,8 +1606,11 @@
   function updateStatusToast() {
     // 离线是常态不是异常：不常驻提示条（首次转离线时一次性通知），
     // 状态留在「设置 · 云端同步」，网络恢复后自动补同步。
-    const cloudAlert = !!CLOUD.cfg && (CLOUD.status === 'conflict' || CLOUD.status === 'auth' ||
-      CLOUD.status === 'error');
+    const cloudAlert = !!CLOUD.cfg && (
+      (CLOUD.status === 'conflict' && CLOUD.conflictSeenSha !== CLOUD.conflictSha) ||
+      CLOUD.status === 'auth' ||
+      // 可重试的临时失败（5xx/未知错误）不当异常横幅：静默退避，状态收进设置。
+      (CLOUD.status === 'error' && !CLOUD.retryDelay));
     const fileAlert = !!noticeText || syncState === 'error' ||
       (!fileHandle && !bridgeFile() && dirty);
     fileStatus.hidden = !fileAlert;
@@ -1820,15 +1829,16 @@
   }
 
   function markCloudFailure(res) {
-    const wasOffline = CLOUD.status === 'offline';
     CLOUD.lastError = LifeGithubSync.describe(res);
     if (res.auth) CLOUD.status = 'auth';
     else if (res.offline || res.rateLimit) CLOUD.status = 'offline';
     else CLOUD.status = 'error';
-    // 首次转离线只通知一次（非错误、几秒后自动收起）；持续离线期间的
-    // 重试失败不再反复弹条，恢复联网由 online 事件自动补同步。
-    if (CLOUD.status === 'offline' && !wasOffline) {
-      setNotice('当前离线 · 更改已保存在本地，联网后自动同步', false);
+    // 离线/弱网是常态不是异常：只在「长时间未提示过」时通知一次（最多每 10 分钟一次），
+    // 弱网下成功→失败反复翻转不再连环弹条；状态收进「设置 · 云端同步」，
+    // 网络恢复由 online 事件与退避重试自动补同步。
+    if (CLOUD.status === 'offline' && Date.now() - CLOUD.offlineNoticeAt > 600000) {
+      CLOUD.offlineNoticeAt = Date.now();
+      setNotice('云端暂不可达 · 更改已保存在本地，网络恢复后自动同步', false);
     }
     refreshCloudStatus();
   }
@@ -1886,7 +1896,7 @@
       CLOUD.inflight = false;
       if (!remote.ok) {
         markCloudFailure(remote);
-        if (remote.offline || remote.rateLimit) retryCloudPush();
+        if (!remote.auth && !remote.forbidden && !remote.notFound) retryCloudPush();
         return;
       }
       if (remote.exists && cloudTextHasContent(remote.text)) {
@@ -1914,6 +1924,7 @@
       CLOUD.lastSync = Date.now();
       CLOUD.lastError = '';
       CLOUD.retryDelay = 0;
+      CLOUD.conflictSha = null;
       LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: digest });
       refreshCloudStatus();
       pushCloudAssets(text);
@@ -1942,7 +1953,8 @@
       }
     } else {
       markCloudFailure(res);
-      if (res.offline || res.rateLimit) retryCloudPush();
+      // 未知错误（非鉴权/权限/不存在）同样静默退避，避免弱网下永久挂着错误横幅。
+      if (!res.auth && !res.forbidden && !res.notFound) retryCloudPush();
     }
 
     if (CLOUD.queued) {
@@ -2033,6 +2045,7 @@
     CLOUD.lastSync = Date.now();
     CLOUD.lastError = '';
     CLOUD.retryDelay = 0;
+    CLOUD.conflictSha = null;
     LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: CLOUD.knownDigest });
     currentKey = '';
     dirty = false;
@@ -2055,11 +2068,14 @@
       if (manual) openCloudPanel();
       return;
     }
-    // 后台拉取在断网时直接记离线，不发请求；手动重试仍实测网络。
-    if (!manual && navigator.onLine === false) {
-      markCloudFailure({ offline: true, error: '网络不可用' });
+    // 后台拉取在断网/离线态直接跳过，不发请求；手动重试仍实测网络。
+    if (!manual && (navigator.onLine === false || CLOUD.status === 'offline')) {
+      if (navigator.onLine === false) markCloudFailure({ offline: true, error: '网络不可用' });
       return;
     }
+    // 前后台切换/弱网重试可能高频触发：后台拉取节流，60 秒内最多一次。
+    if (!manual && Date.now() - CLOUD.lastPullAt < 60000) return;
+    CLOUD.lastPullAt = Date.now();
     if (CLOUD.inflight) {
       if (manual) setNotice('同步正在进行，请稍候', false);
       return;
@@ -2145,7 +2161,7 @@
       CLOUD.status = 'conflict';
       CLOUD.lastError = '拉取期间本地有新的改动';
       refreshCloudStatus();
-      openCloudConflict(res.text, res.sha);
+      openCloudConflict(res.text, res.sha, manual);
       return;
     }
 
@@ -2158,7 +2174,7 @@
     CLOUD.status = 'conflict';
     CLOUD.lastError = '本地和云端都有改动';
     refreshCloudStatus();
-    openCloudConflict(res.text, res.sha);
+    openCloudConflict(res.text, res.sha, manual);
   }
 
   async function restoreCloudSync() {
@@ -2188,9 +2204,13 @@
     }
   }
 
-  function openCloudConflict(remoteText, remoteSha) {
+  function openCloudConflict(remoteText, remoteSha, force) {
     if (document.querySelector('.cloud-conflict')) return;
     if (!CLOUD.cfg) return;
+    CLOUD.conflictSha = remoteSha || null;
+    // 同一云端版本的冲突只自动弹一次：用户关闭后不再反复弹，
+    // 状态保留在「设置 · 云端同步」，点状态行或云端出现新版本时才重新打开。
+    if (!force && remoteSha && CLOUD.conflictSeenSha === remoteSha) return;
 
     const localText = buildMarkdown();
     const localStats = summarizeMarkdown(localText);
@@ -2233,10 +2253,9 @@
     function close() {
       closeCloudModal(overlay);
       document.removeEventListener('keydown', onKey);
-      if (CLOUD.status === 'conflict') {
-        CLOUD.status = 'idle';
-        refreshCloudStatus();
-      }
+      // 记住已看过的云端版本：同一版本不再自动重弹，冲突状态本身保留。
+      CLOUD.conflictSeenSha = remoteSha || null;
+      refreshCloudStatus();
     }
 
     overlay.querySelector('.expense-close').addEventListener('click', close);
@@ -2252,6 +2271,7 @@
       closeCloudModal(overlay);
       document.removeEventListener('keydown', onKey);
       CLOUD.sha = remoteSha || null;
+      CLOUD.conflictSeenSha = remoteSha || null;
       CLOUD.status = 'idle';
       CLOUD.knownDigest = '';
       refreshCloudStatus();
@@ -2630,6 +2650,8 @@
 
   function flushCloudOnHide() {
     if (!CLOUD.cfg) return;
+    // 离线或退避中不强推：弱网下每次切后台都发请求只会堆积悬挂连接。
+    if (navigator.onLine === false || CLOUD.retryDelay) return;
     if (CLOUD.timer || CLOUD.maxTimer) {
       clearTimeout(CLOUD.timer);
       CLOUD.timer = 0;
@@ -2688,6 +2710,11 @@
     state.library = parsed.library || { wish: [], watched: [] };
     // 音乐清单同理：想听 / 听过随文件恢复，下一次写入不会覆盖文件里的收藏。
     state.musicLibrary = parsed.musicLibrary || { wish: [], listened: [] };
+    // 本地音乐库同理随文件恢复；播放队列里已被移除的歌同步剔除。
+    state.localMusic = parsed.localMusic || [];
+    if (window.MusicLocal) {
+      MusicLocal.pruneQueue(new Set(state.localMusic.map(function (item) { return item.hash; })));
+    }
     // 计划随文件走：导入即恢复总计划与阶段子计划（含时间与完成度）。
     state.plans = parsed.plans || [];
     // 未识别章节同样随文件走：读回即保留，写回不丢。
@@ -9071,7 +9098,8 @@
 
   const {
     sameTrack, mergeTrack, uniqueTracks, normalizeTrackItem,
-    parseMusicLine, musicRecordLine, trackKeyOf, durationText
+    parseMusicLine, musicRecordLine, trackKeyOf, durationText,
+    normalizeLocalItem, parseLocalLine, localRecordLine, localFileName
   } = window.MusicRecord;
 
   function musicList(kind) {
@@ -9080,6 +9108,26 @@
     }
     if (!Array.isArray(state.musicLibrary[kind])) state.musicLibrary[kind] = [];
     return state.musicLibrary[kind];
+  }
+
+  function localMusicList() {
+    if (!Array.isArray(state.localMusic)) state.localMusic = [];
+    return state.localMusic;
+  }
+
+  // 本地音乐库的存储/播放引擎按环境接线：原生桥 → FSA 目录句柄 → 本机服务 → OPFS。
+  if (window.MusicLocal) {
+    MusicLocal.configure({
+      dir: function () {
+        return (fileName || '人生日历.md').replace(/\.(md|markdown)$/i, '') + '.music';
+      },
+      bridge: bridgeFile,
+      call: function (method, args) {
+        return bridgeCallChecked(function () { return LifeBridgeClient.call(method, args); });
+      },
+      hash: sha256Hex,
+      fsDir: ensureAssetsDirHandle
+    });
   }
 
   function findSameTrack(item) {
@@ -9831,6 +9879,11 @@
       '<button type="button" class="collection-entry" data-lib="listened" aria-pressed="false" ' +
       'aria-label="听过的音乐"><span class="collection-text">听过的音乐</span>' +
       '<span class="collection-short">听过</span> <b data-lib-count="listened">0</b></button>' +
+      '<button type="button" class="collection-entry" data-lib="local" aria-pressed="false" ' +
+      'aria-label="本地音乐"><span class="collection-text">本地音乐</span>' +
+      '<span class="collection-short">本地</span> <b data-lib-count="local">0</b></button>' +
+      '<button type="button" class="collection-entry player-entry" data-player-open hidden ' +
+      'aria-label="打开正在播放">♪ 播放中</button>' +
       '<button type="button" class="expense-close movie-close" aria-label="关闭音乐">×</button>' +
       '</div></div>' +
       '<div class="movie-scroll" id="music-scroll">' +
@@ -9897,6 +9950,7 @@
 
     function renderLibraryButtons() {
       const counts = musicCounts();
+      counts.local = localMusicList().length;
       Array.prototype.forEach.call(overlay.querySelectorAll('[data-lib]'), function (button) {
         const kind = button.dataset.lib;
         const count = counts[kind] || 0;
@@ -9906,6 +9960,10 @@
         const badge = button.querySelector('[data-lib-count]');
         if (badge) badge.textContent = String(count);
       });
+      const playerEntry = overlay.querySelector('[data-player-open]');
+      if (playerEntry) {
+        playerEntry.hidden = !(window.MusicLocal && MusicLocal.currentItem());
+      }
     }
 
     function updateSourceNote() {
@@ -9995,8 +10053,26 @@
       });
     }
 
+    function localViewOptions() {
+      return {
+        items: localMusicList(),
+        query: filters.query,
+        sort: filters.sort,
+        onChanged: function () {
+          markDirty();
+          renderLibraryButtons();
+          refreshMusicEntry();
+          if (libraryKind === 'local') renderLibraryView();
+        }
+      };
+    }
+
     function renderLibraryView() {
       if (!libraryKind) return;
+      if (libraryKind === 'local') {
+        if (window.MusicPlayerUI) MusicPlayerUI.renderLocalView(libraryEl, localViewOptions());
+        return;
+      }
       if (dedupeMusic()) {
         markDirty();
         renderLibraryButtons();
@@ -10035,6 +10111,9 @@
       countEl.hidden = true;
       renderLibraryButtons();
       applySortOptions();
+      // 本地库只用搜索/排序：流派等地区筛选是在线曲库的口径。
+      const filtersBox = overlay.querySelector('.movie-filters');
+      if (filtersBox) filtersBox.hidden = kind === 'local';
       renderLibraryView();
       scrollEl.scrollTop = 0;
     }
@@ -10045,6 +10124,8 @@
       findEl.hidden = false;
       renderLibraryButtons();
       applySortOptions();
+      const filtersBox = overlay.querySelector('.movie-filters');
+      if (filtersBox) filtersBox.hidden = false;
       countEl.hidden = false;
       if (!feed.items.length && !feed.loading) resetFeed(takeMusicStart());
       scrollEl.scrollTop = 0;
@@ -10371,7 +10452,13 @@
       stopMusicAudio();
       if (observer) observer.disconnect();
       overlay.remove();
-      document.body.classList.remove('modal-open');
+      if (window.MusicPlayerUI && MusicPlayerUI.isPlayerOpen()) {
+        // 播放页还开着：音乐继续播，body 滚动锁交给播放页管理。
+      } else {
+        document.body.classList.remove('modal-open');
+      }
+      if (playerUiUnsub) playerUiUnsub();
+      if (window.MusicPlayerUI) MusicPlayerUI.mountMiniBar();
       document.removeEventListener('keydown', onKey);
       window.removeEventListener('hashchange', close);
       musicLibraryRefresh = null;
@@ -10382,6 +10469,10 @@
 
     function onKey(event) {
       if (event.key !== 'Escape') return;
+      // 播放页 / 同步面板 / 灯箱在上层时，Esc 先交给它们。
+      if (document.querySelector('.player-overlay') ||
+          document.querySelector('.local-sync-overlay') ||
+          document.querySelector('.img-lightbox')) return;
       event.preventDefault();
       if (!detail.hidden) {
         closeDetail();
@@ -10395,6 +10486,24 @@
     });
     closeButton.addEventListener('click', close);
     moreButton.addEventListener('click', loadMore);
+
+    const playerEntryButton = overlay.querySelector('[data-player-open]');
+    if (playerEntryButton) {
+      playerEntryButton.addEventListener('click', function () {
+        if (!window.MusicPlayerUI || !window.MusicLocal) return;
+        const p = MusicLocal.player;
+        if (p.queue.length) MusicPlayerUI.openPlayer(p.queue, Math.max(0, p.index));
+      });
+    }
+    // 迷你条在音乐页打开时让位给头部「♪ 播放中」入口，关闭后恢复。
+    const miniBarEl = document.querySelector('.player-mini');
+    if (miniBarEl) miniBarEl.hidden = true;
+    let playerUiUnsub = null;
+    if (window.MusicLocal) {
+      playerUiUnsub = MusicLocal.onChange(function () {
+        if (overlay.isConnected) renderLibraryButtons();
+      });
+    }
 
     let preloadTimer = 0;
     function schedulePreload(target) {
@@ -10635,7 +10744,7 @@
       '',
       '> 此文件由「人生日历」生成，可直接导入网站恢复记录。',
       '',
-      '- 格式版本：16',
+      '- 格式版本：17',
       '- 导出时间：' + nowStamp(),
       '- 主题色：' + state.color
     ];
@@ -10693,6 +10802,15 @@
       });
       parts.push('');
     });
+
+    // 本地音乐：元数据全进 MD（每首一行），音频本体永不进 git。
+    if (localMusicList().length) {
+      parts.push('## 本地音乐', '');
+      localMusicList().forEach(function (item) {
+        parts.push(localRecordLine(item));
+      });
+      parts.push('');
+    }
 
     // 计划（总计划 + 阶段子计划）：独立章节，时间段可跨月/跨年。
     if (state.plans && state.plans.length && window.PlanRecord) {
@@ -10772,6 +10890,8 @@
     state.library = { wish: [], watched: [] };
     const previousMusic = state.musicLibrary;
     state.musicLibrary = { wish: [], listened: [] };
+    const previousLocalMusic = state.localMusic;
+    state.localMusic = [];
     let color = null;
     let birthday = null;
     let birthdayType = null;
@@ -10786,6 +10906,7 @@
     let inHeader = true;
     let movieSection = null;
     let musicSection = null;
+    let localSection = false;
     let planLines = null; // 「## 计划」章节的原始行，章节结束后统一解析
     let parsedPlans = [];
     // 未识别章节原样保留：旧版逻辑丢弃「## 计划」正是数据丢失的根因，
@@ -10917,10 +11038,20 @@
             if (item) addMusic(musicSection, item);
             return;
           }
+          if (localSection && /^\s*-/.test(line)) {
+            const item = parseLocalLine(line, '');
+            if (item && !state.localMusic.some(function (kept) { return kept.hash === item.hash; })) {
+              state.localMusic.push(item);
+            }
+            return;
+          }
           if (target) target.lines.push(line);
           return;
         }
       }
+
+      // 任意结构标题都结束本地音乐章节（章节自己的标题在下方重新置位）。
+      if (localSection && /^#{1,6}\s/.test(line)) localSection = false;
 
       // 「## 计划」章节结束：任意其他二级/三级结构标题都终止收集。
       if (planLines) {
@@ -10988,7 +11119,7 @@
       }
 
       // 其他未识别的二级标题：进入原样保留模式（含子标题与正文）。
-      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|想听的音乐|听过的音乐|年度\s*[·・])/.test(line)) {
+      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|想听的音乐|听过的音乐|本地音乐|年度\s*[·・])/.test(line)) {
         flush();
         endOther();
         recognized = true;
@@ -11025,6 +11156,19 @@
         day = null;
         movieSection = null;
         musicSection = match[1] === '想听的音乐' ? 'wish' : 'listened';
+        return;
+      }
+
+      if (/^##\s*本地音乐\s*$/.test(line)) {
+        flush();
+        endOther();
+        recognized = true;
+        year = null;
+        month = null;
+        day = null;
+        movieSection = null;
+        musicSection = null;
+        localSection = true;
         return;
       }
 
@@ -11216,6 +11360,8 @@
     dedupeMusic();
     const musicLibrary = state.musicLibrary;
     state.musicLibrary = previousMusic;
+    const localMusic = state.localMusic;
+    state.localMusic = previousLocalMusic;
 
     if (!recognized) {
       throw new Error('未识别到日历数据：请选择由本站导出的 MD 文件。');
@@ -11231,6 +11377,7 @@
       warnings: warnings,
       library: library,
       musicLibrary: musicLibrary,
+      localMusic: localMusic,
       plans: parsedPlans,
       passthrough: passthrough
     };
@@ -11566,6 +11713,15 @@
    * 当前弹窗 → 日 → 月 → 年 → 年份选择。全部复用现有按钮的关闭逻辑，
    * 编辑器落盘、清单刷新等副作用与点关闭按钮完全一致。 */
   window.__lifeBack = function () {
+    const syncPanel = document.querySelector('.local-sync-overlay');
+    if (syncPanel) {
+      const syncClose = syncPanel.querySelector('[data-sync-close]');
+      if (syncClose) { syncClose.click(); return true; }
+    }
+    if (window.MusicPlayerUI && MusicPlayerUI.isPlayerOpen()) {
+      MusicPlayerUI.closePlayer();
+      return true;
+    }
     const lightbox = document.querySelector('.img-lightbox');
     if (lightbox) {
       const zoomClose = lightbox.querySelector('.img-lightbox-close');
@@ -11679,7 +11835,11 @@
   });
   cloudStatus.addEventListener('click', function () {
     if (CLOUD.status === 'conflict') {
-      if (!document.querySelector('.cloud-conflict')) pullCloud(true);
+      // 用户主动点开：解除「同版本只弹一次」的记忆，重新打开处理界面。
+      if (!document.querySelector('.cloud-conflict')) {
+        CLOUD.conflictSeenSha = null;
+        pullCloud(true);
+      }
     } else if (CLOUD.status === 'auth') {
       openCloudPanel();
     } else if (CLOUD.status === 'offline' || CLOUD.status === 'error') {
@@ -11701,6 +11861,7 @@
     clearTimeout(CLOUD.timer);
     CLOUD.timer = 0;
     if (CLOUD.status === 'offline') CLOUD.status = 'idle';
+    CLOUD.lastPullAt = 0; // 网络恢复是明确变化，绕过节流立即补拉取。
     pullCloud(false);
   });
   window.addEventListener('offline', function () {
@@ -11708,6 +11869,7 @@
     markCloudFailure({ offline: true, error: '网络已断开' });
   });
   render();
+  if (window.MusicPlayerUI) MusicPlayerUI.mountMiniBar();
   openMovieFromQuery();
   LifeBridgeClient.detect().then(function () {
     if (bridgeReady()) {

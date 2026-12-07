@@ -31,6 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import secrets
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -50,6 +51,49 @@ ASSET_NAME_RE = re.compile(r"^[0-9a-f]{16}\.(?:png|jpe?g|gif|webp|bmp|svg|avif|i
 ASSET_DIR_RE = re.compile(r"^[^\\/]{1,80}\.assets$")
 ASSET_MAX_BYTES = 8 * 1024 * 1024
 DATA_URI_RE = re.compile(r"^data:image/[a-z0-9.+-]+;base64,", re.I)
+
+# ---- 本地音乐库（<MD名>.music/ 文件夹，音频永不进 git） ----
+MUSIC_MIME = {
+    ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac",
+    ".flac": "audio/flac", ".ogg": "audio/ogg", ".opus": "audio/ogg",
+    ".wav": "audio/wav", ".webm": "audio/webm",
+    ".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+}
+MUSIC_NAME_RE = re.compile(
+    r"^[0-9a-f]{16}\.(?:mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)$")
+MUSIC_DIR_RE = re.compile(r"^[^\\/]{1,80}\.music$")
+LAN_PORT_DEFAULT = 8766
+MUSIC_KEY_FILE = BASE_DIR / ".run" / "music-key"
+
+
+def music_key() -> str:
+    """局域网互取配对码：生成一次持久保存，三端凭它互相拉取音频。"""
+    try:
+        value = MUSIC_KEY_FILE.read_text(encoding="utf-8").strip()
+        if re.fullmatch(r"[0-9a-f]{16}", value):
+            return value
+    except OSError:
+        pass
+    value = secrets.token_hex(8)
+    try:
+        MUSIC_KEY_FILE.parent.mkdir(exist_ok=True)
+        MUSIC_KEY_FILE.write_text(value, encoding="utf-8")
+    except OSError:
+        pass
+    return value
+
+
+def lan_addresses(port: int) -> list[str]:
+    """本机局域网地址（供配对面板展示）。"""
+    out = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127.") and ip not in [a.split(":")[0] for a in out]:
+                out.append("%s:%d" % (ip, port))
+    except OSError:
+        pass
+    return out
 
 
 def health_url(host: str, port: int) -> str:
@@ -110,8 +154,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:  # noqa: N802
         self.handle_request(head_only=True)
 
+    # 局域网实例只服务音乐接口：静态文件 / 日记 / 图片绝不暴露给局域网。
+    lan_only = False
+
     def handle_request(self, head_only: bool) -> None:
         path = self.path.split("?", 1)[0]
+        if self.lan_only and not path.startswith("/api/music/"):
+            self.send_json(404, {"error": "not found"}, head_only)
+            return
         if path == "/api/stop":
             # 「停止人生日历.vbs」请求的就是这个短路径（无 Origin 头的本机脚本）。
             self.handle_stop(head_only)
@@ -122,6 +172,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/asset":
             self.send_json(405, {"error": "只支持 POST 写入附件"})
             return
+        if path.startswith("/api/music/"):
+            self.handle_music_get(path, head_only)
+            return
         try:
             self.handle_static(path, head_only)
         except BrokenPipeError:
@@ -129,10 +182,254 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
-        if path != "/api/asset":
+        if self.lan_only:
+            # 局域网只读：写入 / 删除只允许本机页面。
+            if path.startswith("/api/music/"):
+                self.send_json(403, {"error": "局域网只允许读取音频"})
+            else:
+                self.send_json(404, {"error": "not found"})
+            return
+        if path == "/api/asset":
+            self.handle_asset_write()
+            return
+        if path == "/api/music/write":
+            self.handle_music_write()
+            return
+        if path == "/api/music/delete":
+            self.handle_music_delete()
+            return
+        self.send_json(404, {"error": "not found"})
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        # 局域网互取：对端页面（另一台机器的 127.0.0.1 源）跨域读音频，预检放行。
+        path = self.path.split("?", 1)[0]
+        if not path.startswith("/api/music/"):
             self.send_json(404, {"error": "not found"})
             return
-        self.handle_asset_write()
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") or "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Music-Key, Range")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    # ---------- 本地音乐库 ----------
+
+    def music_cors(self) -> dict[str, str]:
+        origin = (self.headers.get("Origin") or "").strip()
+        headers = {"Access-Control-Allow-Origin": origin or "*",
+                   "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length"}
+        if origin:
+            headers["Vary"] = "Origin"
+        return headers
+
+    def music_auth(self, head_only: bool) -> bool:
+        """主站端口：本机页面直通；局域网实例：一律凭配对码（防本机恶意网页绕过）。"""
+        remote = self.client_address[0] if self.client_address else ""
+        if not self.lan_only and remote in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and not LOCAL_ORIGIN.match(origin):
+                self.send_json(403, {"error": "只允许本机页面访问音乐库"}, head_only)
+                return False
+            return True
+        key = (self.headers.get("X-Music-Key") or "").strip()
+        if key and secrets.compare_digest(key, music_key()):
+            return True
+        self.send_json(403, {"error": "配对码不正确或缺失"}, head_only)
+        return False
+
+    def music_target(self) -> tuple[Path | None, str]:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        directory = (query.get("dir") or [""])[0]
+        name = (query.get("name") or [""])[0]
+        if not MUSIC_DIR_RE.match(directory) or ".." in directory:
+            return None, "音乐目录名不合法"
+        if name and not MUSIC_NAME_RE.match(name):
+            return None, "音乐文件名不合法"
+        return BASE_DIR / directory / name if name else BASE_DIR / directory, ""
+
+    def handle_music_get(self, path: str, head_only: bool) -> None:
+        if path == "/api/music/info":
+            # 本机页面拿配对码与局域网地址；远端只能确认服务在线。
+            remote = self.client_address[0] if self.client_address else ""
+            local = remote in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+            if local:
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin and not LOCAL_ORIGIN.match(origin):
+                    self.send_json(403, {"error": "只允许本机页面读取配对信息"}, head_only)
+                    return
+            payload = {"ok": True, "serve": True}
+            if local:
+                payload["key"] = music_key()
+                payload["lan"] = lan_addresses(LAN_PORT_DEFAULT)
+                payload["lanPort"] = LAN_PORT_DEFAULT
+            self.send_json(200, payload, head_only)
+            return
+        if path == "/api/music/list":
+            if not self.music_auth(head_only):
+                return
+            folder, error = self.music_target()
+            if error:
+                self.send_json(400, {"error": error}, head_only)
+                return
+            files = []
+            if folder.is_dir():
+                for entry in sorted(folder.iterdir()):
+                    if entry.is_file() and MUSIC_NAME_RE.match(entry.name):
+                        files.append({"name": entry.name, "size": entry.stat().st_size})
+            body = json.dumps({"ok": True, "files": files}, ensure_ascii=False).encode("utf-8")
+            self.send_bytes(200, body, "application/json; charset=utf-8", "no-store",
+                            head_only, compress=True, extra=self.music_cors())
+            return
+        if path == "/api/music/file":
+            if not self.music_auth(head_only):
+                return
+            target, error = self.music_target()
+            if error or target is None or not target.name:
+                self.send_json(400, {"error": error or "缺少文件名"}, head_only)
+                return
+            self.serve_music_file(target, head_only)
+            return
+        self.send_json(404, {"error": "not found"}, head_only)
+
+    def serve_music_file(self, target: Path, head_only: bool) -> None:
+        """流式读音频：支持 Range（拖动进度条秒响应），内容哈希命名可长缓存。"""
+        mime = MUSIC_MIME.get(target.suffix.lower())
+        if not mime:
+            self.send_json(400, {"error": "不支持的文件类型"}, head_only)
+            return
+        try:
+            size = target.stat().st_size
+            if not target.is_file():
+                raise OSError("missing")
+        except OSError:
+            self.send_json(404, {"error": "找不到音频文件"}, head_only)
+            return
+        cors = self.music_cors()
+        range_header = (self.headers.get("Range") or "").strip()
+        start, end = 0, size - 1
+        status = 200
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header)
+        if match and (match.group(1) or match.group(2)):
+            if match.group(1):
+                start = int(match.group(1))
+                end = min(int(match.group(2)), size - 1) if match.group(2) else size - 1
+            else:  # bytes=-N 尾部 N 字节
+                start = max(0, size - int(match.group(2)))
+            if start >= size or start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "private, max-age=31536000, immutable")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if status == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        for name, value in cors.items():
+            self.send_header(name, value)
+        self.end_headers()
+        if head_only:
+            return
+        try:
+            with open(target, "rb") as fh:
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def handle_music_write(self) -> None:
+        """原始字节写音频/封面（无 8MB 上限，只受磁盘约束）。仅本机页面。"""
+        if not self.local_only("写入音频"):
+            return
+        target, error = self.music_target()
+        if error or target is None or not target.name:
+            self.send_json(400, {"error": error or "缺少文件名"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            self.send_json(400, {"error": "音频数据为空"})
+            return
+        mime = MUSIC_MIME.get(target.suffix.lower())
+        if not mime:
+            self.send_json(400, {"error": "不支持的文件类型"})
+            return
+        folder = target.parent
+        try:
+            if target.is_file() and target.stat().st_size == length:
+                # 内容哈希命名：同名同长度即同内容，收掉请求体后幂等返回。
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                self.send_json(200, {"ok": True, "existing": True})
+                return
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp = folder / (target.name + ".tmp-%d" % int(time.time() * 1000))
+            with open(tmp, "wb") as fh:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    remaining -= len(chunk)
+            if remaining > 0:
+                tmp.unlink(missing_ok=True)
+                self.send_json(400, {"error": "音频数据不完整"})
+                return
+            os.replace(tmp, target)
+        except OSError as exc:
+            self.send_json(500, {"error": "写入失败（磁盘空间不足？）：" + str(exc)})
+            return
+        self.send_json(200, {"ok": True})
+
+    def handle_music_delete(self) -> None:
+        if not self.local_only("删除音频"):
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        except (ValueError, UnicodeDecodeError):
+            self.send_json(400, {"error": "请求格式不正确"})
+            return
+        directory = str(payload.get("dir") or "")
+        names = payload.get("names")
+        if not MUSIC_DIR_RE.match(directory) or ".." in directory:
+            self.send_json(400, {"error": "音乐目录名不合法"})
+            return
+        if not isinstance(names, list) or not names or len(names) > 5000:
+            self.send_json(400, {"error": "删除清单不合法"})
+            return
+        removed = 0
+        for name in names:
+            if not isinstance(name, str) or not MUSIC_NAME_RE.match(name):
+                continue
+            target = BASE_DIR / directory / name
+            try:
+                target.unlink()
+                removed += 1
+            except OSError:
+                pass
+        self.send_json(200, {"ok": True, "removed": removed})
 
     def local_only(self, what: str) -> bool:
         """图片/附件接口只认本机回环客户端 + 本机页面 Origin。"""
@@ -318,6 +615,13 @@ class LocalServer(ThreadingHTTPServer):
         super().server_bind()
 
 
+class LanHandler(Handler):
+    """局域网互取入口：只放行 /api/music/* 的读取，配对码鉴权在 music_auth。"""
+
+    lan_only = True
+    server_version = "LifeCalendarMusic/1.0"
+
+
 SERVER: ThreadingHTTPServer | None = None
 LOG_DIR = BASE_DIR / ".run"
 
@@ -352,11 +656,13 @@ def open_browser(address: str) -> None:
 
 def main() -> int:
     setup_stdio()
-    global SERVER
+    global SERVER, LAN_PORT_DEFAULT
     parser = argparse.ArgumentParser(description="人生日历本地服务：托管静态站点")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址，默认 127.0.0.1")
     parser.add_argument("--port", type=int, default=8765, help="端口，默认 8765")
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+    parser.add_argument("--no-lan", action="store_true", help="不启动局域网音乐互取服务")
+    parser.add_argument("--lan-port", type=int, default=LAN_PORT_DEFAULT, help="局域网音乐端口，默认 8766")
     args = parser.parse_args()
 
     address = "http://%s:%d/" % ("127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host, args.port)
@@ -374,6 +680,17 @@ def main() -> int:
         return 1
     server.daemon_threads = True
     SERVER = server
+    # 局域网互取服务：独立端口只读音频，配对码鉴权；绑定失败不影响主站。
+    lan_server = None
+    if not args.no_lan and args.host in ("127.0.0.1", "localhost"):
+        LAN_PORT_DEFAULT = args.lan_port
+        try:
+            lan_server = LocalServer(("0.0.0.0", args.lan_port), LanHandler)
+            lan_server.daemon_threads = True
+            threading.Thread(target=lan_server.serve_forever, daemon=True).start()
+            print("局域网音乐互取已开启：端口 %d（配对码在音乐页「同步」面板）" % args.lan_port)
+        except OSError as exc:
+            sys.stderr.write("局域网音乐端口 %d 不可用（%s），互取功能暂不可用\n" % (args.lan_port, exc))
     print("人生日历已启动：%s" % address)
     print("按 Ctrl+C 停止。")
     if not args.no_browser:
@@ -384,6 +701,9 @@ def main() -> int:
         print("\n已停止。")
     finally:
         server.server_close()
+        if lan_server is not None:
+            threading.Thread(target=lan_server.shutdown, daemon=True).start()
+            lan_server.server_close()
     return 0
 
 

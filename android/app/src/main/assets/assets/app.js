@@ -1433,7 +1433,11 @@
     maxTimer: 0,
     inflight: false,
     queued: false,
-    retryDelay: 0
+    retryDelay: 0,
+    offlineNoticeAt: 0,
+    conflictSeenSha: null,
+    conflictSha: null,
+    lastPullAt: 0
   };
 
   const supportsFsa = typeof window.showOpenFilePicker === 'function' &&
@@ -1600,8 +1604,11 @@
   function updateStatusToast() {
     // 离线是常态不是异常：不常驻提示条（首次转离线时一次性通知），
     // 状态留在「设置 · 云端同步」，网络恢复后自动补同步。
-    const cloudAlert = !!CLOUD.cfg && (CLOUD.status === 'conflict' || CLOUD.status === 'auth' ||
-      CLOUD.status === 'error');
+    const cloudAlert = !!CLOUD.cfg && (
+      (CLOUD.status === 'conflict' && CLOUD.conflictSeenSha !== CLOUD.conflictSha) ||
+      CLOUD.status === 'auth' ||
+      // 可重试的临时失败（5xx/未知错误）不当异常横幅：静默退避，状态收进设置。
+      (CLOUD.status === 'error' && !CLOUD.retryDelay));
     const fileAlert = !!noticeText || syncState === 'error' ||
       (!fileHandle && !bridgeFile() && dirty);
     fileStatus.hidden = !fileAlert;
@@ -1820,15 +1827,16 @@
   }
 
   function markCloudFailure(res) {
-    const wasOffline = CLOUD.status === 'offline';
     CLOUD.lastError = LifeGithubSync.describe(res);
     if (res.auth) CLOUD.status = 'auth';
     else if (res.offline || res.rateLimit) CLOUD.status = 'offline';
     else CLOUD.status = 'error';
-    // 首次转离线只通知一次（非错误、几秒后自动收起）；持续离线期间的
-    // 重试失败不再反复弹条，恢复联网由 online 事件自动补同步。
-    if (CLOUD.status === 'offline' && !wasOffline) {
-      setNotice('当前离线 · 更改已保存在本地，联网后自动同步', false);
+    // 离线/弱网是常态不是异常：只在「长时间未提示过」时通知一次（最多每 10 分钟一次），
+    // 弱网下成功→失败反复翻转不再连环弹条；状态收进「设置 · 云端同步」，
+    // 网络恢复由 online 事件与退避重试自动补同步。
+    if (CLOUD.status === 'offline' && Date.now() - CLOUD.offlineNoticeAt > 600000) {
+      CLOUD.offlineNoticeAt = Date.now();
+      setNotice('云端暂不可达 · 更改已保存在本地，网络恢复后自动同步', false);
     }
     refreshCloudStatus();
   }
@@ -1886,7 +1894,7 @@
       CLOUD.inflight = false;
       if (!remote.ok) {
         markCloudFailure(remote);
-        if (remote.offline || remote.rateLimit) retryCloudPush();
+        if (!remote.auth && !remote.forbidden && !remote.notFound) retryCloudPush();
         return;
       }
       if (remote.exists && cloudTextHasContent(remote.text)) {
@@ -1914,6 +1922,7 @@
       CLOUD.lastSync = Date.now();
       CLOUD.lastError = '';
       CLOUD.retryDelay = 0;
+      CLOUD.conflictSha = null;
       LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: digest });
       refreshCloudStatus();
       pushCloudAssets(text);
@@ -1942,7 +1951,8 @@
       }
     } else {
       markCloudFailure(res);
-      if (res.offline || res.rateLimit) retryCloudPush();
+      // 未知错误（非鉴权/权限/不存在）同样静默退避，避免弱网下永久挂着错误横幅。
+      if (!res.auth && !res.forbidden && !res.notFound) retryCloudPush();
     }
 
     if (CLOUD.queued) {
@@ -2033,6 +2043,7 @@
     CLOUD.lastSync = Date.now();
     CLOUD.lastError = '';
     CLOUD.retryDelay = 0;
+    CLOUD.conflictSha = null;
     LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: CLOUD.knownDigest });
     currentKey = '';
     dirty = false;
@@ -2055,11 +2066,14 @@
       if (manual) openCloudPanel();
       return;
     }
-    // 后台拉取在断网时直接记离线，不发请求；手动重试仍实测网络。
-    if (!manual && navigator.onLine === false) {
-      markCloudFailure({ offline: true, error: '网络不可用' });
+    // 后台拉取在断网/离线态直接跳过，不发请求；手动重试仍实测网络。
+    if (!manual && (navigator.onLine === false || CLOUD.status === 'offline')) {
+      if (navigator.onLine === false) markCloudFailure({ offline: true, error: '网络不可用' });
       return;
     }
+    // 前后台切换/弱网重试可能高频触发：后台拉取节流，60 秒内最多一次。
+    if (!manual && Date.now() - CLOUD.lastPullAt < 60000) return;
+    CLOUD.lastPullAt = Date.now();
     if (CLOUD.inflight) {
       if (manual) setNotice('同步正在进行，请稍候', false);
       return;
@@ -2145,7 +2159,7 @@
       CLOUD.status = 'conflict';
       CLOUD.lastError = '拉取期间本地有新的改动';
       refreshCloudStatus();
-      openCloudConflict(res.text, res.sha);
+      openCloudConflict(res.text, res.sha, manual);
       return;
     }
 
@@ -2158,7 +2172,7 @@
     CLOUD.status = 'conflict';
     CLOUD.lastError = '本地和云端都有改动';
     refreshCloudStatus();
-    openCloudConflict(res.text, res.sha);
+    openCloudConflict(res.text, res.sha, manual);
   }
 
   async function restoreCloudSync() {
@@ -2188,9 +2202,13 @@
     }
   }
 
-  function openCloudConflict(remoteText, remoteSha) {
+  function openCloudConflict(remoteText, remoteSha, force) {
     if (document.querySelector('.cloud-conflict')) return;
     if (!CLOUD.cfg) return;
+    CLOUD.conflictSha = remoteSha || null;
+    // 同一云端版本的冲突只自动弹一次：用户关闭后不再反复弹，
+    // 状态保留在「设置 · 云端同步」，点状态行或云端出现新版本时才重新打开。
+    if (!force && remoteSha && CLOUD.conflictSeenSha === remoteSha) return;
 
     const localText = buildMarkdown();
     const localStats = summarizeMarkdown(localText);
@@ -2233,10 +2251,9 @@
     function close() {
       closeCloudModal(overlay);
       document.removeEventListener('keydown', onKey);
-      if (CLOUD.status === 'conflict') {
-        CLOUD.status = 'idle';
-        refreshCloudStatus();
-      }
+      // 记住已看过的云端版本：同一版本不再自动重弹，冲突状态本身保留。
+      CLOUD.conflictSeenSha = remoteSha || null;
+      refreshCloudStatus();
     }
 
     overlay.querySelector('.expense-close').addEventListener('click', close);
@@ -2252,6 +2269,7 @@
       closeCloudModal(overlay);
       document.removeEventListener('keydown', onKey);
       CLOUD.sha = remoteSha || null;
+      CLOUD.conflictSeenSha = remoteSha || null;
       CLOUD.status = 'idle';
       CLOUD.knownDigest = '';
       refreshCloudStatus();
@@ -2630,6 +2648,8 @@
 
   function flushCloudOnHide() {
     if (!CLOUD.cfg) return;
+    // 离线或退避中不强推：弱网下每次切后台都发请求只会堆积悬挂连接。
+    if (navigator.onLine === false || CLOUD.retryDelay) return;
     if (CLOUD.timer || CLOUD.maxTimer) {
       clearTimeout(CLOUD.timer);
       CLOUD.timer = 0;
@@ -11679,7 +11699,11 @@
   });
   cloudStatus.addEventListener('click', function () {
     if (CLOUD.status === 'conflict') {
-      if (!document.querySelector('.cloud-conflict')) pullCloud(true);
+      // 用户主动点开：解除「同版本只弹一次」的记忆，重新打开处理界面。
+      if (!document.querySelector('.cloud-conflict')) {
+        CLOUD.conflictSeenSha = null;
+        pullCloud(true);
+      }
     } else if (CLOUD.status === 'auth') {
       openCloudPanel();
     } else if (CLOUD.status === 'offline' || CLOUD.status === 'error') {
@@ -11701,6 +11725,7 @@
     clearTimeout(CLOUD.timer);
     CLOUD.timer = 0;
     if (CLOUD.status === 'offline') CLOUD.status = 'idle';
+    CLOUD.lastPullAt = 0; // 网络恢复是明确变化，绕过节流立即补拉取。
     pullCloud(false);
   });
   window.addEventListener('offline', function () {

@@ -29,7 +29,7 @@
   var KEY = 'github';
   var META_KEY = 'github-meta';
   var DEFAULT_PATH = '人生日历.md';
-  var TIMEOUT = 25000;
+  var TIMEOUT = 15000;
   // 最近一次 load/save 的配置：buildMarkdown() 是同步函数，靠它读到当前 token。
   var memory = null;
 
@@ -290,6 +290,13 @@
     } else if (response.status === 409 || (response.status === 422 && /sha|does not match/i.test(message))) {
       result.conflict = true;
       result.error = '云端文件已被其他设备改动';
+    } else if (response.status === 429) {
+      result.rateLimit = true;
+      result.error = 'GitHub 接口请求过于频繁';
+    } else if (response.status >= 500) {
+      // 服务端瞬时故障与断网同类：静默退避重试，不打扰用户。
+      result.offline = true;
+      result.error = 'GitHub 服务暂时不可用（' + response.status + '）';
     }
     return result;
   }

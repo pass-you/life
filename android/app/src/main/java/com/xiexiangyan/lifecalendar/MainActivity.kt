@@ -58,6 +58,8 @@ class MainActivity : AppCompatActivity() {
         const val PICK_ASSETS_TREE = 1004
         const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
         val ASSET_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(png|jpg|jpeg|gif|webp|bmp|svg|avif|ico)$")
+        val MUSIC_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)$")
+        const val LAN_MUSIC_PORT = 8766
         const val TAG = "LifeCalendar"
         const val VERSION_URL = "https://pass-you.github.io/life/release/version.json"
     }
@@ -166,6 +168,7 @@ class MainActivity : AppCompatActivity() {
 
         restoreSavedUri()
         cleanupUpdateLeftovers()
+        startMusicLanServer()
     }
 
     /** 更新完成后清理残留：上次更新下载的安装包在新版启动时删除，不留在磁盘。 */
@@ -195,6 +198,175 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             Log.w(TAG, "授权后自动安装失败: ${e.message}")
         }
+    }
+
+    // ---------------- 局域网音乐互取（App 打开时可被其他设备拉取，只读） ----------------
+
+    private var musicLanSocket: java.net.ServerSocket? = null
+    private var musicLanThread: Thread? = null
+
+    private fun startMusicLanServer() {
+        if (musicLanSocket != null) return
+        val server = try {
+            java.net.ServerSocket(LAN_MUSIC_PORT)
+        } catch (e: Exception) {
+            Log.w(TAG, "局域网音乐端口 $LAN_MUSIC_PORT 不可用: ${e.message}")
+            return
+        }
+        musicLanSocket = server
+        musicLanThread = Thread {
+            while (!server.isClosed) {
+                val client = try { server.accept() } catch (e: Exception) { break }
+                try { handleMusicLanClient(client) } catch (e: Exception) {
+                    Log.w(TAG, "局域网音乐请求失败: ${e.message}")
+                } finally {
+                    try { client.close() } catch (e: Exception) { /* ignore */ }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    private fun stopMusicLanServer() {
+        try { musicLanSocket?.close() } catch (e: Exception) { /* ignore */ }
+        musicLanSocket = null
+        musicLanThread = null
+    }
+
+    private fun handleMusicLanClient(client: java.net.Socket) {
+        client.soTimeout = 15000
+        val reader = client.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+        val requestLine = reader.readLine() ?: return
+        val headers = HashMap<String, String>()
+        while (true) {
+            val line = reader.readLine() ?: break
+            if (line.isEmpty()) break
+            val colon = line.indexOf(':')
+            if (colon > 0) headers[line.substring(0, colon).trim().lowercase()] =
+                line.substring(colon + 1).trim()
+        }
+        val parts = requestLine.split(" ")
+        if (parts.size < 2) return
+        val method = parts[0]
+        val target = java.net.URI(parts[1])
+        val path = target.path ?: ""
+        val out = client.getOutputStream()
+
+        fun sendJson(status: String, body: String) {
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            out.write(("HTTP/1.1 $status\r\nContent-Type: application/json; charset=utf-8\r\n" +
+                "Content-Length: ${bytes.size}\r\nAccess-Control-Allow-Origin: *\r\n" +
+                "Cache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1))
+            out.write(bytes)
+            out.flush()
+        }
+
+        if (method == "OPTIONS") {
+            out.write(("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n" +
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
+                "Access-Control-Allow-Headers: X-Music-Key, Range\r\n" +
+                "Access-Control-Max-Age: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+            return
+        }
+        if (method != "GET" && method != "HEAD") {
+            sendJson("405 Method Not Allowed", "{\"ok\":false,\"error\":\"只支持读取\"}")
+            return
+        }
+        if (path == "/api/music/info") {
+            sendJson("200 OK", "{\"ok\":true,\"serve\":true}")
+            return
+        }
+        if (path != "/api/music/list" && path != "/api/music/file") {
+            sendJson("404 Not Found", "{\"ok\":false,\"error\":\"not found\"}")
+            return
+        }
+        // 局域网实例一律凭配对码：本机回环也不豁免，防恶意网页绕过。
+        val key = headers["x-music-key"] ?: ""
+        if (key != musicPairKey()) {
+            sendJson("403 Forbidden", "{\"ok\":false,\"error\":\"配对码不正确或缺失\"}")
+            return
+        }
+        if (path == "/api/music/list") {
+            // 汇总所有 *.music 文件夹？安卓 SAF 只授权了一个树：列当前 MD 的音乐文件夹。
+            val dirName = savedName.removeSuffix(".md").removeSuffix(".markdown") + ".music"
+            val listed = listMusic(JSONObject().put("dir", dirName))
+            sendJson("200 OK", listed)
+            return
+        }
+        val query = (target.rawQuery ?: "").split("&").mapNotNull { pair ->
+            val eq = pair.indexOf('=')
+            if (eq < 0) null else java.net.URLDecoder.decode(pair.substring(0, eq), "UTF-8") to
+                java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+        }.toMap()
+        val name = query["name"] ?: ""
+        val dir = query["dir"] ?: ""
+        if (!MUSIC_NAME_REGEX.matches(name) || !musicDirValid(dir)) {
+            sendJson("400 Bad Request", "{\"ok\":false,\"error\":\"音乐路径不合法\"}")
+            return
+        }
+        val tree = assetsTreeUri()
+        val folder = if (tree != null) musicFolder(dir, false) else null
+        val doc = if (tree != null && folder != null) findTreeChild(tree, folder, name) else null
+        if (doc == null) {
+            sendJson("404 Not Found", "{\"ok\":false,\"error\":\"找不到音频文件\"}")
+            return
+        }
+        val size = querySize(doc)
+        if (size < 0) {
+            sendJson("404 Not Found", "{\"ok\":false,\"error\":\"找不到音频文件\"}")
+            return
+        }
+        val mime = musicMime(name.substringAfterLast('.', "")) ?: "application/octet-stream"
+        var start = 0L
+        var end = size - 1
+        var status = "200 OK"
+        val range = headers["range"] ?: ""
+        val rangeMatch = Regex("^bytes=(\\d*)-(\\d*)$").matchEntire(range)
+        if (rangeMatch != null && (rangeMatch.groupValues[1].isNotEmpty() || rangeMatch.groupValues[2].isNotEmpty())) {
+            val g1 = rangeMatch.groupValues[1]
+            val g2 = rangeMatch.groupValues[2]
+            if (g1.isNotEmpty()) {
+                start = g1.toLong()
+                end = if (g2.isNotEmpty()) minOf(g2.toLong(), size - 1) else size - 1
+            } else {
+                start = maxOf(0L, size - g2.toLong())
+            }
+            if (start >= size || start > end) {
+                out.write(("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$size\r\n" +
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1))
+                out.flush()
+                return
+            }
+            status = "206 Partial Content"
+        }
+        val length = end - start + 1
+        val head = StringBuilder("HTTP/1.1 $status\r\nContent-Type: $mime\r\n" +
+            "Content-Length: $length\r\nAccept-Ranges: bytes\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n" +
+            "Cache-Control: private, max-age=31536000, immutable\r\nConnection: close\r\n")
+        if (status.startsWith("206")) head.append("Content-Range: bytes $start-$end/$size\r\n")
+        head.append("\r\n")
+        out.write(head.toString().toByteArray(Charsets.ISO_8859_1))
+        if (method == "HEAD") { out.flush(); return }
+        contentResolver.openInputStream(doc)?.use { input ->
+            var skipped = 0L
+            while (skipped < start) {
+                val n = input.skip(start - skipped)
+                if (n <= 0) break
+                skipped += n
+            }
+            val buf = ByteArray(256 * 1024)
+            var remaining = length
+            while (remaining > 0) {
+                val n = input.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                remaining -= n
+            }
+        }
+        out.flush()
     }
 
     // ---------------- SAF 文件选择 ----------------
@@ -327,17 +499,46 @@ class MainActivity : AppCompatActivity() {
                 "pick_save_location" -> pickFile(PICK_SAVE, callId)
                 "open_file" -> pickFile(PICK_OPEN, callId)
                 "export_copy" -> exportCopy(args, callId)
-                "write_file" -> writeFile(args)
-                "restore_saved_file" -> restoreFile()
-                "clear_saved_file" -> clearFile()
-                "read_image" -> readImage(args)
-                "save_asset" -> saveAsset(args)
+                // 文件/音乐读写走后台单线程队列：同步桥调用会阻塞 JS 主线程，
+                // SAF 文件在云盘/慢速存储上时一次写入可达数秒，页面直接冻住。
+                // 立即返回，结果由 deliver 异步兑现；单线程保证写入按序执行。
+                "write_file" -> background(callId) { writeFile(args) }
+                "restore_saved_file" -> background(callId) { restoreFile() }
+                "clear_saved_file" -> background(callId) { clearFile() }
+                "read_image" -> background(callId) { readImage(args) }
+                "save_asset" -> background(callId) { saveAsset(args) }
                 "pick_assets_dir" -> pickAssetsDir(callId)
                 "has_assets_dir" -> hasAssetsDir()
+                "save_music" -> background(callId) { saveMusic(args) }
+                "read_music" -> background(callId) { readMusic(args) }
+                "list_music" -> background(callId) { listMusic(args) }
+                "delete_music" -> background(callId) { deleteMusic(args) }
+                "music_info" -> musicInfo()
                 "check_update" -> checkUpdate(callId)
                 "apply_update" -> applyUpdate(callId)
                 else -> "{\"ok\":false,\"error\":\"unknown method $method\"}"
             }
+        }
+    }
+
+    /** 后台执行文件 IO，完成后经 __lifeAsync.resolve 兑现网页侧 Promise。 */
+    private fun background(callId: String, block: () -> String): String {
+        executor.execute {
+            val result = try {
+                block()
+            } catch (e: Exception) {
+                "{\"ok\":false,\"error\":\"操作失败：${e.message}\"}"
+            }
+            deliver(callId, result)
+        }
+        return "{\"__async\":true}"
+    }
+
+    private fun deliver(callId: String, resultJson: String) {
+        runOnUiThread {
+            webView.evaluateJavascript(
+                "(window.__lifeAsync && window.__lifeAsync.resolve)(${JSONObject.quote(callId)}, ${JSONObject.quote(resultJson)})",
+                null)
         }
     }
 
@@ -625,6 +826,196 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---------------- 本地音乐库（<MD名>.music/，SAF 目录树） ----------------
+
+    private fun musicMime(ext: String): String? = when (ext.lowercase()) {
+        "mp3" -> "audio/mpeg"; "m4a" -> "audio/mp4"; "aac" -> "audio/aac"
+        "flac" -> "audio/flac"; "ogg", "opus" -> "audio/ogg"
+        "wav" -> "audio/wav"; "webm" -> "audio/webm"
+        "jpg" -> "image/jpeg"; "png" -> "image/png"; "webp" -> "image/webp"
+        else -> null
+    }
+
+    private fun musicDirValid(dir: String): Boolean =
+        dir.length > ".music".length && dir.endsWith(".music") &&
+            !dir.contains('/') && !dir.contains('\\') && !dir.contains("..")
+
+    /** 在授权目录树里找（或建）音乐文件夹；未授权返回 needTree。 */
+    private fun musicFolder(dir: String, create: Boolean): Uri? {
+        val tree = assetsTreeUri() ?: return null
+        val root = DocumentsContract.buildDocumentUriUsingTree(
+            tree, DocumentsContract.getTreeDocumentId(tree))
+        val existing = findTreeChild(tree, root, dir)
+        if (existing != null || !create) return existing
+        return DocumentsContract.createDocument(
+            contentResolver, root, DocumentsContract.Document.MIME_TYPE_DIR, dir)
+    }
+
+    private fun saveMusic(args: JSONObject): String {
+        val dir = args.optString("dir")
+        val name = args.optString("name")
+        if (!musicDirValid(dir)) return "{\"ok\":false,\"error\":\"音乐目录名不合法\"}"
+        if (!MUSIC_NAME_REGEX.matches(name)) return "{\"ok\":false,\"error\":\"音乐文件名不合法\"}"
+        val mime = musicMime(name.substringAfterLast('.', ""))
+            ?: return "{\"ok\":false,\"error\":\"不支持的文件类型\"}"
+        val dataUrl = args.optString("dataUrl")
+        val marker = ";base64,"
+        val markerAt = dataUrl.indexOf(marker)
+        if (!dataUrl.startsWith("data:") || markerAt < 0) {
+            return "{\"ok\":false,\"error\":\"音频数据格式不合法\"}"
+        }
+        val bytes = try {
+            android.util.Base64.decode(dataUrl.substring(markerAt + marker.length),
+                android.util.Base64.DEFAULT)
+        } catch (e: IllegalArgumentException) {
+            return "{\"ok\":false,\"error\":\"音频数据解码失败\"}"
+        }
+        if (bytes.isEmpty()) return "{\"ok\":false,\"error\":\"音频数据为空\"}"
+        if (assetsTreeUri() == null) {
+            return "{\"ok\":false,\"needTree\":true,\"error\":\"需要选择日历文件所在文件夹\"}"
+        }
+        return try {
+            val tree = assetsTreeUri()!!
+            val folder = musicFolder(dir, true)
+                ?: return "{\"ok\":false,\"error\":\"无法创建音乐文件夹\"}"
+            val existing = findTreeChild(tree, folder, name)
+            val fileDoc: Uri
+            if (existing != null) {
+                if (querySize(existing) == bytes.size.toLong()) return "{\"ok\":true}"
+                fileDoc = existing
+            } else {
+                var doc = DocumentsContract.createDocument(contentResolver, folder, mime, name)
+                    ?: return "{\"ok\":false,\"error\":\"无法创建音频文件\"}"
+                if (queryDisplayName(doc) != name) {
+                    doc = try {
+                        DocumentsContract.renameDocument(contentResolver, doc, name) ?: doc
+                    } catch (e: Exception) { doc }
+                    if (queryDisplayName(doc) != name) {
+                        try { DocumentsContract.deleteDocument(contentResolver, doc) }
+                        catch (e: Exception) { Log.w(TAG, "清理改名失败的音频失败: ${e.message}") }
+                        return "{\"ok\":false,\"error\":\"音频文件名被系统更改，无法保存\"}"
+                    }
+                }
+                fileDoc = doc
+            }
+            contentResolver.openOutputStream(fileDoc, "wt")?.use { out ->
+                out.write(bytes)
+                out.flush()
+            } ?: return "{\"ok\":false,\"error\":\"无法写入音频文件\"}"
+            "{\"ok\":true}"
+        } catch (e: Exception) {
+            "{\"ok\":false,\"error\":\"保存音频失败（存储空间不足？）：${e.message}\"}"
+        }
+    }
+
+    private fun readMusic(args: JSONObject): String {
+        val dir = args.optString("dir")
+        val name = args.optString("name")
+        if (!musicDirValid(dir) || !MUSIC_NAME_REGEX.matches(name)) {
+            return "{\"ok\":false,\"error\":\"音乐路径不合法\"}"
+        }
+        val mime = musicMime(name.substringAfterLast('.', ""))
+            ?: return "{\"ok\":false,\"error\":\"不支持的文件类型\"}"
+        val tree = assetsTreeUri() ?: return "{\"ok\":false,\"error\":\"找不到音频文件\"}"
+        val folder = musicFolder(dir, false) ?: return "{\"ok\":false,\"error\":\"找不到音频文件\"}"
+        val doc = findTreeChild(tree, folder, name)
+            ?: return "{\"ok\":false,\"error\":\"找不到音频文件\"}"
+        return try {
+            val bytes = contentResolver.openInputStream(doc)?.use { it.readBytes() }
+                ?: return "{\"ok\":false,\"error\":\"无法读取音频文件\"}"
+            val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            "{\"ok\":true,\"dataUrl\":\"data:$mime;base64,$b64\"}"
+        } catch (e: Exception) {
+            "{\"ok\":false,\"error\":\"读取音频失败：${e.message}\"}"
+        }
+    }
+
+    private fun listMusic(args: JSONObject): String {
+        val dir = args.optString("dir")
+        if (!musicDirValid(dir)) return "{\"ok\":false,\"error\":\"音乐目录名不合法\"}"
+        val tree = assetsTreeUri() ?: return "{\"ok\":true,\"files\":[]}"
+        val folder = musicFolder(dir, false) ?: return "{\"ok\":true,\"files\":[]}"
+        val items = org.json.JSONArray()
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(
+            tree, DocumentsContract.getDocumentId(folder))
+        try {
+            contentResolver.query(
+                children,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_SIZE,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                ), null, null, null
+            )?.use { c ->
+                val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (c.moveToNext()) {
+                    val name = c.getString(nameIdx) ?: continue
+                    if (!MUSIC_NAME_REGEX.matches(name)) continue
+                    if (c.getString(mimeIdx) == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                    items.put(JSONObject().put("name", name).put("size", c.getLong(sizeIdx)))
+                }
+            }
+        } catch (e: Exception) {
+            return "{\"ok\":false,\"error\":\"读取音乐文件夹失败：${e.message}\"}"
+        }
+        return "{\"ok\":true,\"files\":$items}"
+    }
+
+    private fun deleteMusic(args: JSONObject): String {
+        val dir = args.optString("dir")
+        val names = args.optJSONArray("names")
+        if (!musicDirValid(dir) || names == null || names.length() == 0) {
+            return "{\"ok\":false,\"error\":\"删除清单不合法\"}"
+        }
+        val tree = assetsTreeUri() ?: return "{\"ok\":true,\"removed\":0}"
+        val folder = musicFolder(dir, false) ?: return "{\"ok\":true,\"removed\":0}"
+        var removed = 0
+        for (i in 0 until names.length()) {
+            val name = names.optString(i)
+            if (!MUSIC_NAME_REGEX.matches(name)) continue
+            val doc = findTreeChild(tree, folder, name) ?: continue
+            try {
+                if (DocumentsContract.deleteDocument(contentResolver, doc)) removed += 1
+            } catch (e: Exception) {
+                Log.w(TAG, "删除音频失败: ${e.message}")
+            }
+        }
+        return "{\"ok\":true,\"removed\":$removed}"
+    }
+
+    private fun musicPairKey(): String {
+        val existing = prefs().getString("musicPairKey", null)
+        if (existing != null && Regex("^[0-9a-f]{16}$").matches(existing)) return existing
+        val bytes = ByteArray(8)
+        java.security.SecureRandom().nextBytes(bytes)
+        val key = bytes.joinToString("") { "%02x".format(it) }
+        prefs().edit().putString("musicPairKey", key).apply()
+        return key
+    }
+
+    private fun lanIps(): org.json.JSONArray {
+        val out = org.json.JSONArray()
+        try {
+            java.net.NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nif ->
+                if (!nif.isUp || nif.isLoopback) return@forEach
+                nif.inetAddresses.toList().forEach { addr ->
+                    if (addr is java.net.Inet4Address && !addr.isLoopbackAddress) {
+                        out.put("${addr.hostAddress}:$LAN_MUSIC_PORT")
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "枚举局域网地址失败: ${e.message}")
+        }
+        return out
+    }
+
+    private fun musicInfo(): String =
+        "{\"ok\":true,\"serve\":true,\"key\":\"${musicPairKey()}\"," +
+            "\"lan\":${lanIps()},\"lanPort\":$LAN_MUSIC_PORT}"
+
     private fun restoreFile(): String {
         if (savedUri == null) {
             val raw = prefs().getString("calendarUri", null)
@@ -811,6 +1202,7 @@ class MainActivity : AppCompatActivity() {
     // ---------------- 生命周期 ----------------
 
     override fun onDestroy() {
+        stopMusicLanServer()
         super.onDestroy()
         if (this::webView.isInitialized) webView.destroy()
     }
