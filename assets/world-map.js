@@ -197,6 +197,8 @@
     // 且标签池每帧复用按钮，按住期间按钮可能改派给别国或被碰撞隐藏。
     // 因此 pointerdown 时记下国家代码，pointerup 原位抬起即按代码打开。
     var pressFlag = null;  // {code,x,y}
+    var openCode = null;      // 当前打开详情的国家代码；再点同一国旗即关闭
+    var flagTapHandled = false; // pointerup 已处理点按时抑制随后的 click，避免双触发
     var closed = false;
 
     function scaleOf(z) { return Math.pow(2, z) * 256 / (2 * HALF); } // px / 米
@@ -489,12 +491,12 @@
       requestRender();
     }
 
-    function flyTo(mx, my, z, offsetX) {
+    function flyTo(mx, my, z, offsetX, offsetY) {
       stopAnims();
       var s = scaleOf(z);
       flyAnim = {
         fromCx: view.cx, fromCy: view.cy, fromZ: view.z,
-        toCx: mx + (offsetX || 0) / s, toCy: my, toZ: clamp(z, MIN_Z, MAX_Z),
+        toCx: mx + (offsetX || 0) / s, toCy: my - (offsetY || 0) / s, toZ: clamp(z, MIN_Z, MAX_Z),
         start: performance.now(), dur: 620
       };
       requestRender();
@@ -519,6 +521,7 @@
       stopAnims();
       dragMoved = 0;
       lastMoves = [];
+      flagTapHandled = false;
       var downFlag = ev.target.closest ? ev.target.closest('.world-flag') : null;
       pressFlag = downFlag ? { code: downFlag.dataset.code, x: ev.clientX, y: ev.clientY } : null;
       if (pointers.size === 2) {
@@ -573,6 +576,8 @@
         pressFlag = null;
         var lifted = Math.abs(ev.clientX - pf.x) + Math.abs(ev.clientY - pf.y);
         if (dragMoved <= 8 && lifted <= 8 && byCode[pf.code]) {
+          flagTapHandled = true;
+          setTimeout(function () { flagTapHandled = false; }, 0);
           openCountry(pf.code);
           return;
         }
@@ -610,6 +615,7 @@
 
     labelsEl.addEventListener('click', function (ev) {
       var flag = ev.target.closest('.world-flag');
+      if (flagTapHandled) { flagTapHandled = false; return; }
       if (!flag || dragMoved > 8) return;
       openCountry(flag.dataset.code);
     });
@@ -713,6 +719,8 @@
     function openCountry(code) {
       var c = byCode[code];
       if (!c) return;
+      if (openCode === code && !countryEl.hidden) { closeCountry(); return; }
+      openCode = code;
       var d = c.data;
       var lc = code.toLowerCase();
       countryEl.innerHTML =
@@ -744,12 +752,14 @@
         '</div>';
       countryEl.hidden = false;
       countryEl.querySelector('.world-country-close').addEventListener('click', closeCountry);
-      var panelW = countryEl.offsetWidth;
-      var offsetX = W > 720 ? panelW / 2 : 0;
-      flyTo(c.mx, c.my, Math.max(countryZoom(c), Math.min(view.z, 8)), offsetX);
+      // 桌面右侧栏：国家飞到左侧可见区中央；手机底部抽屉：飞到抽屉上方，国旗不被遮挡、可再点关闭
+      var offsetX = W > 720 ? countryEl.offsetWidth / 2 : 0;
+      var offsetY = W > 720 ? 0 : countryEl.offsetHeight / 2;
+      flyTo(c.mx, c.my, Math.max(countryZoom(c), Math.min(view.z, 8)), offsetX, offsetY);
     }
 
     function closeCountry() {
+      openCode = null;
       countryEl.hidden = true;
       countryEl.innerHTML = '';
     }
