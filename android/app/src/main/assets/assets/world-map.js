@@ -122,6 +122,98 @@
     return km2.toLocaleString('zh-CN') + ' km²';
   }
 
+  /* ---------- 实时汇率（对人民币） ---------- */
+
+  // 货币中文名 → ISO 4217。与锚定币 1:1 挂钩的货币直接映射锚定币
+  // （基里巴斯元/图瓦卢元=澳元、库克群岛元=新西兰元、法罗克朗=丹麦克朗、
+  //  根西镑/马恩镑/泽西镑=英镑等），汇率即锚定币汇率。
+  var FX_CODES = {
+    '欧元': 'EUR', '阿联酋迪拉姆': 'AED', '阿富汗尼': 'AFN', '东加勒比元': 'XCD',
+    '阿尔巴尼亚列克': 'ALL', '亚美尼亚德拉姆': 'AMD', '安哥拉宽扎': 'AOA', '阿根廷比索': 'ARS',
+    '美元': 'USD', '澳元': 'AUD', '阿鲁巴弗罗林': 'AWG', '阿塞拜疆马纳特': 'AZN',
+    '波黑可兑换马克': 'BAM', '巴巴多斯元': 'BBD', '孟加拉塔卡': 'BDT', '西非法郎': 'XOF',
+    '巴林第纳尔': 'BHD', '布隆迪法郎': 'BIF', '百慕大元': 'BMD', '文莱元': 'BND',
+    '新加坡元': 'SGD', '玻利维亚诺': 'BOB', '巴西雷亚尔': 'BRL', '巴哈马元': 'BSD',
+    '不丹努尔特鲁姆': 'BTN', '印度卢比': 'INR', '博茨瓦纳普拉': 'BWP', '白俄罗斯卢布': 'BYN',
+    '伯利兹元': 'BZD', '加元': 'CAD', '刚果法郎': 'CDF', '中非法郎': 'XAF',
+    '瑞士法郎': 'CHF', '库克群岛元': 'NZD', '新西兰元': 'NZD', '智利比索': 'CLP',
+    '人民币': 'CNY', '哥伦比亚比索': 'COP', '哥斯达黎加科朗': 'CRC', '古巴比索': 'CUP',
+    '佛得角埃斯库多': 'CVE', '加勒比盾': 'XCG', '捷克克朗': 'CZK', '吉布提法郎': 'DJF',
+    '丹麦克朗': 'DKK', '多米尼加比索': 'DOP', '阿尔及利亚第纳尔': 'DZD', '埃及镑': 'EGP',
+    '摩洛哥迪拉姆': 'MAD', '毛里塔尼亚乌吉亚': 'MRU', '厄立特里亚纳克法': 'ERN', '埃塞俄比亚比尔': 'ETB',
+    '斐济元': 'FJD', '福克兰群岛镑': 'FKP', '法罗克朗': 'DKK', '英镑': 'GBP',
+    '格鲁吉亚拉里': 'GEL', '根西镑': 'GBP', '加纳塞地': 'GHS', '直布罗陀镑': 'GIP',
+    '冈比亚达拉西': 'GMD', '几内亚法郎': 'GNF', '圣赫勒拿镑': 'SHP', '危地马拉格查尔': 'GTQ',
+    '圭亚那元': 'GYD', '港元': 'HKD', '洪都拉斯伦皮拉': 'HNL', '海地古德': 'HTG',
+    '匈牙利福林': 'HUF', '印尼盾': 'IDR', '以色列新谢克尔': 'ILS', '马恩镑': 'GBP',
+    '伊拉克第纳尔': 'IQD', '伊朗里亚尔': 'IRR', '冰岛克朗': 'ISK', '泽西镑': 'GBP',
+    '牙买加元': 'JMD', '约旦第纳尔': 'JOD', '日元': 'JPY', '肯尼亚先令': 'KES',
+    '吉尔吉斯斯坦索姆': 'KGS', '柬埔寨瑞尔': 'KHR', '基里巴斯元': 'AUD', '科摩罗法郎': 'KMF',
+    '朝鲜圆': 'KPW', '韩元': 'KRW', '科威特第纳尔': 'KWD', '开曼群岛元': 'KYD',
+    '哈萨克斯坦坚戈': 'KZT', '老挝基普': 'LAK', '黎巴嫩镑': 'LBP', '斯里兰卡卢比': 'LKR',
+    '利比里亚元': 'LRD', '莱索托洛蒂': 'LSL', '南非兰特': 'ZAR', '利比亚第纳尔': 'LYD',
+    '摩尔多瓦列伊': 'MDL', '马达加斯加阿里亚里': 'MGA', '马其顿代纳尔': 'MKD', '缅甸元': 'MMK',
+    '蒙古图格里克': 'MNT', '澳门元': 'MOP', '毛里求斯卢比': 'MUR', '马尔代夫拉菲亚': 'MVR',
+    '马拉维克瓦查': 'MWK', '墨西哥比索': 'MXN', '马来西亚林吉特': 'MYR', '莫桑比克梅蒂卡尔': 'MZN',
+    '纳米比亚元': 'NAD', '太平洋法郎': 'XPF', '尼日利亚奈拉': 'NGN', '尼加拉瓜科多巴': 'NIO',
+    '挪威克朗': 'NOK', '尼泊尔卢比': 'NPR', '阿曼里亚尔': 'OMR', '巴拿马巴波亚': 'PAB',
+    '秘鲁索尔': 'PEN', '巴布亚新几内亚基那': 'PGK', '菲律宾比索': 'PHP', '巴基斯坦卢比': 'PKR',
+    '波兰兹罗提': 'PLN', '巴拉圭瓜拉尼': 'PYG', '卡塔尔里亚尔': 'QAR', '罗马尼亚列伊': 'RON',
+    '塞尔维亚第纳尔': 'RSD', '俄罗斯卢布': 'RUB', '卢旺达法郎': 'RWF', '沙特里亚尔': 'SAR',
+    '所罗门群岛元': 'SBD', '塞舌尔卢比': 'SCR', '苏丹镑': 'SDG', '瑞典克朗': 'SEK',
+    '塞拉利昂利昂': 'SLE', '索马里先令': 'SOS', '苏里南元': 'SRD', '南苏丹镑': 'SSP',
+    '圣多美和普林西比多布拉': 'STN', '叙利亚镑': 'SYP', '斯威士兰里兰吉尼': 'SZL', '泰铢': 'THB',
+    '塔吉克斯坦索莫尼': 'TJS', '土库曼斯坦马纳特': 'TMT', '突尼斯第纳尔': 'TND', '汤加潘加': 'TOP',
+    '土耳其里拉': 'TRY', '特立尼达和多巴哥元': 'TTD', '图瓦卢元': 'AUD', '新台币': 'TWD',
+    '坦桑尼亚先令': 'TZS', '乌克兰格里夫纳': 'UAH', '乌干达先令': 'UGX', '乌拉圭比索': 'UYU',
+    '乌兹别克斯坦苏姆': 'UZS', '委内瑞拉玻利瓦尔': 'VES', '越南盾': 'VND', '瓦努阿图瓦图': 'VUV',
+    '萨摩亚塔拉': 'WST', '也门里亚尔': 'YER', '赞比亚克瓦查': 'ZMW', '津巴布韦金': 'ZWG'
+  };
+
+  // 汇率以 CNY 为基准（1 人民币 = rates[X] 外币），模块级缓存 12 小时，
+  // 切换国家不重复请求；「刷新汇率」强制回源。主源 open.er-api.com（每日更新，
+  // CORS *），失败时回退 fawazahmed0 currency-api（Cloudflare Pages 镜像）。
+  var fxCache = null;   // { rates: {USD:…}, date: '07 Dec 2026', at: ts }
+  var fxPending = null;
+
+  function loadFx(force) {
+    if (!force && fxCache && Date.now() - fxCache.at < 12 * 3600 * 1000) return Promise.resolve(fxCache);
+    if (fxPending) return fxPending;
+    fxPending = fetch('https://open.er-api.com/v6/latest/CNY', { cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (j) {
+        if (!j || j.result !== 'success' || !j.rates || !j.rates.USD) throw new Error('bad payload');
+        fxCache = { rates: j.rates, date: String(j.time_last_update_utc || '').slice(5, 16), at: Date.now() };
+        return fxCache;
+      })
+      .catch(function () {
+        return fetch('https://latest.currency-api.pages.dev/v1/currencies/cny.json', { cache: 'no-store' })
+          .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+          .then(function (j) {
+            if (!j || !j.cny || !j.cny.usd) throw new Error('bad payload');
+            var rates = { CNY: 1 };
+            Object.keys(j.cny).forEach(function (k) { rates[k.toUpperCase()] = j.cny[k]; });
+            fxCache = { rates: rates, date: String(j.date || ''), at: Date.now() };
+            return fxCache;
+          });
+      })
+      .then(function (c) { fxPending = null; return c; },
+            function (e) { fxPending = null; throw e; });
+    return fxPending;
+  }
+
+  function fxNum(s) {
+    var v = parseFloat(String(s).replace(/[,，\s]/g, ''));
+    return isFinite(v) && v >= 0 ? v : NaN;
+  }
+
+  function fxFmt(v) {
+    if (!isFinite(v)) return '';
+    var a = Math.abs(v);
+    var d = a >= 100 ? 2 : a >= 1 ? 3 : a >= 0.01 ? 4 : 6;
+    return v.toLocaleString('zh-CN', { maximumFractionDigits: d });
+  }
+
   /* ---------- 地图 ---------- */
 
   var session = null; // 当前打开的地图实例（单例）
@@ -716,6 +808,102 @@
       return '<p>' + esc(text) + '</p>';
     }
 
+    function fxSectionHtml(d) {
+      var seen = {}, opts = [];
+      d.currencies.forEach(function (n) {
+        var code = FX_CODES[n];
+        if (!code || code === 'CNY' || seen[code]) return;
+        seen[code] = 1;
+        opts.push({ code: code, name: n });
+      });
+      if (!opts.length) {
+        return '<section class="world-sec"><h3>汇率换算</h3><p>本国流通货币即人民币，无需换算。</p></section>';
+      }
+      return '<section class="world-sec"><h3>汇率换算</h3>' +
+        '<div class="world-fx" data-code="' + opts[0].code + '" data-name="' + esc(opts[0].name) + '">' +
+        (opts.length > 1 ? '<select class="world-fx-select" aria-label="选择货币">' + opts.map(function (o) {
+          return '<option value="' + o.code + '" data-name="' + esc(o.name) + '">' + esc(o.name) + ' ' + o.code + '</option>';
+        }).join('') + '</select>' : '') +
+        '<div class="world-fx-status">正在获取实时汇率…</div>' +
+        '<div class="world-fx-body" hidden>' +
+        '<div class="world-fx-row"><input class="world-fx-input" data-fx="cny" inputmode="decimal" autocomplete="off" value="100" aria-label="人民币金额"><span class="world-fx-unit">人民币 CNY</span></div>' +
+        '<div class="world-fx-row"><input class="world-fx-input" data-fx="local" inputmode="decimal" autocomplete="off" aria-label="当地货币金额"><span class="world-fx-unit world-fx-local-label"></span></div>' +
+        '<div class="world-fx-rate"></div>' +
+        '</div>' +
+        '<div class="world-fx-foot"><span class="world-fx-date"></span><button type="button" class="world-fx-refresh">刷新汇率</button></div>' +
+        '</div></section>';
+    }
+
+    function wireFx() {
+      var box = countryEl.querySelector('.world-fx');
+      if (!box) return;
+      var sel = box.querySelector('.world-fx-select');
+      var status = box.querySelector('.world-fx-status');
+      var body = box.querySelector('.world-fx-body');
+      var cnyIn = box.querySelector('[data-fx="cny"]');
+      var locIn = box.querySelector('[data-fx="local"]');
+      var rateEl = box.querySelector('.world-fx-rate');
+      var dateEl = box.querySelector('.world-fx-date');
+      var refreshBtn = box.querySelector('.world-fx-refresh');
+      var label = box.querySelector('.world-fx-local-label');
+      var rate = NaN;
+
+      function code() { return sel ? sel.value : box.dataset.code; }
+      function name() { return sel ? sel.selectedOptions[0].dataset.name : box.dataset.name; }
+
+      function calc(fromCny) {
+        if (!isFinite(rate)) return;
+        if (fromCny) {
+          var v = fxNum(cnyIn.value);
+          locIn.value = isFinite(v) ? fxFmt(v * rate) : '';
+        } else {
+          var w = fxNum(locIn.value);
+          cnyIn.value = isFinite(w) ? fxFmt(w / rate) : '';
+        }
+      }
+
+      function apply(c) {
+        var r = c.rates[code()];
+        if (!r) {
+          rate = NaN;
+          body.hidden = true;
+          status.hidden = false;
+          status.textContent = name() + '暂无公开实时汇率（国际汇率源未收录）。';
+          dateEl.textContent = '';
+          return;
+        }
+        rate = r;
+        status.hidden = true;
+        body.hidden = false;
+        label.textContent = name() + ' ' + code();
+        rateEl.textContent = '1 人民币 ≈ ' + fxFmt(r) + ' ' + name() + ' · 1 ' + name() + ' ≈ ' + fxFmt(1 / r) + ' 人民币';
+        dateEl.textContent = '汇率更新于 ' + c.date + ' · 每日更新，仅供参考';
+        calc(true);
+      }
+
+      function load(force) {
+        status.hidden = false;
+        status.textContent = '正在获取实时汇率…';
+        body.hidden = true;
+        refreshBtn.disabled = true;
+        loadFx(force).then(function (c) {
+          if (!box.isConnected) return;   // 面板已切换/关闭，丢弃过期结果
+          refreshBtn.disabled = false;
+          apply(c);
+        }, function () {
+          if (!box.isConnected) return;
+          refreshBtn.disabled = false;
+          status.textContent = '汇率获取失败：请检查网络后点「刷新汇率」重试。';
+        });
+      }
+
+      cnyIn.addEventListener('input', function () { calc(true); });
+      locIn.addEventListener('input', function () { calc(false); });
+      if (sel) sel.addEventListener('change', function () { if (fxCache) apply(fxCache); });
+      refreshBtn.addEventListener('click', function () { load(true); });
+      load(false);
+    }
+
     function openCountry(code) {
       var c = byCode[code];
       if (!c) return;
@@ -748,10 +936,13 @@
         '<h4 class="world-req-title">申请条件</h4>' + studyReqHtml(d.studyReq) +
         '</section>' +
         '<section class="world-sec"><h3>生活成本</h3><p>' + esc(d.livingCost) + '</p></section>' +
+        fxSectionHtml(d) +
         '<p class="world-note">以上为 2025–2026 年参考信息，费用为估算区间；申请前请以院校官网与使领馆最新要求为准。</p>' +
         '</div>';
       countryEl.hidden = false;
+      overlay.classList.add('has-country');
       countryEl.querySelector('.world-country-close').addEventListener('click', closeCountry);
+      wireFx();
       // 桌面右侧栏：国家飞到左侧可见区中央；手机底部抽屉：飞到抽屉上方，国旗不被遮挡、可再点关闭
       var offsetX = W > 720 ? countryEl.offsetWidth / 2 : 0;
       var offsetY = W > 720 ? 0 : countryEl.offsetHeight / 2;
@@ -760,6 +951,7 @@
 
     function closeCountry() {
       openCode = null;
+      overlay.classList.remove('has-country');
       countryEl.hidden = true;
       countryEl.innerHTML = '';
     }

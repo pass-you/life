@@ -6502,6 +6502,106 @@ body.modal-open {
   line-height: 1.7;
 }
 
+/* 汇率计算器（国家详情内） */
+.world-fx {
+  margin-top: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+}
+
+.world-fx-select {
+  width: 100%;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.world-fx-status {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.world-fx-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.world-fx-input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.world-fx-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.world-fx-unit {
+  flex: none;
+  max-width: 45%;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.world-fx-rate {
+  margin-top: 10px;
+  color: var(--accent-ink);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.6;
+}
+
+.world-fx-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.world-fx-date {
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.world-fx-refresh {
+  flex: none;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: none;
+  color: var(--accent-ink);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.world-fx-refresh:hover {
+  border-color: var(--accent);
+}
+
+.world-fx-refresh:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 @media (max-width: 720px) {
   .world-stage {
     flex-direction: column;
@@ -6527,5 +6627,14 @@ body.modal-open {
 
   .world-layer-btn {
     bottom: 78px;
+  }
+
+  /* 国家抽屉打开时，控件整体上移到抽屉上方，不遮挡详情内容 */
+  .world-modal.has-country .world-ctrl {
+    bottom: calc(min(62vh, 560px) + 54px);
+  }
+
+  .world-modal.has-country .world-layer-btn {
+    bottom: calc(min(62vh, 560px) + 12px);
   }
 }
