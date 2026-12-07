@@ -584,7 +584,9 @@
     years: {},
     library: { wish: [], watched: [] },
     // 计划：全局列表（时间段可跨月/跨年），每项 { text, start, end, progress, children }
-    plans: []
+    plans: [],
+    // 未识别的二级章节（未来功能 / 新版数据）：原样保留并写回，绝不能在导入时丢弃。
+    passthrough: []
   };
 
   /* ---------------- 生日与日历范围 ---------------- */
@@ -1669,7 +1671,9 @@
     refreshStatus();
 
     try {
-      await writeHandle(fileHandle, buildMarkdown());
+      const text = buildMarkdown();
+      await writeHandle(fileHandle, text);
+      saveBackupSnapshot(text);
       if (editRevision === revision) {
         dirty = false;
       } else {
@@ -1689,12 +1693,150 @@
     }
   }
 
+  /* ---------------- 数据安全兜底快照 ----------------
+   * 每次成功写盘 / 推送后，把完整正文在本机留一份快照（IndexedDB）。
+   * 用途：旧版本客户端或异常链路覆盖数据后，导入缺内容文件时自动找回。
+   * 只存本机，不上传任何第三方；与电影「已展示」记录一样属于设备缓存，不是数据主存储。 */
+
+  function openBackupDb() {
+    return new Promise(function (resolve, reject) {
+      if (!('indexedDB' in window)) { reject(new Error('IndexedDB unavailable')); return; }
+      const request = indexedDB.open('life-calendar-backup', 1);
+      request.onupgradeneeded = function () {
+        if (!request.result.objectStoreNames.contains('snapshots')) {
+          request.result.createObjectStore('snapshots');
+        }
+      };
+      request.onsuccess = function () { resolve(request.result); };
+      request.onerror = function () { reject(request.error); };
+    });
+  }
+
+  function saveBackupSnapshot(text) {
+    if (!text || !hasLocalContent()) return;
+    openBackupDb().then(function (db) {
+      const tx = db.transaction('snapshots', 'readwrite');
+      tx.objectStore('snapshots').put({ text: text, at: Date.now() }, 'latest');
+      tx.oncomplete = function () { db.close(); };
+      tx.onerror = function () { db.close(); };
+      tx.onabort = function () { db.close(); };
+    }).catch(function () { /* 隐私模式等：快照不可用不影响主流程 */ });
+  }
+
+  async function loadBackupSnapshot() {
+    try {
+      const db = await openBackupDb();
+      const value = await new Promise(function (resolve, reject) {
+        const tx = db.transaction('snapshots', 'readonly');
+        const request = tx.objectStore('snapshots').get('latest');
+        request.onsuccess = function () { resolve(request.result || null); };
+        request.onerror = function () { reject(request.error); };
+      });
+      db.close();
+      return value && typeof value.text === 'string' ? value : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // 内容规模：年 / 日 / 电影 / 计划四维计数，用于判断「新内容是否比旧内容更少」。
+  function contentScale(parsed) {
+    let days = 0;
+    let years = 0;
+    Object.keys(parsed.years || {}).forEach(function (key) {
+      years += 1;
+      const months = (parsed.years[key] || {}).months || {};
+      Object.keys(months).forEach(function (mKey) {
+        days += Object.keys((months[mKey] || {}).days || {}).length;
+      });
+    });
+    let plans = 0;
+    (function walk(list) {
+      (list || []).forEach(function (node) {
+        plans += 1;
+        walk(node.children);
+      });
+    })(parsed.plans);
+    const lib = parsed.library || { wish: [], watched: [] };
+    return {
+      days: days, years: years, plans: plans,
+      films: (lib.wish || []).length + (lib.watched || []).length
+    };
+  }
+
+  // 导入的内容比本机兜底快照更少（计划消失 / 记录变少）：从快照找回缺失部分。
+  // 只补缺失、不覆盖新内容；找回结果随下一次落盘写回文件与云端。
+  async function recoverLostContent(parsed) {
+    const backup = await loadBackupSnapshot();
+    if (!backup) return parsed;
+    let old;
+    try { old = parseMarkdown(backup.text); } catch (err) { return parsed; }
+    const now = contentScale(parsed);
+    const before = contentScale(old);
+    let recovered = '';
+    if (!now.plans && before.plans) {
+      parsed.plans = old.plans;
+      recovered += before.plans + ' 项计划';
+    }
+    if (now.films < before.films) {
+      const seen = new Set();
+      ['wish', 'watched'].forEach(function (kind) {
+        (parsed.library[kind] || []).forEach(function (item) {
+          seen.add(kind + '|' + (item.id || item.title));
+        });
+      });
+      let added = 0;
+      ['wish', 'watched'].forEach(function (kind) {
+        (old.library[kind] || []).forEach(function (item) {
+          const key = kind + '|' + (item.id || item.title);
+          if (!seen.has(key)) { parsed.library[kind].push(item); seen.add(key); added += 1; }
+        });
+      });
+      if (added) recovered += (recovered ? '、' : '') + added + ' 部电影';
+    }
+    // 逐日补回：新文件缺失的日期整条恢复；已有日期只补空白字段，绝不覆盖新输入。
+    let daysBack = 0;
+    Object.keys(old.years || {}).forEach(function (yKey) {
+      const oldYear = old.years[yKey];
+      const newYear = (parsed.years || {})[yKey];
+      if (!newYear) { parsed.years[yKey] = oldYear; daysBack += 1; return; }
+      if (!newYear.plan && oldYear.plan) newYear.plan = oldYear.plan;
+      Object.keys(oldYear.months || {}).forEach(function (mKey) {
+        const oldMonth = oldYear.months[mKey];
+        const newMonth = (newYear.months || {})[mKey];
+        if (!newMonth) { newYear.months[mKey] = oldMonth; daysBack += 1; return; }
+        if (!newMonth.plan && oldMonth.plan) newMonth.plan = oldMonth.plan;
+        if (!newMonth.income && oldMonth.income) newMonth.income = oldMonth.income;
+        Object.keys(oldMonth.days || {}).forEach(function (dKey) {
+          const oldDay = oldMonth.days[dKey];
+          const newDay = (newMonth.days || {})[dKey];
+          if (!newDay) { newMonth.days[dKey] = oldDay; daysBack += 1; return; }
+          ['mood', 'weather', 'journal', 'highlights', 'next'].forEach(function (field) {
+            if (!(newDay[field] || '').trim() && (oldDay[field] || '').trim()) {
+              newDay[field] = oldDay[field];
+              daysBack += 1;
+            }
+          });
+          if (!(newDay.expenses || []).length && (oldDay.expenses || []).length) {
+            newDay.expenses = oldDay.expenses;
+            daysBack += 1;
+          }
+        });
+      });
+    });
+    if (daysBack) recovered += (recovered ? '、' : '') + '部分日历记录';
+    if (recovered) {
+      parsed.__recovered = recovered;
+    }
+    return parsed;
+  }
+
   /* ---------------- 云端同步（GitHub 私有仓库 · PAT） ---------------- */
 
   function hasLocalContent() {
     const stats = countData();
     return stats.years > 0 || stats.days > 0 || hasLibraryContent() ||
-      !!(state.plans && state.plans.length);
+      !!(state.plans && state.plans.length) || !!(state.passthrough && state.passthrough.length);
   }
 
   function cloudRepoLabel() {
@@ -1845,6 +1987,7 @@
     CLOUD.inflight = false;
 
     if (res.ok) {
+      saveBackupSnapshot(text);
       CLOUD.sha = res.sha || CLOUD.sha;
       CLOUD.knownDigest = digest;
       CLOUD.status = 'idle';
@@ -1950,11 +2093,12 @@
     };
   }
 
-  function applyCloudContent(text, sha) {
-    const parsed = parseMarkdown(text);
+  async function applyCloudContent(text, sha) {
+    // 云端内容比本机快照少（旧版本客户端覆盖了云端）：先补缺再应用，绝不静默丢。
+    const parsed = await recoverLostContent(parseMarkdown(text));
     applyParsedContent(parsed);
-    // 云端文件缺生日而本机已设置：下一次推送把生日补进头部。
-    if (birthdayPending) {
+    // 云端文件缺生日而本机已设置 / 有找回内容：下一次推送补进文件。
+    if (birthdayPending || parsed.__recovered) {
       birthdayPending = false;
       scheduleCloudPush();
     }
@@ -2607,6 +2751,8 @@
     state.library = parsed.library || { wish: [], watched: [] };
     // 计划随文件走：导入即恢复总计划与阶段子计划（含时间与完成度）。
     state.plans = parsed.plans || [];
+    // 未识别章节同样随文件走：读回即保留，写回不丢。
+    state.passthrough = parsed.passthrough || [];
     if (parsed.color) state.color = parsed.color;
     // 生日随文件走：文件里有就用文件的；没有则保留本机设置并补写进文件。
     if (parsed.birthday) {
@@ -2814,17 +2960,18 @@
         text = await file.text();
       }
       if (text.trim()) {
-        parsed = parseMarkdown(text);
+        parsed = await recoverLostContent(parseMarkdown(text));
       } else {
         const current = countData();
         needsSync = current.years > 0 || current.days > 0 || hasLibraryContent() ||
-          !!(state.plans && state.plans.length);
+          !!(state.plans && state.plans.length) ||
+          !!(state.passthrough && state.passthrough.length);
       }
     }
 
     if (parsed) {
       applyParsedContent(parsed);
-      if (birthdayPending) {
+      if (birthdayPending || parsed.__recovered) {
         needsSync = true;
         birthdayPending = false;
       }
@@ -2957,7 +3104,7 @@
         setNotice('打开文件失败：' + (res.error || '未知错误'), true);
         return;
       }
-      const parsed = parseMarkdown(res.text || '');
+      const parsed = await recoverLostContent(parseMarkdown(res.text || ''));
       if (parsed.warnings) {
         setNotice('跳过 ' + parsed.warnings + ' 处异常日期', false);
       }
@@ -8984,6 +9131,14 @@
       }
     }
 
+    // 未识别章节原样写回：本版不认识的二级章节（未来功能 / 其他设备新版数据）
+    // 绝不能因为「不认识」就在保存时丢掉。
+    (state.passthrough || []).forEach(function (section) {
+      parts.push(section.heading);
+      section.lines.forEach(function (line) { parts.push(line); });
+      parts.push('');
+    });
+
     Object.keys(state.years)
       .map(Number)
       .filter(function (year) {
@@ -9057,6 +9212,19 @@
     let movieSection = null;
     let planLines = null; // 「## 计划」章节的原始行，章节结束后统一解析
     let parsedPlans = [];
+    // 未识别章节原样保留：旧版逻辑丢弃「## 计划」正是数据丢失的根因，
+    // 任何本版不认识的二级章节（未来功能 / 其他设备新版数据）都必须原样读回写回。
+    const passthrough = [];
+    let otherLines = null;
+    let otherHeading = '';
+
+    function endOther() {
+      if (otherLines) {
+        passthrough.push({ heading: otherHeading, lines: otherLines });
+        otherLines = null;
+        otherHeading = '';
+      }
+    }
 
     function ensureYear(y) {
       const key = String(y);
@@ -9135,11 +9303,13 @@
           if (!fence) fence = mark;
           else if (mark === fence) fence = '';
           if (planLines) planLines.push(line);
+          else if (otherLines) otherLines.push(line);
           else if (target) target.lines.push(line);
           return;
         }
         if (fence) {
           if (planLines) planLines.push(line);
+          else if (otherLines) otherLines.push(line);
           else if (target) target.lines.push(line);
           return;
         }
@@ -9155,6 +9325,10 @@
         } else {
           if (planLines) {
             planLines.push(line);
+            return;
+          }
+          if (otherLines) {
+            otherLines.push(line);
             return;
           }
           if (movieSection && /^\s*-/.test(line)) {
@@ -9175,6 +9349,16 @@
           if (window.PlanRecord) parsedPlans = PlanRecord.parsePlans(collected);
         } else {
           planLines.push(line);
+          return;
+        }
+      }
+      // 未识别章节同样在下一个结构标题处结束；三级标题属于章节内部，原样保留。
+      if (otherLines) {
+        if (/^##\s/.test(line) || /^###\s*(?:年度计划|月份\s*[·・])/.test(line) ||
+            /^####\s*(?:日期\s*[·・]|月计划|本月收入)/.test(line)) {
+          endOther();
+        } else {
+          otherLines.push(line);
           return;
         }
       }
@@ -9211,6 +9395,7 @@
 
       if (/^##\s*计划\s*$/.test(line)) {
         flush();
+        endOther();
         recognized = true;
         year = null;
         month = null;
@@ -9220,9 +9405,24 @@
         return;
       }
 
+      // 其他未识别的二级标题：进入原样保留模式（含子标题与正文）。
+      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|年度\s*[·・])/.test(line)) {
+        flush();
+        endOther();
+        recognized = true;
+        year = null;
+        month = null;
+        day = null;
+        movieSection = null;
+        otherHeading = line;
+        otherLines = [];
+        return;
+      }
+
       match = /^##\s*(想看的电影|看过的电影)\s*$/.exec(line);
       if (match) {
         flush();
+        endOther();
         recognized = true;
         year = null;
         month = null;
@@ -9396,6 +9596,7 @@
     });
 
     flush();
+    endOther();
     if (planLines && window.PlanRecord) {
       parsedPlans = PlanRecord.parsePlans(planLines);
       planLines = null;
@@ -9420,7 +9621,8 @@
       github: github && github.token && github.full ? github : null,
       warnings: warnings,
       library: library,
-      plans: parsedPlans
+      plans: parsedPlans,
+      passthrough: passthrough
     };
   }
 
@@ -9432,8 +9634,8 @@
     }
     if (dirty && !window.confirm('导入会替换当前未同步的内容，继续吗？')) return;
 
-    file.text().then(function (text) {
-      const parsed = parseMarkdown(text);
+    file.text().then(async function (text) {
+      const parsed = await recoverLostContent(parseMarkdown(text));
       applyParsedContent(parsed);
       fileHandle = null;
       pendingHandle = null;
@@ -9455,6 +9657,7 @@
       setNotice('已导入 ' + file.name + ' · 未连接文件' +
         (supportsFsa ? '，点「选择保存位置」选中该文件即可自动同步' : '，修改需导出') +
         (parsed.warnings ? '，跳过 ' + parsed.warnings + ' 处异常日期' : '') +
+        (parsed.__recovered ? '，已从本机备份找回 ' + parsed.__recovered : '') +
         (inlineInfo.count ? ' · 含 ' + inlineInfo.count + ' 张内嵌大图，可在设置里一键外置瘦身' : ''), false);
       if (CLOUD.cfg) scheduleCloudPush();
     }).catch(function (err) {

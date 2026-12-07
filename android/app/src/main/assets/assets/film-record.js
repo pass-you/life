@@ -87,6 +87,9 @@
   function parseMovieLine(line, fallbackDate) {
     const text = String(line || '').replace(/^\s*-\s*/, '').replace(/\s+$/, '');
     if (!text) return null;
+    // 计划章节的结构行（- 开始：… / - 阶段：…）不是电影：旧版解析曾把它们
+    // 当成片名混进收藏清单，这里从源头拒收，污染文件导入时自动过滤。
+    if (/^(开始|结束|状态|阶段)：/.test(text)) return null;
     let parts = text.split(/\s+·\s+/).map(function (part) { return part.trim(); });
     // 旧版导出的个别行少了「·」分隔：标题、年份、评分粘在一起
     // （如「杀死比尔20038.0」「幽灵公主19978.3128」）。不拆开的话
