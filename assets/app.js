@@ -6762,6 +6762,8 @@
     let editField = null;
     let renderSeq = 0;
     let editing = false;
+    // 子阶段折叠状态：按节点引用记忆，重渲染 / 删除 / 排序都不丢；默认全部收起。
+    const expanded = new Set();
 
     // 当前编辑草稿：退出编辑（保存 / 返回 / 关闭浮层 / 切换编辑）时自动提交，
     // 与页面其它记录的即时保存语义一致，绝不静默丢弃用户输入。
@@ -6840,10 +6842,20 @@
         const key = path.join('.');
         const info = PlanRecord.countdownInfo(node);
         const done = node.progress >= 100;
+        const kids = node.children.length;
+        const open = kids > 0 && expanded.has(node);
         const timeText = (node.start !== null ? PlanRecord.formatTime(node.start) : '未设开始') +
           ' → ' + (node.end !== null ? PlanRecord.formatTime(node.end) : '不限截止');
-        let html = '<div class="plan-item' + (done ? ' is-done' : '') + '" data-path="' + key + '">' +
+        let html = '<div class="plan-item' + (done ? ' is-done' : '') +
+          (open ? ' is-open' : '') + '" data-path="' + key + '">' +
           '<div class="plan-item-head">' +
+          (kids
+            ? '<button type="button" class="plan-fold-toggle" aria-expanded="' +
+              (open ? 'true' : 'false') + '" aria-controls="plan-fold-' + key +
+              '" title="展开 / 收起子阶段" aria-label="展开或收起 ' + kids + ' 个子阶段">' +
+              '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6"/></svg>' +
+              '<span>' + kids + '</span></button>'
+            : '') +
           '<span class="plan-countdown is-' + info.kind + '" data-cd="' + key + '">' +
           esc(info.text) + '</span>' +
           '<span class="plan-percent">' + node.progress + '%</span>' +
@@ -6861,10 +6873,11 @@
           '<div class="plan-bar" aria-hidden="true"><span class="plan-bar-fill" style="width:' +
           node.progress + '%"></span></div>' +
           '<p class="plan-time">' + esc(timeText) + '</p>';
-        if (node.children.length) {
-          html += '<div class="plan-children">' + node.children.map(function (child, i) {
-            return nodeHtml(child, path.concat(i));
-          }).join('') + '</div>';
+        if (kids) {
+          html += '<div class="plan-fold" id="plan-fold-' + key + '"><div class="plan-fold-inner">' +
+            '<div class="plan-children">' + node.children.map(function (child, i) {
+              return nodeHtml(child, path.concat(i));
+            }).join('') + '</div></div></div>';
         }
         return html + '</div>';
       }
@@ -7033,6 +7046,18 @@
     }
 
     body.addEventListener('click', function (event) {
+      // 折叠钮：只切类与 aria，不重建 DOM，让 grid 轨道过渡完整播完。
+      const fold = event.target.closest('.plan-fold-toggle');
+      if (fold) {
+        const item = fold.closest('.plan-item');
+        const node = item && planNodeAt(item.dataset.path.split('.').map(Number));
+        if (!node) return;
+        const open = !item.classList.contains('is-open');
+        item.classList.toggle('is-open', open);
+        fold.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (open) expanded.add(node); else expanded.delete(node);
+        return;
+      }
       const tool = event.target.closest('.plan-tool');
       if (!tool) return;
       const item = tool.closest('.plan-item');
@@ -7048,6 +7073,7 @@
       } else if (act === 'edit') {
         openEditor(path);
       } else if (act === 'child') {
+        expanded.add(node); // 新建子阶段后自动展开父级，保存回来立刻可见。
         openEditor(null, path);
       } else if (act === 'del') {
         const message = node.children.length

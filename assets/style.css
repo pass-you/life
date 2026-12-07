@@ -3484,6 +3484,69 @@ body.modal-open {
   font-variant-numeric: tabular-nums;
 }
 
+/* 子阶段折叠：grid 轨道 0fr↔1fr 过渡高度，内容只渐隐不重排，动画全程合成器友好。 */
+.plan-fold-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.plan-fold-toggle:hover {
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+  background: var(--accent-ghost);
+}
+
+.plan-fold-toggle svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.28s ease;
+}
+
+.plan-item.is-open > .plan-item-head .plan-fold-toggle svg {
+  transform: rotate(90deg);
+}
+
+.plan-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.28s ease;
+}
+
+.plan-fold-inner {
+  overflow: hidden;
+  min-height: 0;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.22s ease, visibility 0s linear 0.28s;
+}
+
+.plan-item.is-open > .plan-fold {
+  grid-template-rows: 1fr;
+}
+
+.plan-item.is-open > .plan-fold > .plan-fold-inner {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 0.22s ease;
+}
+
 .plan-children {
   margin-top: 12px;
   padding-left: 14px;
@@ -3720,6 +3783,16 @@ body.modal-open {
 
   .plan-children {
     padding-left: 10px;
+  }
+
+  .plan-fold-toggle {
+    padding: 5px 9px 5px 6px;
+    font-size: 12px;
+  }
+
+  .plan-fold-toggle svg {
+    width: 14px;
+    height: 14px;
   }
 
   .plan-field > span,
