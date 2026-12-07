@@ -6333,7 +6333,7 @@ body.modal-open {
 /* 双态选中：明确标出「当前显示的是哪种图」，避免地图/卫星反置误解 */
 .world-layer-toggle button.is-on {
   background: var(--accent);
-  color: var(--accent-ink, #fff);
+  color: #fff;
 }
 
 .world-source-btn {

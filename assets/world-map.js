@@ -1170,8 +1170,12 @@
               txt = '影像采集 ' + d.slice(0, 4) + '-' + d.slice(4, 6) + '（视野中心）';
               var res = parseFloat(a['RESOLUTION (M)']);
               if (isFinite(res) && res > 0) txt += ' · 分辨率 ' + res + ' m';
-            } else if (a.SRC_DATE2) {
-              txt = '影像采集 ' + String(a.SRC_DATE2) + '（视野中心）';
+            } else {
+              var d2 = String(a.SRC_DATE2 || '').trim();
+              // 部分区域接口返回字面 "Null"/空值，不能当日期展示
+              if (d2 && !/^null$/i.test(d2) && /\d/.test(d2)) {
+                txt = '影像采集 ' + d2 + '（视野中心）';
+              }
             }
           }
           idCache.set(key, txt);
