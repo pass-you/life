@@ -1594,8 +1594,10 @@
   // 状态平时收进「设置」对应栏目；只有通知或异常时浮出提示条，普通通知几秒后自动收起。
   let noticeTimer = 0;
   function updateStatusToast() {
+    // 离线是常态不是异常：不常驻提示条（首次转离线时一次性通知），
+    // 状态留在「设置 · 云端同步」，网络恢复后自动补同步。
     const cloudAlert = !!CLOUD.cfg && (CLOUD.status === 'conflict' || CLOUD.status === 'auth' ||
-      CLOUD.status === 'offline' || CLOUD.status === 'error');
+      CLOUD.status === 'error');
     const fileAlert = !!noticeText || syncState === 'error' ||
       (!fileHandle && !bridgeFile() && dirty);
     fileStatus.hidden = !fileAlert;
@@ -1774,15 +1776,23 @@
     clearTimeout(CLOUD.timer);
     CLOUD.timer = setTimeout(function () {
       CLOUD.timer = 0;
+      // 仍然断网：不发请求（避免弱网悬挂 25s），继续退避等 online 事件。
+      if (navigator.onLine === false) { retryCloudPush(); return; }
       pushCloud();
     }, CLOUD.retryDelay);
   }
 
   function markCloudFailure(res) {
+    const wasOffline = CLOUD.status === 'offline';
     CLOUD.lastError = LifeGithubSync.describe(res);
     if (res.auth) CLOUD.status = 'auth';
     else if (res.offline || res.rateLimit) CLOUD.status = 'offline';
     else CLOUD.status = 'error';
+    // 首次转离线只通知一次（非错误、几秒后自动收起）；持续离线期间的
+    // 重试失败不再反复弹条，恢复联网由 online 事件自动补同步。
+    if (CLOUD.status === 'offline' && !wasOffline) {
+      setNotice('当前离线 · 更改已保存在本地，联网后自动同步', false);
+    }
     refreshCloudStatus();
   }
 
@@ -1801,6 +1811,12 @@
     }
     clearTimeout(CLOUD.timer);
     CLOUD.timer = 0;
+    // 断网快速路径：不 buildMarkdown、不发请求，直接记离线并退避。
+    if (navigator.onLine === false) {
+      markCloudFailure({ offline: true, error: '网络不可用' });
+      retryCloudPush();
+      return;
+    }
     if (flushVditorEditors()) {
       dirty = true;
       editRevision += 1;
@@ -1879,7 +1895,8 @@
   let cloudAssetsInflight = false;
 
   async function pushCloudAssets(text) {
-    if (!CLOUD.cfg || cloudAssetsInflight || !window.LifeGithubSync || !LifeGithubSync.pushAssets) return;
+    if (!CLOUD.cfg || cloudAssetsInflight || navigator.onLine === false ||
+        CLOUD.status === 'offline' || !window.LifeGithubSync || !LifeGithubSync.pushAssets) return;
     const refs = collectAssetRefs(text).filter(function (ref) {
       return !cloudAssetConfirmed.has(ref);
     });
@@ -1966,6 +1983,11 @@
   async function pullCloud(manual) {
     if (!CLOUD.cfg) {
       if (manual) openCloudPanel();
+      return;
+    }
+    // 后台拉取在断网时直接记离线，不发请求；手动重试仍实测网络。
+    if (!manual && navigator.onLine === false) {
+      markCloudFailure({ offline: true, error: '网络不可用' });
       return;
     }
     if (CLOUD.inflight) {
@@ -3223,14 +3245,14 @@
       // 标记前后容忍不可见字符（全角空格 \u3000、不换行空格 \u00a0、零宽空格 \u200b、
       // BOM \ufeff 等，微信/网页复制粘贴常混入）：不清理会绕过容错正则，
       // 任务行渲染成字面 [X] 并随写回永久污染 md。
-      const isListLine = /^\s*(?:>[ \t]?)*\s*(?:[-*+]|\d+[.)])(?:[\s​]|$|\[)/.test(line);
+      const isListLine = /^\s*(?:>[ \t]?)*\s*(?:[-*+]|\d+[.)])(?:[\s​]|$|[［【\[])/.test(line);
       const indent = (line.match(/^[ \t]*/)[0] || '').replace(/\t/g, '    ').length;
       if (isListLine && (indent < 4 || inList)) {
         inList = true;
         lines[i] = line.replace(
-          /^(\s*(?:>[ \t]?)*\s*)([-*+]|\d+[.)])([\s​]*)\[\s*([xX]?)\s*\](?!\()(?:[\s​]*)(.*)$/,
+          /^(\s*(?:>[ \t]?)*\s*)([-*+]|\d+[.)])([\s​]*)[［【\[]\s*([xXｘＸ]?)\s*[］】\]](?!\()(?:[\s​]*)(.*)$/,
           function (match, prefix, bullet, gap, mark, rest) {
-            return prefix + bullet + ' [' + (mark.toLowerCase() === 'x' ? 'x' : ' ') + '] ' +
+            return prefix + bullet + ' [' + (/^[xｘ]$/i.test(mark) ? 'x' : ' ') + '] ' +
               rest.replace(/[ \t]+$/, '');
           });
       } else if (!isListLine) {
@@ -3341,12 +3363,12 @@
    *    （重复标记），用户手写的其他文本不动。 */
   function healTaskCaretHtml(html) {
     return String(html || '').replace(
-      /(<li(?:\s[^>]*)?>(?:\s*<(?:wbr\s*\/?|p[^>]*)>)*)\[([^\[\]]*?(?:<wbr\s*\/?>)[^\[\]]*?)\](?!\()/g,
+      /(<li(?:\s[^>]*)?>(?:\s*<(?:wbr\s*\/?|p[^>]*)>)*)[［【\[]([^\[\]［］【】]*?(?:<wbr\s*\/?>)[^\[\]［］【】]*?)[］】\]](?!\()/g,
       function (match, lead, inner) {
         const wbrs = inner.match(/<wbr\s*\/?>/g);
         if (!wbrs) return match;
         const rest = inner.replace(/<wbr\s*\/?>/g, '').replace(/[\s​]/g, '');
-        if (rest !== '' && rest.toLowerCase() !== 'x') return match;
+        if (rest !== '' && !/^[xｘ]$/i.test(rest)) return match;
         return lead + '[' + (rest ? 'x' : ' ') + ']' + wbrs.join('');
       });
   }
@@ -3398,11 +3420,19 @@
    * 已是任务 li 的原样保留，[链接](url) 与行中 [文本] 不受影响。 */
   function normalizeTaskListHtml(html) {
     return String(html || '').replace(
-      /<li(\s[^>]*)?>((?:\s*<(?:wbr\s*\/?|p[^>]*)>)*)[\s​]*\[\s*([xX]?)\s*\](?!\()(?:[\s​]*)/gi,
-      function (match, attrs, lead, mark) {
+      // 中文输入法（搜狗/百度/Gboard 中文模式）打出的是全角［］/【】与全角ｘ，
+      // 一并认作任务标记；括号内容仅限空/x，【重要】这类正常文本不受影响。
+      // 可选的重复列表标记前缀（spin 竞态残留的 "- ［ ］"）仅在与 li 自身
+      // data-marker 一致时剥掉，用户手写的其他字面前缀不动。
+      /<li(\s[^>]*)?>((?:\s*<(?:wbr\s*\/?|p[^>]*)>)*)[\s​]*(?:​)?((?:[-*+]|\d+[.)])[ \t​]+)?[\s​]*[［【\[]\s*([xXｘＸ]?)\s*[］】\]](?!\()(?:[\s​]*)/gi,
+      function (match, attrs, lead, dup, mark) {
         const a = attrs || '';
         if (a.indexOf('vditor-task') !== -1) return match;
-        const checked = mark.toLowerCase() === 'x';
+        if (dup) {
+          const m = /\bdata-marker="([^"]*)"/.exec(a);
+          if (!m || m[1] !== dup.trim()) return match;
+        }
+        const checked = /^[xｘ]$/i.test(mark);
         let out = a;
         if (/\sclass=["'][^"']*["']/.test(out)) {
           out = out.replace(/\sclass=["']([^"']*)["']/, function (m, cls) {
@@ -4365,7 +4395,8 @@
   }
 
   async function fetchCloudAssetBytes(ref) {
-    if (!CLOUD.cfg || !window.LifeGithubSync || !LifeGithubSync.fetchAsset) return null;
+    if (!CLOUD.cfg || navigator.onLine === false || CLOUD.status === 'offline' ||
+        !window.LifeGithubSync || !LifeGithubSync.fetchAsset) return null;
     const res = await LifeGithubSync.fetchAsset(CLOUD.cfg, ref);
     if (res && res.ok && res.exists && res.bytes) {
       const ext = ref.slice(ref.lastIndexOf('.') + 1).toLowerCase();
@@ -4452,9 +4483,15 @@
       return null;
     })();
     imageSrcCache.set(key, task);
-    // 失败不长期缓存：云端稍后补上附件 / 用户连接目录后，重进页面即可再解析。
+    // 失败结果保留 30 秒：编辑器每次按键 spin 重建 DOM 时，缺失附件不再
+    // 立刻回源云端（弱网下每个请求悬挂 25s，越打字堆积越多拖慢页面）；
+    // 30 秒后自动失效，云端补上附件 / 用户连接目录后可再解析。
     task.then(function (value) {
-      if (!value && imageSrcCache.get(key) === task) imageSrcCache.delete(key);
+      if (!value && imageSrcCache.get(key) === task) {
+        setTimeout(function () {
+          if (imageSrcCache.get(key) === task) imageSrcCache.delete(key);
+        }, 30000);
+      }
     });
     return task;
   }
@@ -9770,6 +9807,19 @@
     else if (CLOUD.cfg) pullCloud(false);
   });
   window.addEventListener('pagehide', flushCloudOnHide);
+  // 网络恢复：立即补一次拉取（本地有改动会接着推送），不等退避定时器。
+  window.addEventListener('online', function () {
+    if (!CLOUD.cfg) return;
+    CLOUD.retryDelay = 0;
+    clearTimeout(CLOUD.timer);
+    CLOUD.timer = 0;
+    if (CLOUD.status === 'offline') CLOUD.status = 'idle';
+    pullCloud(false);
+  });
+  window.addEventListener('offline', function () {
+    if (!CLOUD.cfg) return;
+    markCloudFailure({ offline: true, error: '网络已断开' });
+  });
   render();
   openMovieFromQuery();
   LifeBridgeClient.detect().then(function () {
