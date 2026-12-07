@@ -1805,7 +1805,7 @@
     refreshCloudStatus();
   }
 
-  async function pushCloud() {
+  async function pushCloud(force) {
     const cfg = CLOUD.cfg;
     if (!cfg) return;
     if (CLOUD.inflight) {
@@ -1840,6 +1840,32 @@
       // 正文没变但上次有附件没推上去（断网等）：补推。
       pushCloudAssets(text);
       return;
+    }
+
+    // 数据安全闸（2026-12-07 空文件覆盖事故）：本地没有任何记录时，
+    // 绝不把空文件自动推上云端；先回读云端，云端有记录就恢复本地。
+    // 只有冲突弹窗里明确选择「保留本地并覆盖云端」(force) 才允许清空。
+    if (!force && !hasLocalContent() && CLOUD.sha) {
+      CLOUD.inflight = true;
+      CLOUD.status = 'pulling';
+      refreshCloudStatus();
+      let remote;
+      try {
+        remote = await LifeGithubSync.pull(cfg);
+      } catch (err) {
+        remote = { ok: false, error: err && err.message ? err.message : '读取失败' };
+      }
+      CLOUD.inflight = false;
+      if (!remote.ok) {
+        markCloudFailure(remote);
+        if (remote.offline || remote.rateLimit) retryCloudPush();
+        return;
+      }
+      if (remote.exists && cloudTextHasContent(remote.text)) {
+        applyCloudContent(remote.text, remote.sha);
+        setNotice('本地为空 · 已自动恢复云端记录，未推送空文件', false);
+        return;
+      }
     }
 
     CLOUD.inflight = true;
@@ -1959,6 +1985,12 @@
     };
   }
 
+  // 判定 md 是否含真实记录：文件头与元信息（主题色/生日/token）不算。
+  // 所有记录章节都是二级标题；被清空的事故文件只剩 "# 人生日历" 与元信息。
+  function cloudTextHasContent(text) {
+    return /^## /m.test(String(text || ''));
+  }
+
   function applyCloudContent(text, sha) {
     const parsed = parseMarkdown(text);
     applyParsedContent(parsed);
@@ -2058,6 +2090,12 @@
     // 必须先于 revision 检查——编辑器后台渲染也会推进 revision，
     // 云端没变时绝不能因此弹「发现冲突」。
     if (CLOUD.knownDigest && remoteDigest === CLOUD.knownDigest) {
+      // 本地为空而云端有完整记录：恢复而不是把空内容推上去（数据安全闸）。
+      if (!hasLocalContent() && cloudTextHasContent(res.text)) {
+        applyCloudContent(res.text, res.sha);
+        setNotice('本地为空 · 已恢复云端完整记录，未推送空内容', false);
+        return;
+      }
       CLOUD.sha = res.sha;
       CLOUD.status = 'idle';
       LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: CLOUD.knownDigest });
@@ -2180,6 +2218,9 @@
     document.addEventListener('keydown', onKey);
 
     overlay.querySelector('[data-cloud-keep="local"]').addEventListener('click', function () {
+      // 本机为空而云端有完整记录：这正是 2026-12-07 清空事故的路径，必须显式确认。
+      if (!hasLocalContent() && cloudTextHasContent(remoteText || '') &&
+          !window.confirm('本机当前没有任何记录，保留本地会清空云端的全部记录。确定继续吗？')) return;
       closeCloudModal(overlay);
       document.removeEventListener('keydown', onKey);
       CLOUD.sha = remoteSha || null;
@@ -2187,10 +2228,12 @@
       CLOUD.knownDigest = '';
       refreshCloudStatus();
       setNotice('正在用本地内容覆盖云端…', false);
-      pushCloud();
+      pushCloud(true);
     });
 
     overlay.querySelector('[data-cloud-keep="remote"]').addEventListener('click', function () {
+      if (!cloudTextHasContent(remoteText || '') && hasLocalContent() &&
+          !window.confirm('云端文件没有任何记录，使用云端会清空本机全部记录。确定继续吗？')) return;
       closeCloudModal(overlay);
       document.removeEventListener('keydown', onKey);
       applyCloudContent(remoteText || '', remoteSha || null);
@@ -2883,6 +2926,24 @@
       setNotice('无法选择保存位置：' + (res.error || '未知错误'), true);
       return;
     }
+    // 所选位置已有完整记录而本页为空：直接打开该文件，绝不覆盖（数据安全闸）。
+    const existing = await bridgeCallChecked(function () {
+      return LifeBridgeClient.restoreSavedFile();
+    });
+    const existingText = existing && existing.ok && typeof existing.text === 'string' ? existing.text : '';
+    if (cloudTextHasContent(existingText)) {
+      if (!hasLocalContent()) {
+        await attachBridgeFile(res.name, true);
+        setNotice('所选文件已有完整记录 · 已直接打开并继续同步，未覆盖', false);
+        return;
+      }
+      const same = window.LifeGithubSync &&
+        LifeGithubSync.digest(existingText) === LifeGithubSync.digest(buildMarkdown());
+      if (!same && !window.confirm('所选文件里已有另一份日历记录，继续会用当前页面内容覆盖它。确定覆盖吗？')) {
+        setNotice('已取消连接 · 文件未被改动', false);
+        return;
+      }
+    }
     const write = await bridgeCallChecked(function () {
       return LifeBridgeClient.writeFile(buildMarkdown());
     });
@@ -2931,6 +2992,27 @@
       return;
     }
     clearTimeout(hintTimer);
+    // 所选文件已有完整记录而本页为空：直接打开，绝不覆盖（数据安全闸）。
+    let existingText = '';
+    try {
+      const existingFile = await handle.getFile();
+      if (existingFile.size > 0 && existingFile.size <= MD_MAX_BYTES) {
+        existingText = await existingFile.text();
+      }
+    } catch (err) { existingText = ''; }
+    if (cloudTextHasContent(existingText)) {
+      if (!hasLocalContent()) {
+        await attachHandle(handle, true);
+        setNotice('所选文件已有完整记录 · 已直接打开并继续同步，未覆盖', false);
+        return;
+      }
+      const same = window.LifeGithubSync &&
+        LifeGithubSync.digest(existingText) === LifeGithubSync.digest(buildMarkdown());
+      if (!same && !window.confirm('所选文件里已有另一份日历记录，继续会用当前页面内容覆盖它。确定覆盖吗？')) {
+        setNotice('已取消连接 · 文件未被改动', false);
+        return;
+      }
+    }
     try {
       await writeHandle(handle, buildMarkdown());
     } catch (err) {
