@@ -1665,6 +1665,34 @@
       return;
     }
     clearTimeout(syncTimer);
+    // 数据安全闸（本地文件半边）：页面没有任何记录时绝不覆写磁盘上已有完整记录的文件。
+    // 云端推送已有同样的闸（pushCloud），但空页面 → 本地文件的自动同步是 2026-12-07
+    // 16:06 本地 md 被清空的通道：先回读文件，有完整记录就恢复页面而不是写空。
+    if (!hasLocalContent()) {
+      let diskText = '';
+      try {
+        if (fileHandle.bridge) {
+          const res = await LifeBridgeClient.restoreSavedFile();
+          if (res.ok && typeof res.text === 'string') diskText = res.text;
+        } else {
+          const diskFile = await fileHandle.getFile();
+          if (diskFile.size > 0 && diskFile.size <= MD_MAX_BYTES) diskText = await diskFile.text();
+        }
+      } catch (err) { diskText = ''; }
+      if (cloudTextHasContent(diskText)) {
+        applyParsedContent(parseMarkdown(diskText));
+        currentKey = '';
+        dirty = false;
+        syncQueued = false;
+        syncState = 'idle';
+        syncError = '';
+        render();
+        refreshMovieEntry();
+        refreshMusicEntry();
+        setNotice('页面为空 · 已从文件恢复完整记录，未写入空内容', false);
+        return;
+      }
+    }
     syncInFlight = true;
     syncQueued = false;
     const revision = editRevision;
