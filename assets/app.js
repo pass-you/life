@@ -6747,8 +6747,7 @@
     overlay.innerHTML =
       '<div class="expense-sheet plan-sheet">' +
       '<div class="expense-head"><div><p class="eyebrow">计划</p>' +
-      '<h2 id="plan-title">我的计划</h2>' +
-      '<p class="sub">总计划与阶段拆解 · 倒计时实时更新</p></div>' +
+      '<h2 id="plan-title">我的计划</h2></div>' +
       '<button type="button" class="expense-close" aria-label="关闭计划">×</button></div>' +
       '<div class="plan-body" id="plan-body"></div>' +
       '<div class="plan-foot" id="plan-foot">' +
