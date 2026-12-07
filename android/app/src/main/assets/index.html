@@ -12,6 +12,10 @@
   <link rel="preconnect" href="https://image.tmdb.org" crossorigin>
   <link rel="preconnect" href="https://images.metahub.space" crossorigin>
   <link rel="dns-prefetch" href="https://api.tmdb.org">
+  <!-- 音乐封面 / 试听 CDN 提前建连：打开「音乐」时首屏封面不用再等 DNS + TLS。 -->
+  <link rel="preconnect" href="https://is1-ssl.mzstatic.com" crossorigin>
+  <link rel="dns-prefetch" href="https://itunes.apple.com">
+  <link rel="dns-prefetch" href="https://audio-ssl.itunes.apple.com">
   <link rel="dns-prefetch" href="https://v3-cinemeta.strem.io">
   <link rel="stylesheet" href="assets/vendor/vditor/dist/index.css">
   <link rel="stylesheet" href="assets/style.css">
@@ -94,6 +98,8 @@
   <script src="assets/film-identity.js"></script>
   <script src="assets/film-record.js"></script>
   <script src="assets/plan-record.js"></script>
+  <script src="assets/music-source.js"></script>
+  <script src="assets/music-record.js"></script>
   <script src="assets/app.js"></script>
 </body>
 </html>
