@@ -6586,11 +6586,58 @@ body.modal-open {
 }
 
 .world-sec {
-  margin-top: 18px;
+  margin-top: 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+}
+
+.world-sec > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.world-sec > summary::-webkit-details-marker {
+  display: none;
+}
+
+.world-sec > summary::after {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg);
+  transition: transform 0.15s;
+}
+
+.world-sec[open] > summary::after {
+  transform: rotate(45deg);
+}
+
+.world-sec > summary:hover h3 {
+  color: var(--accent-ink);
+}
+
+.world-sec > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.world-sec-body {
+  padding: 2px 14px 12px;
 }
 
 .world-sec h3 {
-  margin: 0 0 8px;
+  margin: 0;
   padding-left: 9px;
   border-left: 3px solid var(--accent);
   font-size: 14.5px;
@@ -6635,11 +6682,7 @@ body.modal-open {
 
 /* 汇率计算器（国家详情内） */
 .world-fx {
-  margin-top: 8px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--bg);
+  margin-top: 0;
 }
 
 .world-fx-select {
@@ -6838,11 +6881,7 @@ body.modal-open {
 
 /* 留学动态（实时新闻） */
 .world-news {
-  margin-top: 8px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--bg);
+  margin-top: 0;
 }
 
 .world-news-status {

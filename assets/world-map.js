@@ -1350,6 +1350,15 @@
 
     /* ----- 国家详情页 ----- */
 
+    // 区块折叠状态：默认只展开「国家简介」，会话内切换国家时保留用户的展开选择
+    var secOpen = { intro: true };
+
+    function secHtml(id, title, inner, extraCls) {
+      return '<details class="world-sec' + (extraCls ? ' ' + extraCls : '') + '" data-sec="' + id + '"' +
+        (secOpen[id] ? ' open' : '') + '><summary><h3>' + esc(title) + '</h3></summary>' +
+        '<div class="world-sec-body">' + inner + '</div></details>';
+    }
+
     function studyReqHtml(text) {
       var m = /^([\s\S]*?)研究生[：:]\s*([\s\S]*)$/.exec(text);
       if (m && /本科[：:]/.test(m[1])) {
@@ -1369,9 +1378,9 @@
         opts.push({ code: code, name: n });
       });
       if (!opts.length) {
-        return '<section class="world-sec"><h3>汇率换算</h3><p>本国流通货币即人民币，无需换算。</p></section>';
+        return secHtml('fx', '汇率换算', '<p>本国流通货币即人民币，无需换算。</p>');
       }
-      return '<section class="world-sec"><h3>汇率换算</h3>' +
+      return secHtml('fx', '汇率换算',
         '<div class="world-fx" data-code="' + opts[0].code + '" data-name="' + esc(opts[0].name) + '">' +
         (opts.length > 1 ? '<select class="world-fx-select" aria-label="选择货币">' + opts.map(function (o) {
           return '<option value="' + o.code + '" data-name="' + esc(o.name) + '">' + esc(o.name) + ' ' + o.code + '</option>';
@@ -1383,7 +1392,7 @@
         '<div class="world-fx-rate"></div>' +
         '</div>' +
         '<div class="world-fx-foot"><span class="world-fx-date"></span><button type="button" class="world-fx-refresh">刷新汇率</button></div>' +
-        '</div></section>';
+        '</div>');
     }
 
     function wireFx() {
@@ -1502,13 +1511,12 @@
     }
 
     function studyNewsHtml() {
-      return '<section class="world-sec"><h3>留学动态</h3>' +
-        '<div class="world-news">' +
+      return secHtml('news', '留学动态', '<div class="world-news">' +
         '<div class="world-news-status">正在获取最新留学动态…</div>' +
         '<ul class="world-news-list" hidden></ul>' +
         '<div class="world-news-foot"><span class="world-news-date"></span>' +
         '<button type="button" class="world-news-refresh">刷新动态</button></div>' +
-        '</div></section>';
+        '</div>');
     }
 
     function wireStudyNews(d) {
@@ -1585,16 +1593,13 @@
         (d.langs.length ? '<div><dt>语言</dt><dd>' + esc(d.langs.join('、')) + '</dd></div>' : '') +
         (d.currencies.length ? '<div><dt>货币</dt><dd>' + esc(d.currencies.join('、')) + '</dd></div>' : '') +
         '</dl>' +
-        '<section class="world-sec"><h3>国家简介</h3><p>' + esc(d.intro) + '</p></section>' +
-        '<section class="world-sec"><h3>语言</h3>' +
-        '<div class="world-req"><h4>官方语言</h4><p>' + esc(d.langOfficial) + '</p></div>' +
-        '<div class="world-req"><h4>民间使用</h4><p>' + esc(d.langFolk) + '</p></div>' +
-        '</section>' +
-        '<section class="world-sec"><h3>留学</h3>' +
-        '<div class="world-study-detail">' + studyDetailInner(d) + '</div>' +
-        '</section>' +
+        secHtml('intro', '国家简介', '<p>' + esc(d.intro) + '</p>') +
+        secHtml('lang', '语言',
+          '<div class="world-req"><h4>官方语言</h4><p>' + esc(d.langOfficial) + '</p></div>' +
+          '<div class="world-req"><h4>民间使用</h4><p>' + esc(d.langFolk) + '</p></div>') +
+        secHtml('study', '留学', studyDetailInner(d), 'world-study-detail') +
         studyNewsHtml() +
-        '<section class="world-sec"><h3>生活成本</h3><p>' + esc(d.livingCost) + '</p></section>' +
+        secHtml('living', '生活成本', '<p>' + esc(d.livingCost) + '</p>') +
         fxSectionHtml(d) +
         '<p class="world-note">费用为估算区间，申请前请以院校官网与使领馆最新要求为准；留学动态来自公开新闻检索，仅供参考。</p>' +
         '</div></div>';
@@ -1604,6 +1609,9 @@
       countryEl.querySelector('.world-country-scroll').scrollTop = 0;
       wireFx();
       wireStudyNews(d);
+      countryEl.querySelectorAll('details[data-sec]').forEach(function (sec) {
+        sec.addEventListener('toggle', function () { secOpen[sec.dataset.sec] = sec.open; });
+      });
       // 全屏详情盖住地图；先把视野飞到该国，关闭详情回到地图时即为该国视角
       flyTo(c.mx, c.my, Math.max(countryZoom(c), Math.min(view.z, 8)), 0, 0);
     }
