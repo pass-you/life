@@ -1,10 +1,15 @@
-/* 世界模块：仿百度地图的世界地图 + 国家详情页。
+/* 世界模块：世界地图 + 国家详情页。
  *
- * 底图直接使用百度地图公开瓦片（BD09 墨卡托投影，z3–z20，与百度官网同级精度），
- * 因此内置 WGS84 → GCJ02 → BD09ll → BD09MC 坐标换算，国家标签/定位与底图严格对齐。
- * 渲染采用「整数级瓦片网格 + 容器 transform 连续缩放」：拖动/捏合/滚轮每帧只改
- * 一个 transform，瓦片按 256px 网格缓存复用，缩放动画结束后切换到最近整数级锐化，
- * 与百度地图的手感和清晰度一致。国家标签是独立屏幕层，每帧重投影 + 碰撞去重。
+ * 底图双源：中国境内与海外低级别（z3–z8）用高德公开瓦片（中文注记），
+ * 海外 z9–z18 用 Esri 街道图、卫星层全球用 Esri 影像 + 边界注记叠加
+ * （标准 Web Mercator；百度/高德海外高级别均为空白占位图，故弃用）。
+ * 空白占位瓦片自动检测隐藏，露出父级垫底，任何级别都不白屏。
+ *
+ * 渲染：整数级瓦片网格 + 容器 transform 连续缩放。拖动/捏合/滚轮每帧只改
+ * 一个 transform；同时保留父级（z-1、z-2）已加载瓦片垫底，新级别瓦片加载
+ * 完成前视野始终有图，缩放不闪白；新瓦片淡入，避免生硬跳变。
+ * 国家标签是独立屏幕层，每帧重投影 + 碰撞去重；按下时记录国家代码，
+ * 抬起原位即打开国家页（标签池复用不会吞掉点击）。
  *
  * 数据：window.WorldData（assets/world-data.js，250 个国家/地区）；
  * 国旗：assets/vendor/flags/{code}-40.png（地图）/ -160.png（详情页），全部本地。
@@ -12,101 +17,32 @@
 (function (root) {
   'use strict';
 
-  /* ---------- 坐标换算（与百度官方 JS 算法一致，已用真实瓦片核对） ---------- */
+  /* ---------- 标准 Web Mercator 投影 ---------- */
 
-  var LLBAND = [75, 60, 45, 30, 15, 0];
-  var LL2MC = [
-    [-0.0015702102444, 111320.7020616939, 1704480524535203, -10338987376042340, 26112667856603880, -35149669176653700, 26595700718403920, -10725012454188240, 1800819912950474, 82.5],
-    [0.0008277824516172526, 111320.7020463578, 647795574.6671607, -4082003173.641316, 10774905663.51142, -15171875531.51559, 12053065338.62167, -5124939663.577472, 913311935.9512032, 67.5],
-    [0.00337398766765, 111320.7020202162, 4481351.045890365, -23393751.19931662, 79682215.47186455, -115964993.2797253, 97236711.15602145, -43661946.33752821, 8477230.501135234, 52.5],
-    [0.00220636496208, 111320.7020209128, 51751.86112841131, 3796838.990840637, 992013.7397791013, -1221952.21711287, 1340652.697009075, -620943.6990984312, 144416.9293806241, 37.5],
-    [-0.0003441963504368392, 111320.7020576856, 278.2353980772752, 2485758.690035394, 6070.750963243378, 54821.18345352118, 9540.606633304236, -2710.55326746645, 1405.483844121726, 22.5],
-    [-0.0003218135878613132, 111320.7020701615, 0.00369383431289, 823725.6402795718, 0.46104986909093, 2351.343141331292, 1.58060784298199, 8.77738589078284, 0.37238884252424, 7.45]
-  ];
-  var MC2LL = [
-    [1.410526172116255e-8, 0.00000898305509648872, -1.9939833816331, 200.9824383106796, -187.2403703815547, 91.6087516669843, -23.38765649603339, 2.57121317296198, -0.03801003308653, 17337981.2],
-    [-7.435856389565537e-9, 0.000008983055097726239, -0.78625201886289, 96.32687599759846, -1.85204757529826, -59.36935905485877, 47.40033549296737, -16.50741931063887, 2.28786674699375, 10260144.86],
-    [-3.030883460898826e-8, 0.000008983055099835726, 0.30071316287616, 59.74293618442277, 7.357984074871, -25.38371002664745, 13.45380521110908, -3.29883767235584, 0.32710905363475, 6856817.37],
-    [-1.981981304930552e-8, 0.000008983055099779535, 0.03278182852591, 40.31678527705744, 0.65659298677277, -4.44255534477492, 0.85341911805263, 0.12923347998204, -0.04625736007561, 4482777.06],
-    [3.09191371068437e-9, 0.000008983055096812155, 0.00006995724062, 23.10934304144901, -0.00023663490511, -0.6321817810242, -0.00663494467042, 0.03430082397953, -0.00466043876332, 2555164.4],
-    [2.890871144776878e-9, 0.000008983055095805407, -3.068298e-8, 7.47137025468032, -0.00000353937994, -0.02145144861037, -0.00001234426596, 0.00010322952773, -0.00000323890364, 826088.5]
-  ];
+  var R = 6378137;
+  var HALF = Math.PI * R;                 // 世界半宽（米）
+  var Y_LIMIT = R * Math.log(Math.tan(Math.PI / 4 + 85 * Math.PI / 360)); // ±85°
 
-  function convert(x, y, table) {
-    var f = null;
-    for (var i = 0; i < table.length; i += 1) {
-      if (Math.abs(y) >= table[i][9]) { f = table[i]; break; }
-    }
-    if (!f) f = table[table.length - 1];
-    var d = Math.abs(y) / f[9];
-    var v = f[2] + f[3] * d + f[4] * d * d + f[5] * d * d * d + f[6] * Math.pow(d, 4) +
-      f[7] * Math.pow(d, 5) + f[8] * Math.pow(d, 6);
+  function project(lat, lng) {
+    lat = Math.max(-85, Math.min(85, lat));
+    return {
+      x: lng * Math.PI / 180 * R,
+      y: R * Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360))
+    };
+  }
+
+  function unproject(x, y) {
     return [
-      (f[0] + f[1] * Math.abs(x)) * (x < 0 ? -1 : 1),
-      v * (y < 0 ? -1 : 1)
+      x / R * 180 / Math.PI,
+      (2 * Math.atan(Math.exp(y / R)) - Math.PI / 2) * 180 / Math.PI
     ];
   }
 
-  function lngLatToMc(lng, lat) {
-    lat = Math.max(-74, Math.min(74, lat));
-    return convert(lng, lat, LL2MC);
-  }
-
-  function mcToLngLat(x, y) {
-    return convert(x, y, MC2LL);
-  }
-
-  var X_PI = Math.PI * 3000 / 180;
-
-  function wgsToGcj(lng, lat) {
-    if (!(lng > 72.004 && lng < 137.8347 && lat > 0.8293 && lat < 55.8271)) return [lng, lat];
-    var a = 6378245.0, ee = 0.00669342162296594323;
-    function tLat(x, y) {
-      var r = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
-      r += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3;
-      r += (20 * Math.sin(y * Math.PI) + 40 * Math.sin(y / 3 * Math.PI)) * 2 / 3;
-      r += (160 * Math.sin(y / 12 * Math.PI) + 320 * Math.sin(y * Math.PI / 30)) * 2 / 3;
-      return r;
-    }
-    function tLng(x, y) {
-      var r = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
-      r += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3;
-      r += (20 * Math.sin(x * Math.PI) + 40 * Math.sin(x / 3 * Math.PI)) * 2 / 3;
-      r += (150 * Math.sin(x / 12 * Math.PI) + 300 * Math.sin(x / 30 * Math.PI)) * 2 / 3;
-      return r;
-    }
-    var dLat = tLat(lng - 105, lat - 35);
-    var dLng = tLng(lng - 105, lat - 35);
-    var rad = lat / 180 * Math.PI;
-    var magic = 1 - ee * Math.sin(rad) * Math.sin(rad);
-    var sq = Math.sqrt(magic);
-    dLat = (dLat * 180) / ((a * (1 - ee)) / (magic * sq) * Math.PI);
-    dLng = (dLng * 180) / (a / sq * Math.cos(rad) * Math.PI);
-    return [lng + dLng, lat + dLat];
-  }
-
-  function gcjToBd(lng, lat) {
-    var z = Math.sqrt(lng * lng + lat * lat) + 0.00002 * Math.sin(lat * X_PI);
-    var theta = Math.atan2(lat, lng) + 0.000003 * Math.cos(lng * X_PI);
-    return [z * Math.cos(theta) + 0.0065, z * Math.sin(theta) + 0.006];
-  }
-
-  // WGS84 经纬度 → 百度墨卡托米坐标（世界像素 = 米坐标 / 2^(18-z)）。
-  function project(lat, lng) {
-    var g = wgsToGcj(lng, lat);
-    var b = gcjToBd(g[0], g[1]);
-    var m = lngLatToMc(b[0], b[1]);
-    return { x: m[0], y: m[1] };
-  }
-
-
   /* ---------- 常量与工具 ---------- */
 
-  var MIN_Z = 3, MAX_Z = 20;           // 百度瓦片有效级别：z21 起为空白
-  var WORLD_LIMIT = 20037508.34 * 1.02; // 百度墨卡托 x 边界（约 ±2e7）
-  var Y_LIMIT = 16500000;               // 纬度 ±74 对应的 y 截断
-  var TILE_CACHE_MAX = 220;
-  var UDT = '20250101';
+  var MIN_Z = 3, MAX_Z = 18;   // 双源栅格瓦片有效级别（z19 起为空白占位图）
+  var TILE_CACHE_MAX = 420;
+  var FALLBACK_LEVELS = 2;     // 垫底父级层数：z-1、z-2
 
   function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
   function esc(s) {
@@ -115,15 +51,69 @@
     });
   }
   function easeInOut(t) { return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2; }
+  function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
 
+  // 瓦片源路由：中国境内用高德（中文注记、街道细节），海外低级别用高德
+  // 中文世界图，海外 z9+ 用 Esri 街道图（高德海外 z9 起为空白占位图）；
+  // 卫星层全球用 Esri 影像 + 边界注记叠加（高德卫星海外同样空白）。
+  var CN_BBOX = { w: 73, e: 135, s: 17, n: 54 };
+  function tileCenter(x, y, z) {
+    var n = Math.pow(2, z);
+    var lng = (x + 0.5) / n * 360 - 180;
+    var t = Math.PI * (1 - 2 * (y + 0.5) / n);
+    return [lng, Math.atan(Math.sinh(t)) * 180 / Math.PI];
+  }
+  function inChina(x, y, z) {
+    var c = tileCenter(x, y, z);
+    return c[0] >= CN_BBOX.w && c[0] <= CN_BBOX.e && c[1] >= CN_BBOX.s && c[1] <= CN_BBOX.n;
+  }
+  // layer: normal（路网）| sate（卫星）| road（卫星注记叠加）
   function tileUrl(layer, x, y, z) {
-    var host = 'https://maponline' + (Math.abs(x + y) % 4) + '.bdimg.com';
     if (layer === 'sate') {
-      return host + '/starpic/?qt=satepc&u=x=' + x + ';y=' + y + ';z=' + z +
-        ';v=009;type=sate&fm=46&udt=' + UDT;
+      return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/' + z + '/' + y + '/' + x;
     }
-    return host + '/tile/?qt=vtile&x=' + x + '&y=' + y + '&z=' + z +
-      '&styles=' + (layer === 'road' ? 'sl' : 'pl') + '&scaler=1&udt=' + UDT;
+    if (layer === 'road') {
+      return 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/' + z + '/' + y + '/' + x;
+    }
+    if (z <= 8 || inChina(x, y, z)) {
+      var n = (Math.abs(x + y) % 4) + 1;
+      return 'https://webrd0' + n + '.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x=' + x + '&y=' + y + '&z=' + z;
+    }
+    return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/' + z + '/' + y + '/' + x;
+  }
+
+  // 空白瓦片检测（加载后读 16×16 缩样像素）：高德空白占位＝近纯白均匀；
+  // Esri「Map data not yet available」＝低饱和灰底白字；全透明注记瓦片＝无内容。
+  // 命中即隐藏，露出父级垫底图，避免占位图盖住真实地图。
+  var blankCanvas = null;
+  function isBlankTile(img) {
+    try {
+      if (!blankCanvas) {
+        blankCanvas = document.createElement('canvas');
+        blankCanvas.width = 16;
+        blankCanvas.height = 16;
+      }
+      var cx = blankCanvas.getContext('2d', { willReadFrequently: true });
+      cx.clearRect(0, 0, 16, 16);
+      cx.drawImage(img, 0, 0, 16, 16);
+      var d = cx.getImageData(0, 0, 16, 16).data;
+      var sat = 0, aMax = 0, mn = 255, mx = 0, sum = 0;
+      for (var i = 0; i < d.length; i += 4) {
+        var r = d[i], g = d[i + 1], b = d[i + 2];
+        var s = Math.max(r, g, b) - Math.min(r, g, b);
+        if (s > sat) sat = s;
+        if (d[i + 3] > aMax) aMax = d[i + 3];
+        var lum = (r + g + b) / 3;
+        sum += lum;
+        if (lum < mn) mn = lum;
+        if (lum > mx) mx = lum;
+      }
+      var mean = sum / 256, range = mx - mn;
+      if (aMax === 0) return true;
+      if (range <= 1 && mean >= 245 && sat <= 12) return true;
+      if (sat <= 3 && range <= 20 && mean >= 150 && mean <= 230) return true;
+      return false;
+    } catch (err) { return false; } // 读像素异常时宁可显示，不吞真实瓦片
   }
 
   function fmtArea(km2) {
@@ -164,7 +154,7 @@
       '<button type="button" class="world-layer-btn" data-layer aria-label="切换卫星图">卫星</button>' +
       '<button type="button" class="world-home-btn" data-home aria-label="回到世界视图" title="回到世界视图">⌂</button>' +
       '<div class="world-scale"><span class="world-scale-bar"></span><span class="world-scale-text"></span></div>' +
-      '<div class="world-copy">© 百度地图 · 数据仅供参考</div>' +
+      '<div class="world-copy">© 高德地图 / Esri · 数据仅供参考</div>' +
       '</div>' +
       '<aside class="world-country" hidden></aside>' +
       '</div>';
@@ -193,7 +183,7 @@
     var view = { cx: home.x, cy: home.y, z: MIN_Z };
     var layer = 'normal'; // normal | sate
     var W = 0, H = 0;
-    var tileCache = new Map(); // key → {img, used}
+    var tileCache = new Map(); // key → {img, used, level, failed}
     var tileRangeKey = '';
     var renderQueued = false;
     var zoomAnim = null;   // {from,to,start,dur,ax,ay,sx,sy}
@@ -203,12 +193,13 @@
     var pinchBase = null;
     var dragMoved = 0;
     var lastMoves = [];
-    // setPointerCapture 会把 click 重定向到 mapEl（捕获目标），labelsEl 的 click
-    // 监听永远收不到国旗按钮——在 pointerdown 时记下按住的标签，pointerup 原位抬起即打开。
-    var pressFlag = null;  // {el,x,y}
+    // setPointerCapture 会把 click 重定向到 mapEl，labelsEl 收不到国旗按钮的 click；
+    // 且标签池每帧复用按钮，按住期间按钮可能改派给别国或被碰撞隐藏。
+    // 因此 pointerdown 时记下国家代码，pointerup 原位抬起即按代码打开。
+    var pressFlag = null;  // {code,x,y}
     var closed = false;
 
-    function scaleOf(z) { return Math.pow(2, z - 18); }
+    function scaleOf(z) { return Math.pow(2, z) * 256 / (2 * HALF); } // px / 米
 
     function measure() {
       W = mapEl.clientWidth;
@@ -219,13 +210,13 @@
       view.z = clamp(view.z, MIN_Z, MAX_Z);
       var s = scaleOf(view.z);
       var halfW = W / 2 / s, halfH = H / 2 / s;
-      view.cx = clamp(view.cx, -WORLD_LIMIT + Math.min(halfW, WORLD_LIMIT), WORLD_LIMIT - Math.min(halfW, WORLD_LIMIT));
+      view.cx = clamp(view.cx, -HALF + Math.min(halfW, HALF), HALF - Math.min(halfW, HALF));
       view.cy = clamp(view.cy, -Y_LIMIT + Math.min(halfH, Y_LIMIT), Y_LIMIT - Math.min(halfH, Y_LIMIT));
     }
 
-    /* ----- 瓦片层：整数级网格 + pane transform ----- */
+    /* ----- 瓦片层：整数级网格 + 父级垫底 + pane transform ----- */
 
-    function ensureTile(key, url, tx, ty, zi, zIndex) {
+    function ensureTile(key, url, tx, ty, level, zi, zIndex) {
       var entry = tileCache.get(key);
       if (!entry) {
         var img = document.createElement('img');
@@ -233,20 +224,38 @@
         img.alt = '';
         img.draggable = false;
         img.decoding = 'async';
-        img.addEventListener('error', function () { img.style.visibility = 'hidden'; });
+        img.crossOrigin = 'anonymous'; // 空白检测要读像素，两源均带 CORS 头
+        entry = { img: img, used: 0, level: level, failed: false, blank: false };
+        img.addEventListener('load', function () {
+          if (isBlankTile(img)) {
+            entry.blank = true;
+            img.classList.remove('is-ready');
+            img.style.display = 'none';
+          } else {
+            img.classList.add('is-ready');
+          }
+        });
+        img.addEventListener('error', function () {
+          entry.failed = true;
+          img.style.display = 'none';
+        });
+        tileCache.set(key, entry);
         img.src = url;
         tilesEl.appendChild(img);
-        entry = { img: img, used: 0 };
-        tileCache.set(key, entry);
       }
+      var el = entry.img;
       entry.used = performance.now();
-      var px = tx * 256, py = -ty * 256 - 256; // 百度 y 向上，屏幕 y 向下
-      if (entry.px !== px || entry.py !== py) {
-        entry.px = px; entry.py = py;
-        entry.img.style.left = px + 'px';
-        entry.img.style.top = py + 'px';
+      var factor = Math.pow(2, zi - level); // 父级瓦片在 pane 里放大铺满
+      var px = tx * 256 * factor - baseX, py = ty * 256 * factor - baseY;
+      var size = 256 * factor;
+      if (entry.px !== px || entry.py !== py || entry.size !== size) {
+        entry.px = px; entry.py = py; entry.size = size;
+        el.style.left = px + 'px';
+        el.style.top = py + 'px';
+        el.style.width = size + 'px';
+        el.style.height = size + 'px';
       }
-      entry.img.style.zIndex = zIndex;
+      el.style.zIndex = zIndex;
       return entry;
     }
 
@@ -257,7 +266,7 @@
         if (!keep.has(key)) old.push([key, entry.used]);
       });
       old.sort(function (a, b) { return a[1] - b[1]; });
-      var remove = tileCache.size - TILE_CACHE_MAX + 20;
+      var remove = tileCache.size - TILE_CACHE_MAX + 30;
       for (var i = 0; i < old.length && i < remove; i += 1) {
         var e = tileCache.get(old[i][0]);
         if (e) e.img.remove();
@@ -266,51 +275,71 @@
     }
 
     var paneZi = null;
+    // 视野锚点（pane 坐标原点，单位：当前整数级世界像素）。Chromium 合成层
+    // 坐标上限约 ±2^25 px，z18 全球像素达千万级，直接用世界坐标做 translate
+    // 会被钳制导致整屏空白；改为相对锚点的小坐标，换级/漂移过大时重锚。
+    var baseX = 0, baseY = 0;
 
     function renderTiles() {
       var zi = clamp(Math.round(view.z), MIN_Z, MAX_Z);
       var s = scaleOf(view.z);
       var paneScale = Math.pow(2, view.z - zi);
-      var offX = W / 2 - view.cx * s;
-      var offY = H / 2 + view.cy * s;
+      var si = scaleOf(zi);
+      var vcx = (view.cx + HALF) * si, vcy = (HALF - view.cy) * si;
+      var offX = W / 2 - (vcx - baseX) * paneScale;
+      var offY = H / 2 - (vcy - baseY) * paneScale;
       tilesEl.style.transform = 'translate(' + offX + 'px,' + offY + 'px) scale(' + paneScale + ')';
-      if (zi !== paneZi) { paneZi = zi; tileRangeKey = ''; }
+      if (zi !== paneZi || Math.abs(vcx - baseX) > 16384 || Math.abs(vcy - baseY) > 16384) {
+        paneZi = zi;
+        baseX = Math.round(vcx);
+        baseY = Math.round(vcy);
+        tileRangeKey = '';
+      }
 
-      var span = 256 * Math.pow(2, 18 - zi); // 每瓦片米数
-      var x0 = Math.floor((view.cx - W / 2 / s) / span) - 1;
-      var x1 = Math.floor((view.cx + W / 2 / s) / span) + 1;
-      var y0 = Math.floor((view.cy - H / 2 / s) / span) - 1;
-      var y1 = Math.floor((view.cy + H / 2 / s) / span) + 1;
-      var rangeKey = layer + '/' + zi + '/' + x0 + '/' + x1 + '/' + y0 + '/' + y1;
+      var span0 = 2 * HALF / Math.pow(2, zi);
+      var rangeKey = layer + '/' + zi + '/' +
+        Math.floor((view.cx + HALF - W / 2 / s) / span0) + '/' + Math.floor((view.cx + HALF + W / 2 / s) / span0) + '/' +
+        Math.floor((HALF - view.cy - H / 2 / s) / span0) + '/' + Math.floor((HALF - view.cy + H / 2 / s) / span0);
       if (rangeKey === tileRangeKey) return;
       tileRangeKey = rangeKey;
 
       var keep = new Set();
-      var maxTile = Math.pow(2, zi - 1); // 世界范围 ±2^(zi-1) 瓦
-      for (var tx = x0; tx <= x1; tx += 1) {
-        if (tx < -maxTile || tx >= maxTile) continue;
-        for (var ty = y0; ty <= y1; ty += 1) {
-          if (ty < -maxTile || ty >= maxTile) continue;
-          if (layer === 'sate') {
-            var ks = 'sate/' + zi + '/' + tx + '/' + ty;
-            keep.add(ks);
-            ensureTile(ks, tileUrl('sate', tx, ty, zi), tx, ty, zi, 1);
-            if (zi <= 18) {
-              var kr = 'road/' + zi + '/' + tx + '/' + ty;
+      // 当前级在最上，父级 z-1 / z-2 垫底：新瓦片没加载完时视野仍有图，不闪白。
+      for (var back = 0; back <= FALLBACK_LEVELS; back += 1) {
+        var L = zi - back;
+        if (L < MIN_Z) break;
+        var span = 2 * HALF / Math.pow(2, L); // 每瓦片米数
+        var x0 = Math.floor((view.cx + HALF - W / 2 / s) / span) - 1;
+        var x1 = Math.floor((view.cx + HALF + W / 2 / s) / span) + 1;
+        var y0 = Math.floor((HALF - view.cy - H / 2 / s) / span) - 1;
+        var y1 = Math.floor((HALF - view.cy + H / 2 / s) / span) + 1;
+        var maxTile = Math.pow(2, L);
+        var base = 30 - back * 10;
+        for (var tx = x0; tx <= x1; tx += 1) {
+          if (tx < 0 || tx >= maxTile) continue;
+          for (var ty = y0; ty <= y1; ty += 1) {
+            if (ty < 0 || ty >= maxTile) continue;
+            if (layer === 'sate') {
+              var ks = 'sate/' + L + '/' + tx + '/' + ty;
+              keep.add(ks);
+              ensureTile(ks, tileUrl('sate', tx, ty, L), tx, ty, L, zi, base);
+              var kr = 'road/' + L + '/' + tx + '/' + ty;
               keep.add(kr);
-              ensureTile(kr, tileUrl('road', tx, ty, zi), tx, ty, zi, 2);
+              ensureTile(kr, tileUrl('road', tx, ty, L), tx, ty, L, zi, base + 1);
+            } else {
+              var kn = 'pl/' + L + '/' + tx + '/' + ty;
+              keep.add(kn);
+              ensureTile(kn, tileUrl('normal', tx, ty, L), tx, ty, L, zi, base);
             }
-          } else {
-            var kn = 'pl/' + zi + '/' + tx + '/' + ty;
-            keep.add(kn);
-            ensureTile(kn, tileUrl('normal', tx, ty, zi), tx, ty, zi, 1);
           }
         }
       }
-      // 不在当前范围的瓦片立即隐藏；未加载完的直接取消请求，
-      // 避免连续缩放时过期瓦片排队占满连接，拖慢当前视野的加载。
+      // 不在当前范围的瓦片隐藏；未加载完的取消请求，避免过期瓦片占满连接。
       tileCache.forEach(function (entry, key) {
-        if (keep.has(key)) { entry.img.style.display = ''; return; }
+        if (keep.has(key)) {
+          if (!entry.failed && !entry.blank) entry.img.style.display = '';
+          return;
+        }
         if (!entry.img.complete) {
           entry.img.src = '';
           entry.img.remove();
@@ -389,8 +418,8 @@
 
     function renderHud() {
       zoomLabel.textContent = 'z' + Math.round(view.z);
-      var ll = mcToLngLat(view.cx, view.cy);
-      var metersPerPx = Math.pow(2, 18 - view.z) * Math.cos(ll[1] * Math.PI / 180);
+      var ll = unproject(view.cx, view.cy);
+      var metersPerPx = Math.cos(ll[1] * Math.PI / 180) / scaleOf(view.z);
       var target = 90 * metersPerPx;
       var pow = Math.pow(10, Math.floor(Math.log10(target)));
       var nice = target / pow >= 5 ? 5 * pow : target / pow >= 2 ? 2 * pow : pow;
@@ -413,7 +442,7 @@
       }
       if (zoomAnim) {
         var tz = clamp((now - zoomAnim.start) / zoomAnim.dur, 0, 1);
-        view.z = zoomAnim.from + (zoomAnim.to - zoomAnim.from) * easeInOut(tz);
+        view.z = zoomAnim.from + (zoomAnim.to - zoomAnim.from) * easeOut(tz);
         var sc = scaleOf(view.z);
         view.cx = zoomAnim.ax - (zoomAnim.sx - W / 2) / sc;
         view.cy = zoomAnim.ay + (zoomAnim.sy - H / 2) / sc;
@@ -451,7 +480,7 @@
       target = clamp(target, MIN_Z, MAX_Z);
       var s = scaleOf(view.z);
       zoomAnim = {
-        from: view.z, to: target, start: performance.now(), dur: dur || 240,
+        from: view.z, to: target, start: performance.now(), dur: dur || 200,
         ax: view.cx + (sx - W / 2) / s, ay: view.cy - (sy - H / 2) / s,
         sx: sx, sy: sy
       };
@@ -491,7 +520,7 @@
       dragMoved = 0;
       lastMoves = [];
       var downFlag = ev.target.closest ? ev.target.closest('.world-flag') : null;
-      pressFlag = downFlag ? { el: downFlag, x: ev.clientX, y: ev.clientY } : null;
+      pressFlag = downFlag ? { code: downFlag.dataset.code, x: ev.clientX, y: ev.clientY } : null;
       if (pointers.size === 2) {
         var pts = Array.from(pointers.values());
         pinchBase = {
@@ -503,6 +532,7 @@
         var s = scaleOf(view.z);
         pinchBase.ax = view.cx + (pinchBase.midX - rect.left - W / 2) / s;
         pinchBase.ay = view.cy - (pinchBase.midY - rect.top - H / 2) / s;
+        pressFlag = null;
       } else {
         pinchBase = null;
       }
@@ -542,8 +572,8 @@
         var pf = pressFlag;
         pressFlag = null;
         var lifted = Math.abs(ev.clientX - pf.x) + Math.abs(ev.clientY - pf.y);
-        if (dragMoved <= 8 && lifted <= 8 && pf.el.isConnected && pf.el.style.display !== 'none') {
-          openCountry(pf.el.dataset.code);
+        if (dragMoved <= 8 && lifted <= 8 && byCode[pf.code]) {
+          openCountry(pf.code);
           return;
         }
       }
@@ -566,17 +596,16 @@
     mapEl.addEventListener('wheel', function (ev) {
       ev.preventDefault();
       var rect = mapEl.getBoundingClientRect();
-      var step = clamp(-ev.deltaY, -180, 180) * 0.006;
+      var step = clamp(-ev.deltaY, -240, 240) * 0.0045;
       var base = zoomAnim ? zoomAnim.to : view.z;
-      var target = clamp(Math.round((base + step) * 2) / 2, MIN_Z, MAX_Z);
-      zoomTo(target, ev.clientX - rect.left, ev.clientY - rect.top, 200);
+      zoomTo(base + step, ev.clientX - rect.left, ev.clientY - rect.top, 180);
     }, { passive: false });
 
     mapEl.addEventListener('dblclick', function (ev) {
       if (ev.target.closest('.world-topbar, .world-ctrl, .world-layer-btn, .world-home-btn')) return;
       ev.preventDefault();
       var rect = mapEl.getBoundingClientRect();
-      zoomTo(Math.round(view.z) + 1, ev.clientX - rect.left, ev.clientY - rect.top, 280);
+      zoomTo(Math.round(view.z) + 1, ev.clientX - rect.left, ev.clientY - rect.top, 260);
     });
 
     labelsEl.addEventListener('click', function (ev) {
@@ -586,10 +615,10 @@
     });
 
     overlay.querySelector('[data-zoom="1"]').addEventListener('click', function () {
-      zoomTo(Math.round(view.z) + 1, W / 2, H / 2, 260);
+      zoomTo(Math.round(view.z) + 1, W / 2, H / 2, 240);
     });
     overlay.querySelector('[data-zoom="-1"]').addEventListener('click', function () {
-      zoomTo(Math.round(view.z) - 1, W / 2, H / 2, 260);
+      zoomTo(Math.round(view.z) - 1, W / 2, H / 2, 240);
     });
     overlay.querySelector('[data-home]').addEventListener('click', function () {
       closeCountry();

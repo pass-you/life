@@ -6696,7 +6696,7 @@
     entry.setAttribute('aria-label', '计划，' + active + ' 项进行中');
   }
 
-  // 世界入口与记账同款小圆按钮：打开仿百度地图的世界地图，国家标签可进国家详情页。
+  // 世界入口与记账同款小圆按钮：打开世界地图（高德/Esri 双源），国家标签可进国家详情页。
   const WORLD_ICON =
     '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
     '<circle cx="12" cy="12" r="8.6"/>' +

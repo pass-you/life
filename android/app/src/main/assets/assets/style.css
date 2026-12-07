@@ -6101,6 +6101,12 @@ body.modal-open {
   user-select: none;
   pointer-events: none;
   image-rendering: auto;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+
+.world-tile.is-ready {
+  opacity: 1;
 }
 
 .world-labels {
