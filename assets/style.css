@@ -6255,10 +6255,19 @@ body.modal-open {
   font-style: normal;
 }
 
-.world-ctrl {
+/* 右下控件组：± 缩放、地图/卫星双态、图源面板 */
+.world-tools {
   position: absolute;
   right: 14px;
-  bottom: 76px;
+  bottom: 34px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  z-index: 30;
+}
+
+.world-ctrl {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -6267,7 +6276,6 @@ body.modal-open {
   background: rgba(255, 255, 255, 0.96);
   box-shadow: 0 2px 8px rgba(20, 20, 30, 0.18);
   overflow: hidden;
-  z-index: 30;
 }
 
 .world-zoom-btn {
@@ -6293,7 +6301,140 @@ body.modal-open {
   font-variant-numeric: tabular-nums;
 }
 
-.world-layer-btn,
+.world-layer-toggle {
+  display: flex;
+  border: 1px solid rgba(60, 60, 67, 0.18);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 2px 8px rgba(20, 20, 30, 0.18);
+  overflow: hidden;
+}
+
+.world-layer-toggle button {
+  height: 34px;
+  padding: 0 12px;
+  border: 0;
+  background: none;
+  color: #3a3a40;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.world-layer-toggle button + button {
+  border-left: 1px solid rgba(60, 60, 67, 0.14);
+}
+
+.world-layer-toggle button:hover {
+  color: var(--accent-ink);
+}
+
+/* 双态选中：明确标出「当前显示的是哪种图」，避免地图/卫星反置误解 */
+.world-layer-toggle button.is-on {
+  background: var(--accent);
+  color: var(--accent-ink, #fff);
+}
+
+.world-source-btn {
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid rgba(60, 60, 67, 0.18);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 2px 8px rgba(20, 20, 30, 0.18);
+  color: #3a3a40;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.world-source-btn:hover,
+.world-source-btn.is-on {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.world-source-panel {
+  width: min(280px, calc(100vw - 28px));
+  padding: 10px;
+  border: 1px solid rgba(60, 60, 67, 0.16);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.98);
+  box-shadow: 0 8px 26px rgba(20, 20, 30, 0.22);
+}
+
+.world-source-title {
+  margin: 2px 4px 8px;
+  color: #8a8a92;
+  font-size: 11.5px;
+}
+
+.world-source-item {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.world-source-item:hover {
+  background: var(--accent-soft);
+}
+
+.world-source-item.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.world-source-item strong {
+  display: block;
+  color: #26262b;
+  font-size: 13px;
+}
+
+.world-source-item.is-on strong {
+  color: var(--accent-ink);
+}
+
+.world-source-item span {
+  display: block;
+  margin-top: 2px;
+  color: #55555c;
+  font-size: 11.5px;
+}
+
+.world-source-item em {
+  display: block;
+  margin-top: 2px;
+  color: #8a8a92;
+  font-size: 10.5px;
+  font-style: normal;
+}
+
+.world-source-refresh {
+  width: 100%;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(60, 60, 67, 0.18);
+  border-radius: 10px;
+  background: none;
+  color: #3a3a40;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.world-source-refresh:hover {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
 .world-home-btn {
   position: absolute;
   right: 14px;
@@ -6305,21 +6446,6 @@ body.modal-open {
   z-index: 30;
 }
 
-.world-layer-btn {
-  bottom: 34px;
-  height: 34px;
-  padding: 0 12px;
-  border-radius: 10px;
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.world-layer-btn.is-sate {
-  color: var(--accent-ink);
-  border-color: var(--accent);
-}
-
 .world-home-btn {
   top: 62px;
   width: 36px;
@@ -6329,7 +6455,6 @@ body.modal-open {
   line-height: 1;
 }
 
-.world-layer-btn:hover,
 .world-home-btn:hover {
   border-color: var(--accent);
   color: var(--accent-ink);
@@ -6364,6 +6489,8 @@ body.modal-open {
   color: #6c6c74;
   font-size: 10.5px;
   text-shadow: 0 0 3px #fff, 0 0 3px #fff;
+  max-width: min(60vw, 460px);
+  text-align: right;
 }
 
 /* 国家详情：全屏覆盖层（盖住地图，内容居中限宽，独立滚动） */

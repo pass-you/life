@@ -11730,6 +11730,13 @@
     const modals = document.querySelectorAll('.expense-modal');
     const modal = modals.length ? modals[modals.length - 1] : null;
     if (modal) {
+      const countryPanel = modal.querySelector('.world-country');
+      if (countryPanel && !countryPanel.hidden) {
+        const countryClose = countryPanel.querySelector('.world-country-close');
+        if (countryClose) { countryClose.click(); return true; }
+      }
+      const worldClose = modal.querySelector('.world-close');
+      if (worldClose) { worldClose.click(); return true; }
       const detail = modal.querySelector('.movie-detail');
       if (detail && !detail.hidden) {
         const back = modal.querySelector('[data-detail-close]');

@@ -1,13 +1,20 @@
 /* 世界模块：世界地图 + 国家详情页。
  *
- * 底图双源：中国境内与海外低级别（z3–z8）用高德公开瓦片（中文注记），
- * 海外 z9–z18 用 Esri 街道图、卫星层全球用 Esri 影像 + 边界注记叠加
- * （标准 Web Mercator；百度/高德海外高级别均为空白占位图，故弃用）。
+ * 底图为「全球单源」：每个图源独立覆盖全球（不再按中国/海外拼接，消除坐标系
+ * 接缝），用户可在「图源」面板切换，选择记忆在本地：
+ *   - 百度地图（默认）：BD09 墨卡托，全球中文注记，最高 z19；内置
+ *     WGS84→GCJ02→BD09ll→BD09MC 换算，国旗标签与底图严格对齐；瓦片带当日
+ *     udt 版本参数，加载即取服务端最新版本。
+ *   - Google 地图：全球中文注记（hl=zh-CN），最高 z20；中国街道瓦片内容为
+ *     GCJ02，按瓦片中心偏移量逐瓦片纠偏与 WGS84 标签对齐；卫星为 WGS84。
+ *   - Esri 世界图：全球覆盖（英文注记），街道 z18 / 影像 z19；影像层通过官方
+ *     identify 接口查询当前视野中心的真实采集年月与分辨率并展示。
+ * 所有源均为在线实时瓦片，无本地快照；「强制刷新」绕过缓存取最新。
  * 空白占位瓦片自动检测隐藏，露出父级垫底，任何级别都不白屏。
  *
  * 渲染：整数级瓦片网格 + 容器 transform 连续缩放。拖动/捏合/滚轮每帧只改
- * 一个 transform；同时保留父级（z-1、z-2）已加载瓦片垫底，新级别瓦片加载
- * 完成前视野始终有图，缩放不闪白；新瓦片淡入，避免生硬跳变。
+ * 一个 transform；保留父级（z-1、z-2）已加载瓦片垫底，切换图层/图源时旧瓦片
+ * 留作垫底、新瓦片就绪后才撤下，全程不闪白；新瓦片淡入。
  * 国家标签是独立屏幕层，每帧重投影 + 碰撞去重；按下时记录国家代码，
  * 抬起原位即打开国家页（标签池复用不会吞掉点击）。
  *
@@ -38,11 +45,114 @@
     ];
   }
 
+  /* ---------- 百度 BD09 墨卡托换算（系数表与百度官方一致） ---------- */
+
+  var LL2MC = [
+    [-0.0015702102444, 111320.7020616939, 1704480524535203, -10338987376042340, 26112667856603880, -35149669176653700, 26595700718403920, -10725012454188240, 1800819912950474, 82.5],
+    [0.0008277824516172526, 111320.7020463578, 647795574.6671607, -4082003173.641316, 10774905663.51142, -15171875531.51559, 12053065338.62167, -5124939663.577472, 913311935.9512032, 67.5],
+    [0.00337398766765, 111320.7020202162, 4481351.045890365, -23393751.19931662, 79682215.47186455, -115964993.2797253, 97236711.15602145, -43661946.33752821, 8477230.501135234, 52.5],
+    [0.00220636496208, 111320.7020209128, 51751.86112841131, 3796838.990840637, 992013.7397791013, -1221952.21711287, 1340652.697009075, -620943.6990984312, 144416.9293806241, 37.5],
+    [-0.0003441963504368392, 111320.7020576856, 278.2353980772752, 2485758.690035394, 6070.750963243378, 54821.18345352118, 9540.606633304236, -2710.55326746645, 1405.483844121726, 22.5],
+    [-0.0003218135878613132, 111320.7020701615, 0.00369383431289, 823725.6402795718, 0.46104986909093, 2351.343141331292, 1.58060784298199, 8.77738589078284, 0.37238884252424, 7.45]
+  ];
+  var MC2LL = [
+    [1.410526172116255e-8, 0.00000898305509648872, -1.9939833816331, 200.9824383106796, -187.2403703815547, 91.6087516669843, -23.38765649603339, 2.57121317296198, -0.03801003308653, 17337981.2],
+    [-7.435856389565537e-9, 0.000008983055097726239, -0.78625201886289, 96.32687599759846, -1.85204757529826, -59.36935905485877, 47.40033549296737, -16.50741931063887, 2.28786674699375, 10260144.86],
+    [-3.030883460898826e-8, 0.000008983055099835726, 0.30071316287616, 59.74293618442277, 7.357984074871, -25.38371002664745, 13.45380521110908, -3.29883767235584, 0.32710905363475, 6856817.37],
+    [-1.981981304930552e-8, 0.000008983055099779535, 0.03278182852591, 40.31678527705744, 0.65659298677277, -4.44255534477492, 0.85341911805263, 0.12923347998204, -0.04625736007561, 4482777.06],
+    [3.09191371068437e-9, 0.000008983055096812155, 0.00006995724062, 23.10934304144901, -0.00023663490511, -0.6321817810242, -0.00663494467042, 0.03430082397953, -0.00466043876332, 2555164.4],
+    [2.890871144776878e-9, 0.000008983055095805407, -3.068298e-8, 7.47137025468032, -0.00000353937994, -0.02145144861037, -0.00001234426596, 0.00010322952773, -0.00000323890364, 826088.5]
+  ];
+
+  function mcConvert(x, y, table) {
+    var f = null;
+    for (var i = 0; i < table.length; i += 1) {
+      if (Math.abs(y) >= table[i][9]) { f = table[i]; break; }
+    }
+    if (!f) f = table[table.length - 1];
+    var d = Math.abs(y) / f[9];
+    var v = f[2] + f[3] * d + f[4] * d * d + f[5] * d * d * d + f[6] * Math.pow(d, 4) +
+      f[7] * Math.pow(d, 5) + f[8] * Math.pow(d, 6);
+    return [
+      (f[0] + f[1] * Math.abs(x)) * (x < 0 ? -1 : 1),
+      v * (y < 0 ? -1 : 1)
+    ];
+  }
+
+  var X_PI = Math.PI * 3000 / 180;
+
+  function wgsToGcj(lng, lat) {
+    if (!(lng > 72.004 && lng < 137.8347 && lat > 0.8293 && lat < 55.8271)) return [lng, lat];
+    var a = 6378245.0, ee = 0.00669342162296594323;
+    function tLat(x, y) {
+      var r = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
+      r += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3;
+      r += (20 * Math.sin(y * Math.PI) + 40 * Math.sin(y / 3 * Math.PI)) * 2 / 3;
+      r += (160 * Math.sin(y / 12 * Math.PI) + 320 * Math.sin(y * Math.PI / 30)) * 2 / 3;
+      return r;
+    }
+    function tLng(x, y) {
+      var r = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
+      r += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3;
+      r += (20 * Math.sin(x * Math.PI) + 40 * Math.sin(x / 3 * Math.PI)) * 2 / 3;
+      r += (150 * Math.sin(x / 12 * Math.PI) + 300 * Math.sin(x / 30 * Math.PI)) * 2 / 3;
+      return r;
+    }
+    var dLat = tLat(lng - 105, lat - 35);
+    var dLng = tLng(lng - 105, lat - 35);
+    var rad = lat / 180 * Math.PI;
+    var magic = 1 - ee * Math.sin(rad) * Math.sin(rad);
+    var sq = Math.sqrt(magic);
+    dLat = (dLat * 180) / ((a * (1 - ee)) / (magic * sq) * Math.PI);
+    dLng = (dLng * 180) / (a / sq * Math.cos(rad) * Math.PI);
+    return [lng + dLng, lat + dLat];
+  }
+
+  function gcjToWgs(lng, lat) {
+    var w = [lng, lat];
+    for (var i = 0; i < 3; i += 1) {
+      var g = wgsToGcj(w[0], w[1]);
+      w = [w[0] + lng - g[0], w[1] + lat - g[1]];
+    }
+    return w;
+  }
+
+  function gcjToBd(lng, lat) {
+    var z = Math.sqrt(lng * lng + lat * lat) + 0.00002 * Math.sin(lat * X_PI);
+    var theta = Math.atan2(lat, lng) + 0.000003 * Math.cos(lng * X_PI);
+    return [z * Math.cos(theta) + 0.0065, z * Math.sin(theta) + 0.006];
+  }
+
+  function bdToGcj(lng, lat) {
+    var x = lng - 0.0065, y = lat - 0.006;
+    var z = Math.sqrt(x * x + y * y) - 0.00002 * Math.sin(y * X_PI);
+    var theta = Math.atan2(y, x) - 0.000003 * Math.cos(x * X_PI);
+    return [z * Math.cos(theta), z * Math.sin(theta)];
+  }
+
+  // WGS84 经纬度 → 百度墨卡托米坐标（世界像素 = 米坐标 × 2^(z-18)）。
+  function bdProject(lat, lng) {
+    var g = wgsToGcj(lng, lat);
+    var b = gcjToBd(g[0], g[1]);
+    var m = mcConvert(b[0], Math.max(-74, Math.min(74, b[1])), LL2MC);
+    return { x: m[0], y: m[1] };
+  }
+
+  function bdToWgs(x, y) {
+    var ll = mcConvert(x, y, MC2LL);
+    var g = bdToGcj(ll[0], ll[1]);
+    return gcjToWgs(g[0], g[1]);
+  }
+
   /* ---------- 常量与工具 ---------- */
 
-  var MIN_Z = 3, MAX_Z = 18;   // 双源栅格瓦片有效级别（z19 起为空白占位图）
+  var MIN_Z = 3;
   var TILE_CACHE_MAX = 420;
   var FALLBACK_LEVELS = 2;     // 垫底父级层数：z-1、z-2
+  var UDT = (function () {     // 百度瓦片版本参数：当日，加载即取最新版本
+    var d = new Date();
+    return '' + d.getFullYear() + ('0' + (d.getMonth() + 1)).slice(-2) + ('0' + d.getDate()).slice(-2);
+  })();
 
   function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
   function esc(s) {
@@ -53,34 +163,92 @@
   function easeInOut(t) { return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2; }
   function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
 
-  // 瓦片源路由：中国境内用高德（中文注记、街道细节），海外低级别用高德
-  // 中文世界图，海外 z9+ 用 Esri 街道图（高德海外 z9 起为空白占位图）；
-  // 卫星层全球用 Esri 影像 + 边界注记叠加（高德卫星海外同样空白）。
-  var CN_BBOX = { w: 73, e: 135, s: 17, n: 54 };
+  // WGS 网格瓦片中心的经纬度（Google 街道图中国纠偏用）。
   function tileCenter(x, y, z) {
     var n = Math.pow(2, z);
     var lng = (x + 0.5) / n * 360 - 180;
     var t = Math.PI * (1 - 2 * (y + 0.5) / n);
     return [lng, Math.atan(Math.sinh(t)) * 180 / Math.PI];
   }
-  function inChina(x, y, z) {
-    var c = tileCenter(x, y, z);
-    return c[0] >= CN_BBOX.w && c[0] <= CN_BBOX.e && c[1] >= CN_BBOX.s && c[1] <= CN_BBOX.n;
-  }
-  // layer: normal（路网）| sate（卫星）| road（卫星注记叠加）
-  function tileUrl(layer, x, y, z) {
-    if (layer === 'sate') {
-      return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/' + z + '/' + y + '/' + x;
+
+  function wgsScaleOf(z) { return Math.pow(2, z) * 256 / (2 * HALF); }
+  function wgsMetersPerPx(z, lat) { return Math.cos(lat * Math.PI / 180) / wgsScaleOf(z); }
+  function wgsWorldOf(cx, cy) { return [cx + HALF, HALF - cy]; }
+  function wgsSpanOf(L) { return 2 * HALF / Math.pow(2, L); }
+  function wgsTileTop(ty, size) { return ty * size; }
+
+  /* ---------- 全球单源图源注册表 ----------
+   * 每个源独立覆盖全球：grid 决定瓦片网格与坐标换算；layer 为
+   * normal（街道）| sate（卫星）| road（卫星注记叠加，部分源有）。 */
+  var SOURCES = {
+    baidu: {
+      id: 'baidu', name: '百度地图', grid: 'bd',
+      brief: '全球中文注记 · 最高 z19',
+      fresh: '在线实时数据 · 每次加载取当日最新版本',
+      bounds: { x: 20037508.34 * 1.02, y: 16500000 },
+      maxZ: function () { return 19; },
+      scaleOf: function (z) { return Math.pow(2, z - 18); },
+      metersPerPx: function (z, lat) { return Math.pow(2, 18 - z) * Math.cos(lat * Math.PI / 180); },
+      fromWgs: function (lng, lat) { return bdProject(lat, lng); },
+      toWgs: function (x, y) { return bdToWgs(x, y); },
+      worldOf: function (cx, cy) { return [cx, cy]; },
+      spanOf: function (L) { return 256 * Math.pow(2, 18 - L); },
+      tileTop: function (ty, size) { return -ty * size - size; }, // 百度 y 向上
+      tileLo: function (L) { return -Math.pow(2, L - 1); },
+      tileHi: function (L) { return Math.pow(2, L - 1); },
+      satOverlayMax: 18,
+      tileUrl: function (layer, x, y, z) {
+        var host = 'https://maponline' + (Math.abs(x + y) % 4) + '.bdimg.com';
+        if (layer === 'sate') {
+          return host + '/starpic/?qt=satepc&u=x=' + x + ';y=' + y + ';z=' + z +
+            ';v=009;type=sate&fm=46&udt=' + UDT;
+        }
+        return host + '/tile/?qt=vtile&x=' + x + '&y=' + y + '&z=' + z +
+          '&styles=' + (layer === 'road' ? 'sl' : 'pl') + '&scaler=1&udt=' + UDT;
+      }
+    },
+    google: {
+      id: 'google', name: 'Google 地图', grid: 'wgs',
+      brief: '全球中文注记 · 最高 z20',
+      fresh: '在线实时数据 · 部分网络可能无法访问',
+      bounds: { x: HALF, y: Y_LIMIT },
+      maxZ: function () { return 20; },
+      scaleOf: wgsScaleOf, metersPerPx: wgsMetersPerPx,
+      fromWgs: function (lng, lat) { return project(lat, lng); },
+      toWgs: function (x, y) { return unproject(x, y); },
+      worldOf: wgsWorldOf, spanOf: wgsSpanOf, tileTop: wgsTileTop,
+      tileLo: function () { return 0; },
+      tileHi: function (L) { return Math.pow(2, L); },
+      satOverlayMax: 0,
+      gcjShift: true, // 中国街道瓦片内容为 GCJ02，逐瓦片平移纠偏（见 gcjShift）
+      tileUrl: function (layer, x, y, z) {
+        var n = Math.abs(x + y) % 4;
+        return 'https://mt' + n + '.google.com/vt/lyrs=' + (layer === 'sate' ? 's' : 'm') +
+          '&hl=zh-CN&x=' + x + '&y=' + y + '&z=' + z;
+      }
+    },
+    esri: {
+      id: 'esri', name: 'Esri 世界图', grid: 'wgs',
+      brief: '全球覆盖（英文注记）· 街道 z18 / 影像 z19',
+      fresh: '在线实时数据 · 卫星层显示视野中心影像的真实采集年月',
+      bounds: { x: HALF, y: Y_LIMIT },
+      maxZ: function (layer) { return layer === 'normal' ? 18 : 19; },
+      scaleOf: wgsScaleOf, metersPerPx: wgsMetersPerPx,
+      fromWgs: function (lng, lat) { return project(lat, lng); },
+      toWgs: function (x, y) { return unproject(x, y); },
+      worldOf: wgsWorldOf, spanOf: wgsSpanOf, tileTop: wgsTileTop,
+      tileLo: function () { return 0; },
+      tileHi: function (L) { return Math.pow(2, L); },
+      satOverlayMax: 18,
+      tileUrl: function (layer, x, y, z) {
+        var svc = layer === 'sate' ? 'World_Imagery'
+          : layer === 'road' ? 'Reference/World_Boundaries_and_Places'
+          : 'World_Street_Map';
+        return 'https://server.arcgisonline.com/ArcGIS/rest/services/' + svc + '/MapServer/tile/' + z + '/' + y + '/' + x;
+      }
     }
-    if (layer === 'road') {
-      return 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/' + z + '/' + y + '/' + x;
-    }
-    if (z <= 8 || inChina(x, y, z)) {
-      var n = (Math.abs(x + y) % 4) + 1;
-      return 'https://webrd0' + n + '.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x=' + x + '&y=' + y + '&z=' + z;
-    }
-    return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/' + z + '/' + y + '/' + x;
-  }
+  };
+  var SOURCE_ORDER = ['baidu', 'google', 'esri'];
 
   // 空白瓦片检测（加载后读 16×16 缩样像素）：高德空白占位＝近纯白均匀；
   // Esri「Map data not yet available」＝低饱和灰底白字；全透明注记瓦片＝无内容。
@@ -112,6 +280,9 @@
       if (aMax === 0) return true;
       if (range <= 1 && mean >= 245 && sat <= 12) return true;
       if (sat <= 3 && range <= 20 && mean >= 150 && mean <= 230) return true;
+      // 百度高级别无数据占位：高亮度低饱和浅底（含淡字）。纯色海洋（高饱和）
+      // 与雪原（sat>15）不命中，真实瓦片不误杀。
+      if (sat <= 15 && mean >= 238 && mn >= 210 && range <= 40) return true;
       return false;
     } catch (err) { return false; } // 读像素异常时宁可显示，不吞真实瓦片
   }
@@ -214,13 +385,131 @@
     return v.toLocaleString('zh-CN', { maximumFractionDigits: d });
   }
 
+  /* ---------- 留学详细资料与实时更新 ---------- */
+
+  // 详细留学资料：本地打包 assets/world-study.js（window.WorldStudy），
+  // 打开地图时从 GitHub Pages 拉取同名文件热更新（CORS *），远端更新无需发版。
+  // 远端结果缓存 sessionStorage 24 小时；失败静默回退本地资料。
+  var STUDY_REMOTE_URL = 'https://pass-you.github.io/life/assets/world-study.js';
+  var studyRemote = null;
+  var studyRemotePending = null;
+
+  function parseStudyJs(text) {
+    var m = /window\.WorldStudy\s*=\s*(\{[\s\S]*\})\s*;?\s*$/.exec(String(text));
+    if (!m) throw new Error('bad payload');
+    var obj = JSON.parse(m[1]);
+    if (!obj || typeof obj !== 'object') throw new Error('bad payload');
+    return obj;
+  }
+
+  function loadStudyRemote(force) {
+    if (!force && studyRemote) return Promise.resolve(studyRemote);
+    if (studyRemotePending) return studyRemotePending;
+    if (!force) {
+      try {
+        var saved = JSON.parse(sessionStorage.getItem('world-study-remote') || 'null');
+        if (saved && saved.data && Date.now() - saved.at < 24 * 3600 * 1000) {
+          studyRemote = saved.data;
+          return Promise.resolve(studyRemote);
+        }
+      } catch (e) { /* 存储不可用则直接走网络 */ }
+    }
+    studyRemotePending = fetch(STUDY_REMOTE_URL, { cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+      .then(function (t) {
+        studyRemote = parseStudyJs(t);
+        try {
+          sessionStorage.setItem('world-study-remote', JSON.stringify({ at: Date.now(), data: studyRemote }));
+        } catch (e) { /* 忽略存储失败 */ }
+        return studyRemote;
+      })
+      .then(function (d) { studyRemotePending = null; return d; },
+            function (e) { studyRemotePending = null; throw e; });
+    return studyRemotePending;
+  }
+
+  function studyOf(code) {
+    if (studyRemote && studyRemote[code]) return studyRemote[code];
+    return (root.WorldStudy && root.WorldStudy[code]) || null;
+  }
+
+  // 留学动态：必应新闻 RSS 经 rss2json 转 JSON（CORS 反射任意 Origin，
+  // GitHub Pages / 本机 / file:// 均可直连），按国家名检索留学政策新闻。
+  // 模块级缓存 30 分钟，「刷新」强制回源；失败保留旧结果并提示。
+  var newsCache = {};    // code → { items, at }
+  var newsPending = {};  // code → Promise
+
+  function fetchStudyNews(d, force) {
+    var c = newsCache[d.code];
+    // 空结果只缓存 2 分钟（rss2json 偶发返回 ok+空列表），有内容缓存 30 分钟
+    var ttl = c && c.items.length ? 30 * 60 * 1000 : 2 * 60 * 1000;
+    if (!force && c && Date.now() - c.at < ttl) return Promise.resolve(c);
+    if (newsPending[d.code]) return newsPending[d.code];
+
+    function grab(query) {
+      var rss = 'https://www.bing.com/news/search?q=' + encodeURIComponent(query) + '&format=rss';
+      var url = 'https://api.rss2json.com/v1/api.json?rss_url=' + encodeURIComponent(rss);
+      return fetch(url, { cache: 'no-store' })
+        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function (j) {
+          if (!j || j.status !== 'ok' || !Array.isArray(j.items)) throw new Error('bad payload');
+          var seen = {}, items = [];
+          j.items.forEach(function (it) {
+            var title = String(it.title || '').trim();
+            var link = String(it.link || '');
+            if (!title || !/^https?:\/\//i.test(link)) return;
+            var key = title.replace(/\s+/g, '');
+            if (seen[key]) return;
+            seen[key] = 1;
+            var t = Date.parse(String(it.pubDate || '').replace(' ', 'T'));
+            items.push({ title: title, link: link, ts: isFinite(t) ? t : 0 });
+          });
+          items.sort(function (a, b) { return b.ts - a.ts; });
+          return items.slice(0, 8);
+        });
+    }
+
+    // 主检索词为空时换更宽的词再试一次（不同 rss_url 绕开 rss2json 的空结果缓存）
+    var p = grab(d.name + ' 留学 政策')
+      .then(function (items) { return items.length ? items : grab(d.name + ' 留学'); })
+      .catch(function () { return grab(d.name + ' 留学'); })
+      .then(function (items) {
+        var entry = { items: items, at: Date.now() };
+        newsCache[d.code] = entry;
+        return entry;
+      })
+      .then(function (e) { delete newsPending[d.code]; return e; },
+            function (e) { delete newsPending[d.code]; throw e; });
+    newsPending[d.code] = p;
+    return p;
+  }
+
+  function newsDate(ts) {
+    if (!ts) return '';
+    var dt = new Date(ts);
+    return dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0') + '-' + String(dt.getDate()).padStart(2, '0');
+  }
+
   /* ---------- 地图 ---------- */
 
   var session = null; // 当前打开的地图实例（单例）
 
+  function prefGet(key, fallback) {
+    try { return localStorage.getItem(key) || fallback; } catch (err) { return fallback; }
+  }
+  function prefSet(key, value) {
+    try { localStorage.setItem(key, value); } catch (err) { /* 隐私模式：本次会话内有效 */ }
+  }
+
   function open() {
     if (session) { session.stage.focus(); return; }
     if (!root.WorldData || !root.WorldData.length) return;
+
+    var sourceId = prefGet('life.world.source', 'baidu');
+    if (!SOURCES[sourceId]) sourceId = 'baidu';
+    var source = SOURCES[sourceId];
+    var layer = prefGet('life.world.layer', 'normal') === 'sate' ? 'sate' : 'normal';
+    var cacheBust = 0; // 「强制刷新」后追加到瓦片 URL，绕过浏览器缓存
 
     var overlay = document.createElement('div');
     overlay.className = 'expense-modal world-modal';
@@ -238,15 +527,22 @@
       '<input type="search" class="world-search-input" placeholder="搜索国家 / 地区…" aria-label="搜索国家或地区" autocomplete="off">' +
       '<div class="world-search-list" hidden></div>' +
       '</div></div>' +
+      '<div class="world-tools">' +
+      '<div class="world-source-panel" hidden></div>' +
       '<div class="world-ctrl">' +
       '<button type="button" class="world-zoom-btn" data-zoom="1" aria-label="放大">＋</button>' +
       '<span class="world-zoom-level" aria-hidden="true"></span>' +
       '<button type="button" class="world-zoom-btn" data-zoom="-1" aria-label="缩小">－</button>' +
       '</div>' +
-      '<button type="button" class="world-layer-btn" data-layer aria-label="切换卫星图">卫星</button>' +
+      '<div class="world-layer-toggle" role="group" aria-label="底图类型">' +
+      '<button type="button" data-layer="normal" aria-pressed="false">地图</button>' +
+      '<button type="button" data-layer="sate" aria-pressed="false">卫星</button>' +
+      '</div>' +
+      '<button type="button" class="world-source-btn" data-source-btn aria-haspopup="true" aria-expanded="false">图源</button>' +
+      '</div>' +
       '<button type="button" class="world-home-btn" data-home aria-label="回到世界视图" title="回到世界视图">⌂</button>' +
       '<div class="world-scale"><span class="world-scale-bar"></span><span class="world-scale-text"></span></div>' +
-      '<div class="world-copy">© 高德地图 / Esri · 数据仅供参考</div>' +
+      '<div class="world-copy"></div>' +
       '</div>' +
       '<aside class="world-country" hidden></aside>' +
       '</div>';
@@ -260,22 +556,26 @@
     var zoomLabel = overlay.querySelector('.world-zoom-level');
     var scaleBar = overlay.querySelector('.world-scale-bar');
     var scaleText = overlay.querySelector('.world-scale-text');
-    var layerBtn = overlay.querySelector('[data-layer]');
+    var copyEl = overlay.querySelector('.world-copy');
+    var sourceBtn = overlay.querySelector('[data-source-btn]');
+    var sourcePanel = overlay.querySelector('.world-source-panel');
+    var layerBtns = overlay.querySelectorAll('[data-layer]');
     var searchInput = overlay.querySelector('.world-search-input');
     var searchList = overlay.querySelector('.world-search-list');
 
     var countries = root.WorldData.map(function (c) {
-      var p = project(c.lat, c.lng);
+      var p = source.fromWgs(c.lng, c.lat);
       return { data: c, mx: p.x, my: p.y, el: null };
     });
     var byCode = {};
     countries.forEach(function (c) { byCode[c.data.code] = c; });
 
-    var home = project(28, 12);
+    var home = source.fromWgs(12, 28);
     var view = { cx: home.x, cy: home.y, z: MIN_Z };
-    var layer = 'normal'; // normal | sate
     var W = 0, H = 0;
-    var tileCache = new Map(); // key → {img, used, level, failed}
+    var tileCache = new Map(); // key → {img, used, level, failed, blank, done, cur}
+    var underlay = [];         // 切换图层/图源时留作垫底的旧瓦片
+    var underlayDeadline = 0;
     var tileRangeKey = '';
     var renderQueued = false;
     var zoomAnim = null;   // {from,to,start,dur,ax,ay,sx,sy}
@@ -293,7 +593,8 @@
     var flagTapHandled = false; // pointerup 已处理点按时抑制随后的 click，避免双触发
     var closed = false;
 
-    function scaleOf(z) { return Math.pow(2, z) * 256 / (2 * HALF); } // px / 米
+    function maxZ() { return source.maxZ(layer); }
+    function scaleOf(z) { return source.scaleOf(z); }
 
     function measure() {
       W = mapEl.clientWidth;
@@ -301,16 +602,36 @@
     }
 
     function clampView() {
-      view.z = clamp(view.z, MIN_Z, MAX_Z);
+      view.z = clamp(view.z, MIN_Z, maxZ());
       var s = scaleOf(view.z);
       var halfW = W / 2 / s, halfH = H / 2 / s;
-      view.cx = clamp(view.cx, -HALF + Math.min(halfW, HALF), HALF - Math.min(halfW, HALF));
-      view.cy = clamp(view.cy, -Y_LIMIT + Math.min(halfH, Y_LIMIT), Y_LIMIT - Math.min(halfH, Y_LIMIT));
+      var bx = source.bounds.x, by = source.bounds.y;
+      view.cx = clamp(view.cx, -bx + Math.min(halfW, bx), bx - Math.min(halfW, bx));
+      view.cy = clamp(view.cy, -by + Math.min(halfH, by), by - Math.min(halfH, by));
     }
 
     /* ----- 瓦片层：整数级网格 + 父级垫底 + pane transform ----- */
 
-    function ensureTile(key, url, tx, ty, level, zi, zIndex) {
+    function bustUrl(url) {
+      if (!cacheBust) return url;
+      return url + (url.indexOf('?') >= 0 ? '&' : '?') + '_=' + cacheBust;
+    }
+
+    // Google 街道图中国内容为 GCJ02：按瓦片中心的偏移量把整块瓦片平移回
+    // WGS84 位置。偏移场在百公里尺度上缓变，相邻瓦片平移差在高缩放级不足
+    // 1px，接缝不可见；境外 wgsToGcj 原样返回，平移为 0。
+    function tileShift(tx, ty, L, zi) {
+      var c = tileCenter(tx, ty, L);
+      var g = wgsToGcj(c[0], c[1]);
+      if (g[0] === c[0] && g[1] === c[1]) return null;
+      var si = scaleOf(zi);
+      return [
+        (c[0] - g[0]) / 360 * 256 * Math.pow(2, zi),
+        (project(g[1], c[0]).y - project(c[1], c[0]).y) * si
+      ];
+    }
+
+    function ensureTile(key, url, tx, ty, level, zi, zIndex, isCur, shift) {
       var entry = tileCache.get(key);
       if (!entry) {
         var img = document.createElement('img');
@@ -318,9 +639,10 @@
         img.alt = '';
         img.draggable = false;
         img.decoding = 'async';
-        img.crossOrigin = 'anonymous'; // 空白检测要读像素，两源均带 CORS 头
-        entry = { img: img, used: 0, level: level, failed: false, blank: false };
+        img.crossOrigin = 'anonymous'; // 空白检测要读像素，各源均带 CORS 头
+        entry = { img: img, used: 0, level: level, failed: false, blank: false, done: false, cur: false };
         img.addEventListener('load', function () {
+          entry.done = true;
           if (isBlankTile(img)) {
             entry.blank = true;
             img.classList.remove('is-ready');
@@ -328,10 +650,13 @@
           } else {
             img.classList.add('is-ready');
           }
+          maybeDropUnderlay();
         });
         img.addEventListener('error', function () {
+          entry.done = true;
           entry.failed = true;
           img.style.display = 'none';
+          maybeDropUnderlay();
         });
         tileCache.set(key, entry);
         img.src = url;
@@ -339,9 +664,12 @@
       }
       var el = entry.img;
       entry.used = performance.now();
+      entry.cur = isCur;
+      entry.tx = tx; entry.ty = ty; entry.shifted = !!shift;
       var factor = Math.pow(2, zi - level); // 父级瓦片在 pane 里放大铺满
-      var px = tx * 256 * factor - baseX, py = ty * 256 * factor - baseY;
       var size = 256 * factor;
+      var px = tx * size - baseX + (shift ? shift[0] : 0);
+      var py = source.tileTop(ty, size) - baseY + (shift ? shift[1] : 0);
       if (entry.px !== px || entry.py !== py || entry.size !== size) {
         entry.px = px; entry.py = py; entry.size = size;
         el.style.left = px + 'px';
@@ -368,6 +696,59 @@
       }
     }
 
+    function dropUnderlay() {
+      underlay.forEach(function (e) { e.img.remove(); });
+      underlay = [];
+    }
+
+    // 旧瓦片垫底撤除条件：当前级新瓦片全部就绪（含空白/失败判定），或超时兜底。
+    function maybeDropUnderlay() {
+      if (!underlay.length) return;
+      if (performance.now() > underlayDeadline) { dropUnderlay(); return; }
+      var pending = false, hasCur = false;
+      tileCache.forEach(function (e) {
+        if (e.cur) { hasCur = true; if (!e.done) pending = true; }
+      });
+      if (hasCur && !pending) dropUnderlay();
+    }
+
+    // 切换图层/同源强刷：已加载瓦片留作垫底（zIndex 压到最底），
+    // 新瓦片就绪后再撤下，画面全程有图不闪白。
+    function stashUnderlay() {
+      var oldSrc = source; // 必须在切换 source 之前调用：按旧网格计算瓦片经纬度范围
+      tileCache.forEach(function (e) {
+        if (e.done && !e.failed && !e.blank) {
+          e.img.style.zIndex = 1;
+          // 记录瓦片覆盖的 WGS84 经纬度范围：跨图源（不同网格/坐标系）切换时
+          // 也能把旧图重投影到新 pane 垫底，过渡全程有图。
+          var span = oldSrc.spanOf(e.level);
+          if (oldSrc.grid === 'bd') {
+            e.nw = oldSrc.toWgs(e.tx * span, (e.ty + 1) * span);
+            e.se = oldSrc.toWgs((e.tx + 1) * span, e.ty * span);
+          } else {
+            var n = Math.pow(2, e.level);
+            e.nw = [e.tx / n * 360 - 180, Math.atan(Math.sinh(Math.PI * (1 - 2 * e.ty / n))) * 180 / Math.PI];
+            e.se = [(e.tx + 1) / n * 360 - 180, Math.atan(Math.sinh(Math.PI * (1 - 2 * (e.ty + 1) / n))) * 180 / Math.PI];
+            if (e.shifted) {
+              // GCJ 纠偏过的瓦片：把平移量折进经纬度范围，垫底重投影不再二次纠偏
+              var c = tileCenter(e.tx, e.ty, e.level);
+              var g = wgsToGcj(c[0], c[1]);
+              var dLng = c[0] - g[0], dLat = c[1] - g[1];
+              e.nw = [e.nw[0] + dLng, e.nw[1] + dLat];
+              e.se = [e.se[0] + dLng, e.se[1] + dLat];
+            }
+          }
+          underlay.push(e);
+        } else {
+          e.img.remove();
+        }
+      });
+      tileCache.clear();
+      underlayDeadline = performance.now() + 4000;
+      tileRangeKey = '';
+      paneZi = null;
+    }
+
     var paneZi = null;
     // 视野锚点（pane 坐标原点，单位：当前整数级世界像素）。Chromium 合成层
     // 坐标上限约 ±2^25 px，z18 全球像素达千万级，直接用世界坐标做 translate
@@ -375,11 +756,12 @@
     var baseX = 0, baseY = 0;
 
     function renderTiles() {
-      var zi = clamp(Math.round(view.z), MIN_Z, MAX_Z);
+      var zi = clamp(Math.round(view.z), MIN_Z, maxZ());
       var s = scaleOf(view.z);
       var paneScale = Math.pow(2, view.z - zi);
       var si = scaleOf(zi);
-      var vcx = (view.cx + HALF) * si, vcy = (HALF - view.cy) * si;
+      var w = source.worldOf(view.cx, view.cy);
+      var vcx = w[0] * si, vcy = w[1] * si;
       var offX = W / 2 - (vcx - baseX) * paneScale;
       var offY = H / 2 - (vcy - baseY) * paneScale;
       tilesEl.style.transform = 'translate(' + offX + 'px,' + offY + 'px) scale(' + paneScale + ')';
@@ -388,13 +770,27 @@
         baseX = Math.round(vcx);
         baseY = Math.round(vcy);
         tileRangeKey = '';
+        // 垫底旧瓦片按新锚点/新级别/新图源网格重投影，避免重锚或换源后旧图错位
+        underlay.forEach(function (e) {
+          var p1 = source.fromWgs(e.nw[0], e.nw[1]);
+          var p2 = source.fromWgs(e.se[0], e.se[1]);
+          var w1 = source.worldOf(p1.x, p1.y), w2 = source.worldOf(p2.x, p2.y);
+          e.px = w1[0] * si - baseX;
+          e.py = w1[1] * si - baseY;
+          var wpx = (w2[0] - w1[0]) * si, hpx = (w2[1] - w1[1]) * si;
+          e.size = wpx;
+          e.img.style.left = e.px + 'px';
+          e.img.style.top = e.py + 'px';
+          e.img.style.width = wpx + 'px';
+          e.img.style.height = hpx + 'px';
+        });
       }
 
-      var span0 = 2 * HALF / Math.pow(2, zi);
-      var rangeKey = layer + '/' + zi + '/' +
-        Math.floor((view.cx + HALF - W / 2 / s) / span0) + '/' + Math.floor((view.cx + HALF + W / 2 / s) / span0) + '/' +
-        Math.floor((HALF - view.cy - H / 2 / s) / span0) + '/' + Math.floor((HALF - view.cy + H / 2 / s) / span0);
-      if (rangeKey === tileRangeKey) return;
+      var span0 = source.spanOf(zi);
+      var rangeKey = sourceId + '/' + layer + '/' + zi + '/' +
+        Math.floor((w[0] - W / 2 / s) / span0) + '/' + Math.floor((w[0] + W / 2 / s) / span0) + '/' +
+        Math.floor((w[1] - H / 2 / s) / span0) + '/' + Math.floor((w[1] + H / 2 / s) / span0);
+      if (rangeKey === tileRangeKey) { maybeDropUnderlay(); return; }
       tileRangeKey = rangeKey;
 
       var keep = new Set();
@@ -402,28 +798,31 @@
       for (var back = 0; back <= FALLBACK_LEVELS; back += 1) {
         var L = zi - back;
         if (L < MIN_Z) break;
-        var span = 2 * HALF / Math.pow(2, L); // 每瓦片米数
-        var x0 = Math.floor((view.cx + HALF - W / 2 / s) / span) - 1;
-        var x1 = Math.floor((view.cx + HALF + W / 2 / s) / span) + 1;
-        var y0 = Math.floor((HALF - view.cy - H / 2 / s) / span) - 1;
-        var y1 = Math.floor((HALF - view.cy + H / 2 / s) / span) + 1;
-        var maxTile = Math.pow(2, L);
+        var span = source.spanOf(L); // 每瓦片米数
+        var x0 = Math.floor((w[0] - W / 2 / s) / span) - 1;
+        var x1 = Math.floor((w[0] + W / 2 / s) / span) + 1;
+        var y0 = Math.floor((w[1] - H / 2 / s) / span) - 1;
+        var y1 = Math.floor((w[1] + H / 2 / s) / span) + 1;
+        var lo = source.tileLo(L), hi = source.tileHi(L);
         var base = 30 - back * 10;
         for (var tx = x0; tx <= x1; tx += 1) {
-          if (tx < 0 || tx >= maxTile) continue;
+          if (tx < lo || tx >= hi) continue;
           for (var ty = y0; ty <= y1; ty += 1) {
-            if (ty < 0 || ty >= maxTile) continue;
+            if (ty < lo || ty >= hi) continue;
             if (layer === 'sate') {
-              var ks = 'sate/' + L + '/' + tx + '/' + ty;
+              var ks = sourceId + '/sate/' + L + '/' + tx + '/' + ty;
               keep.add(ks);
-              ensureTile(ks, tileUrl('sate', tx, ty, L), tx, ty, L, zi, base);
-              var kr = 'road/' + L + '/' + tx + '/' + ty;
-              keep.add(kr);
-              ensureTile(kr, tileUrl('road', tx, ty, L), tx, ty, L, zi, base + 1);
+              ensureTile(ks, bustUrl(source.tileUrl('sate', tx, ty, L)), tx, ty, L, zi, base, back === 0, null);
+              if (source.satOverlayMax && L <= source.satOverlayMax) {
+                var kr = sourceId + '/road/' + L + '/' + tx + '/' + ty;
+                keep.add(kr);
+                ensureTile(kr, bustUrl(source.tileUrl('road', tx, ty, L)), tx, ty, L, zi, base + 1, back === 0, null);
+              }
             } else {
-              var kn = 'pl/' + L + '/' + tx + '/' + ty;
+              var kn = sourceId + '/pl/' + L + '/' + tx + '/' + ty;
               keep.add(kn);
-              ensureTile(kn, tileUrl('normal', tx, ty, L), tx, ty, L, zi, base);
+              var shift = source.gcjShift ? tileShift(tx, ty, L, zi) : null;
+              ensureTile(kn, bustUrl(source.tileUrl('normal', tx, ty, L)), tx, ty, L, zi, base, back === 0, shift);
             }
           }
         }
@@ -443,6 +842,7 @@
         }
       });
       pruneTiles(keep);
+      maybeDropUnderlay();
     }
 
     /* ----- 国家标签层 ----- */
@@ -512,8 +912,8 @@
 
     function renderHud() {
       zoomLabel.textContent = 'z' + Math.round(view.z);
-      var ll = unproject(view.cx, view.cy);
-      var metersPerPx = Math.cos(ll[1] * Math.PI / 180) / scaleOf(view.z);
+      var ll = source.toWgs(view.cx, view.cy);
+      var metersPerPx = source.metersPerPx(view.z, ll[1]);
       var target = 90 * metersPerPx;
       var pow = Math.pow(10, Math.floor(Math.log10(target)));
       var nice = target / pow >= 5 ? 5 * pow : target / pow >= 2 ? 2 * pow : pow;
@@ -558,6 +958,7 @@
       renderTiles();
       renderLabels();
       renderHud();
+      scheduleIdentify();
     }
 
     function requestRender() {
@@ -571,7 +972,7 @@
     function stopAnims() { zoomAnim = null; flyAnim = null; inertia = null; }
 
     function zoomTo(target, sx, sy, dur) {
-      target = clamp(target, MIN_Z, MAX_Z);
+      target = clamp(target, MIN_Z, maxZ());
       var s = scaleOf(view.z);
       zoomAnim = {
         from: view.z, to: target, start: performance.now(), dur: dur || 200,
@@ -588,7 +989,7 @@
       var s = scaleOf(z);
       flyAnim = {
         fromCx: view.cx, fromCy: view.cy, fromZ: view.z,
-        toCx: mx + (offsetX || 0) / s, toCy: my - (offsetY || 0) / s, toZ: clamp(z, MIN_Z, MAX_Z),
+        toCx: mx + (offsetX || 0) / s, toCy: my - (offsetY || 0) / s, toZ: clamp(z, MIN_Z, maxZ()),
         start: performance.now(), dur: 620
       };
       requestRender();
@@ -607,7 +1008,7 @@
     /* ----- 交互 ----- */
 
     mapEl.addEventListener('pointerdown', function (ev) {
-      if (ev.target.closest('.world-topbar, .world-ctrl, .world-layer-btn, .world-home-btn')) return;
+      if (ev.target.closest('.world-topbar, .world-tools, .world-home-btn')) return;
       try { mapEl.setPointerCapture(ev.pointerId); } catch (err) { /* 合成事件无活动指针 */ }
       pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
       stopAnims();
@@ -651,7 +1052,7 @@
         var dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
         var midX = (pts[0].x + pts[1].x) / 2, midY = (pts[0].y + pts[1].y) / 2;
         var rect = mapEl.getBoundingClientRect();
-        view.z = clamp(pinchBase.z + Math.log2(dist / Math.max(1, pinchBase.dist)), MIN_Z, MAX_Z);
+        view.z = clamp(pinchBase.z + Math.log2(dist / Math.max(1, pinchBase.dist)), MIN_Z, maxZ());
         var s2 = scaleOf(view.z);
         view.cx = pinchBase.ax - (midX - rect.left - W / 2) / s2;
         view.cy = pinchBase.ay + (midY - rect.top - H / 2) / s2;
@@ -699,7 +1100,7 @@
     }, { passive: false });
 
     mapEl.addEventListener('dblclick', function (ev) {
-      if (ev.target.closest('.world-topbar, .world-ctrl, .world-layer-btn, .world-home-btn')) return;
+      if (ev.target.closest('.world-topbar, .world-tools, .world-home-btn')) return;
       ev.preventDefault();
       var rect = mapEl.getBoundingClientRect();
       zoomTo(Math.round(view.z) + 1, ev.clientX - rect.left, ev.clientY - rect.top, 260);
@@ -723,17 +1124,161 @@
       flyTo(home.x, home.y, MIN_Z, 0);
     });
 
-    layerBtn.addEventListener('click', function () {
-      layer = layer === 'normal' ? 'sate' : 'normal';
-      layerBtn.textContent = layer === 'normal' ? '卫星' : '地图';
-      layerBtn.classList.toggle('is-sate', layer === 'sate');
-      layerBtn.setAttribute('aria-label', layer === 'normal' ? '切换卫星图' : '切换普通地图');
-      tileCache.forEach(function (entry) { entry.img.remove(); });
-      tileCache.clear();
-      tileRangeKey = '';
-      paneZi = null;
+    /* ----- 图层切换 / 图源面板 / 数据新鲜度 ----- */
+
+    var esriDateText = '';   // Esri 影像层当前视野的采集信息
+    var idCache = new Map(); // 2km 网格 → 采集信息文本
+    var idAbort = null;
+    var idTimer = 0;
+
+    function updateCopy() {
+      var txt = '© ' + source.name + ' · ';
+      if (layer === 'sate') {
+        if (sourceId === 'esri') txt += esriDateText || '影像采集日期查询中…';
+        else txt += '卫星影像在线实时 · 采集日期未公开';
+      } else {
+        txt += '街道数据在线实时 · 持续更新';
+      }
+      copyEl.textContent = txt;
+    }
+
+    // Esri 官方 identify：返回当前视野中心影像的真实采集日期与分辨率。
+    function runIdentify() {
+      if (closed || sourceId !== 'esri' || layer !== 'sate') return;
+      var key = Math.round(view.cx / 2000) + ':' + Math.round(view.cy / 2000);
+      if (idCache.has(key)) { esriDateText = idCache.get(key); updateCopy(); return; }
+      if (idAbort) idAbort.abort();
+      var ctl = new AbortController();
+      idAbort = ctl;
+      var geom = JSON.stringify({ x: view.cx, y: view.cy, spatialReference: { wkid: 102100 } });
+      var ext = JSON.stringify({
+        xmin: view.cx - 500, ymin: view.cy - 500, xmax: view.cx + 500, ymax: view.cy + 500,
+        spatialReference: { wkid: 102100 }
+      });
+      var url = 'https://server.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/identify' +
+        '?geometry=' + encodeURIComponent(geom) + '&geometryType=esriGeometryPoint&sr=102100' +
+        '&tolerance=5&mapExtent=' + encodeURIComponent(ext) +
+        '&imageDisplay=800,600,96&returnGeometry=false&f=json';
+      fetch(url, { signal: ctl.signal })
+        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function (j) {
+          var a = j && j.results && j.results[0] && j.results[0].attributes;
+          var txt = '影像采集日期未公开';
+          if (a) {
+            var d = String(a['DATE (YYYYMMDD)'] || '');
+            if (/^\d{8}$/.test(d)) {
+              txt = '影像采集 ' + d.slice(0, 4) + '-' + d.slice(4, 6) + '（视野中心）';
+              var res = parseFloat(a['RESOLUTION (M)']);
+              if (isFinite(res) && res > 0) txt += ' · 分辨率 ' + res + ' m';
+            } else if (a.SRC_DATE2) {
+              txt = '影像采集 ' + String(a.SRC_DATE2) + '（视野中心）';
+            }
+          }
+          idCache.set(key, txt);
+          if (!closed && sourceId === 'esri' && layer === 'sate' &&
+              Math.round(view.cx / 2000) + ':' + Math.round(view.cy / 2000) === key) {
+            esriDateText = txt;
+            updateCopy();
+          }
+        })
+        .catch(function () { /* 查询失败保留上次信息，不打扰用户 */ });
+    }
+
+    function scheduleIdentify() {
+      if (sourceId !== 'esri' || layer !== 'sate') return;
+      clearTimeout(idTimer);
+      idTimer = setTimeout(runIdentify, 600);
+    }
+
+    function syncLayerBtns() {
+      layerBtns.forEach(function (b) {
+        var on = b.dataset.layer === layer;
+        b.classList.toggle('is-on', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    }
+
+    function renderSourcePanel() {
+      sourcePanel.innerHTML =
+        '<p class="world-source-title">选择图源（全球同一来源）</p>' +
+        SOURCE_ORDER.map(function (id) {
+          var s = SOURCES[id];
+          return '<button type="button" class="world-source-item' + (id === sourceId ? ' is-on' : '') +
+            '" data-source="' + id + '" aria-pressed="' + (id === sourceId ? 'true' : 'false') + '">' +
+            '<strong>' + esc(s.name) + (id === sourceId ? ' ✓' : '') + '</strong>' +
+            '<span>' + esc(s.brief) + '</span><em>' + esc(s.fresh) + '</em></button>';
+        }).join('') +
+        '<button type="button" class="world-source-refresh" data-refresh>强制刷新地图（绕过缓存取最新）</button>';
+    }
+
+    function closeSourcePanel() {
+      sourcePanel.hidden = true;
+      sourceBtn.setAttribute('aria-expanded', 'false');
+      sourceBtn.classList.remove('is-on');
+    }
+
+    function applySource(id) {
+      if (!SOURCES[id] || id === sourceId) return;
+      var ll = source.toWgs(view.cx, view.cy); // 视野中心保持同一真实地点
+      stashUnderlay(); // 先用旧源网格记录旧瓦片范围，再切换图源
+      sourceId = id;
+      source = SOURCES[id];
+      prefSet('life.world.source', id);
+      countries.forEach(function (c) {
+        var p = source.fromWgs(c.data.lng, c.data.lat);
+        c.mx = p.x; c.my = p.y;
+      });
+      home = source.fromWgs(12, 28);
+      var p = source.fromWgs(ll[0], ll[1]);
+      view.cx = p.x; view.cy = p.y;
+      view.z = clamp(view.z, MIN_Z, maxZ());
+      stopAnims();
+      esriDateText = '';
+      updateCopy();
+      renderSourcePanel();
+      scheduleIdentify();
       requestRender();
+    }
+
+    function setLayer(next) {
+      if (next === layer) return;
+      layer = next;
+      prefSet('life.world.layer', layer);
+      view.z = clamp(view.z, MIN_Z, maxZ());
+      stashUnderlay(); // 旧图层留作垫底，新瓦片就绪后撤下，不闪白
+      esriDateText = '';
+      syncLayerBtns();
+      updateCopy();
+      scheduleIdentify();
+      requestRender();
+    }
+
+    layerBtns.forEach(function (b) {
+      b.addEventListener('click', function () { setLayer(b.dataset.layer); });
     });
+
+    sourceBtn.addEventListener('click', function () {
+      var open = sourcePanel.hidden;
+      sourcePanel.hidden = !open;
+      sourceBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      sourceBtn.classList.toggle('is-on', open);
+      if (open) renderSourcePanel();
+    });
+
+    sourcePanel.addEventListener('click', function (ev) {
+      var item = ev.target.closest('[data-source]');
+      if (item) { applySource(item.dataset.source); closeSourcePanel(); return; }
+      if (ev.target.closest('[data-refresh]')) {
+        cacheBust = Date.now();
+        stashUnderlay();
+        closeSourcePanel();
+        requestRender();
+      }
+    });
+
+    syncLayerBtns();
+    updateCopy();
+    scheduleIdentify();
 
     mapEl.addEventListener('keydown', function (ev) {
       var s = scaleOf(view.z);
@@ -754,14 +1299,16 @@
     function searchMatches(q) {
       q = q.trim().toLowerCase();
       if (!q) return [];
-      var out = [];
+      // 精确命中（中文名/英文名/代码全等）排最前，避免「美国」被
+      // 「美国本土外小岛屿」这类前缀相同的地区抢先；其余按包含匹配补足。
+      var exact = [], partial = [];
       for (var i = 0; i < countries.length; i += 1) {
         var d = countries[i].data;
-        if (d.name.toLowerCase().indexOf(q) >= 0 || d.en.toLowerCase().indexOf(q) >= 0 ||
-            d.code.toLowerCase() === q) out.push(countries[i]);
-        if (out.length >= 8) break;
+        var name = d.name.toLowerCase(), en = d.en.toLowerCase();
+        if (name === q || en === q || d.code.toLowerCase() === q) exact.push(countries[i]);
+        else if (name.indexOf(q) >= 0 || en.indexOf(q) >= 0) partial.push(countries[i]);
       }
-      return out;
+      return exact.concat(partial).slice(0, 8);
     }
 
     function renderSearch() {
@@ -794,6 +1341,7 @@
     });
     document.addEventListener('pointerdown', function (ev) {
       if (!overlay.contains(ev.target) || !ev.target.closest('.world-search')) searchList.hidden = true;
+      if (!ev.target.closest || !ev.target.closest('.world-tools')) closeSourcePanel();
     });
 
     /* ----- 国家详情页 ----- */
@@ -904,6 +1452,113 @@
       load(false);
     }
 
+    /* 留学详细资料（有打包/热更新数据时展开为完整攻略，否则回退基础三段） */
+    function studyDetailInner(d) {
+      var s = studyOf(d.code);
+      var reqHtml = '<h4 class="world-req-title">申请条件</h4>' + studyReqHtml(d.studyReq);
+      if (!s) {
+        return '<div class="world-req"><h4>可行性</h4><p>' + esc(d.studyFeasibility) + '</p></div>' +
+          '<div class="world-req"><h4>留学成本</h4><p>' + esc(d.studyCost) + '</p></div>' + reqHtml;
+      }
+      var h = '';
+      if (s.overview) h += '<div class="world-req"><h4>总览</h4><p>' + esc(s.overview) + '</p></div>';
+      if (s.system) h += '<div class="world-req"><h4>教育体系与学制</h4><p>' + esc(s.system) + '</p></div>';
+      if (Array.isArray(s.unis) && s.unis.length) {
+        h += '<h4 class="world-req-title">代表院校（QS 世界排名）</h4>' +
+          '<div class="world-table-wrap"><table class="world-table"><thead><tr>' +
+          '<th>院校</th><th>QS</th><th>城市</th><th>优势专业</th></tr></thead><tbody>' +
+          s.unis.map(function (u) {
+            return '<tr><td><strong>' + esc(u.name) + '</strong><span class="world-table-en">' + esc(u.en || '') + '</span></td>' +
+              '<td class="world-table-num">' + (u.qs ? esc(String(u.qs)) : '—') + '</td>' +
+              '<td>' + esc(u.city || '') + '</td><td>' + esc(u.strengths || '') + '</td></tr>';
+          }).join('') + '</tbody></table></div>';
+      }
+      if (Array.isArray(s.costs) && s.costs.length) {
+        h += '<h4 class="world-req-title">费用明细（参考区间）</h4>' +
+          '<div class="world-table-wrap"><table class="world-table"><thead><tr>' +
+          '<th>项目</th><th>当地货币</th><th>约合人民币</th></tr></thead><tbody>' +
+          s.costs.map(function (r) {
+            return '<tr><td>' + esc(r.item) + '</td><td>' + esc(r.local) + '</td><td>' + esc(r.cny) + '</td></tr>';
+          }).join('') + '</tbody></table></div>';
+      }
+      if (s.lang) h += '<div class="world-req"><h4>语言与标化考试</h4><p>' + esc(s.lang) + '</p></div>';
+      if (Array.isArray(s.timeline) && s.timeline.length) {
+        h += '<h4 class="world-req-title">申请时间线</h4><ol class="world-timeline">' +
+          s.timeline.map(function (t) {
+            return '<li><span class="world-timeline-when">' + esc(t.when) + '</span><span>' + esc(t.todo) + '</span></li>';
+          }).join('') + '</ol>';
+      }
+      if (s.visa) h += '<div class="world-req"><h4>学生签证</h4><p>' + esc(s.visa) + '</p></div>';
+      if (s.scholarship) h += '<div class="world-req"><h4>奖学金</h4><p>' + esc(s.scholarship) + '</p></div>';
+      if (s.work) h += '<div class="world-req"><h4>打工与毕业去向</h4><p>' + esc(s.work) + '</p></div>';
+      if (s.tips) h += '<div class="world-req"><h4>实用建议</h4><p>' + esc(s.tips) + '</p></div>';
+      h += reqHtml;
+      if (s.updated) h += '<p class="world-study-updated">资料整理于 ' + esc(s.updated) + ' · 联网时自动获取最新版</p>';
+      return h;
+    }
+
+    function studyNewsHtml() {
+      return '<section class="world-sec"><h3>留学动态</h3>' +
+        '<div class="world-news">' +
+        '<div class="world-news-status">正在获取最新留学动态…</div>' +
+        '<ul class="world-news-list" hidden></ul>' +
+        '<div class="world-news-foot"><span class="world-news-date"></span>' +
+        '<button type="button" class="world-news-refresh">刷新动态</button></div>' +
+        '</div></section>';
+    }
+
+    function wireStudyNews(d) {
+      var box = countryEl.querySelector('.world-news');
+      if (!box) return;
+      var status = box.querySelector('.world-news-status');
+      var list = box.querySelector('.world-news-list');
+      var dateEl = box.querySelector('.world-news-date');
+      var btn = box.querySelector('.world-news-refresh');
+
+      function render(entry, staleNote) {
+        if (!entry.items.length) {
+          list.hidden = true;
+          status.hidden = false;
+          status.textContent = '暂时没有检索到近期留学新闻，可稍后点「刷新动态」重试。';
+        } else {
+          status.hidden = !staleNote;
+          if (staleNote) status.textContent = staleNote;
+          list.hidden = false;
+          list.innerHTML = entry.items.map(function (it) {
+            return '<li><a href="' + esc(it.link) + '" target="_blank" rel="noopener noreferrer">' +
+              esc(it.title) + '</a>' + (it.ts ? '<time>' + newsDate(it.ts) + '</time>' : '') + '</li>';
+          }).join('');
+        }
+        var dt = new Date(entry.at);
+        dateEl.textContent = '动态抓取于 ' + String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0') +
+          ' · 来源：必应新闻 · 点击标题查看原文';
+      }
+
+      function load(force) {
+        status.hidden = false;
+        status.textContent = '正在获取最新留学动态…';
+        list.hidden = true;
+        btn.disabled = true;
+        fetchStudyNews(d, force).then(function (entry) {
+          if (!box.isConnected) return;
+          btn.disabled = false;
+          render(entry);
+        }, function () {
+          if (!box.isConnected) return;
+          btn.disabled = false;
+          var old = newsCache[d.code];
+          if (old) render(old, '最新获取失败，显示的是之前抓取的动态；可点「刷新动态」重试。');
+          else {
+            status.textContent = '留学动态获取失败：请检查网络后点「刷新动态」重试。';
+            dateEl.textContent = '';
+          }
+        });
+      }
+
+      btn.addEventListener('click', function () { load(true); });
+      load(false);
+    }
+
     function openCountry(code) {
       var c = byCode[code];
       if (!c) return;
@@ -913,10 +1568,11 @@
       var lc = code.toLowerCase();
       countryEl.innerHTML =
         '<div class="world-country-scroll">' +
+        '<div class="world-country-inner">' +
         '<div class="world-country-head">' +
         '<img class="world-country-flag" src="assets/vendor/flags/' + lc + '-160.png" alt="' + esc(d.name) + '国旗">' +
         '<div><h2>' + esc(d.name) + '</h2><p class="world-country-en">' + esc(d.en) + '</p></div>' +
-        '<button type="button" class="world-country-close" aria-label="关闭国家详情">×</button>' +
+        '<button type="button" class="world-country-close" aria-label="返回地图">× 返回地图</button>' +
         '</div>' +
         '<dl class="world-meta">' +
         (d.capital ? '<div><dt>首都</dt><dd>' + esc(d.capital) + '</dd></div>' : '') +
@@ -931,22 +1587,21 @@
         '<div class="world-req"><h4>民间使用</h4><p>' + esc(d.langFolk) + '</p></div>' +
         '</section>' +
         '<section class="world-sec"><h3>留学</h3>' +
-        '<div class="world-req"><h4>可行性</h4><p>' + esc(d.studyFeasibility) + '</p></div>' +
-        '<div class="world-req"><h4>留学成本</h4><p>' + esc(d.studyCost) + '</p></div>' +
-        '<h4 class="world-req-title">申请条件</h4>' + studyReqHtml(d.studyReq) +
+        '<div class="world-study-detail">' + studyDetailInner(d) + '</div>' +
         '</section>' +
+        studyNewsHtml() +
         '<section class="world-sec"><h3>生活成本</h3><p>' + esc(d.livingCost) + '</p></section>' +
         fxSectionHtml(d) +
-        '<p class="world-note">以上为 2025–2026 年参考信息，费用为估算区间；申请前请以院校官网与使领馆最新要求为准。</p>' +
-        '</div>';
+        '<p class="world-note">费用为估算区间，申请前请以院校官网与使领馆最新要求为准；留学动态来自公开新闻检索，仅供参考。</p>' +
+        '</div></div>';
       countryEl.hidden = false;
       overlay.classList.add('has-country');
       countryEl.querySelector('.world-country-close').addEventListener('click', closeCountry);
+      countryEl.querySelector('.world-country-scroll').scrollTop = 0;
       wireFx();
-      // 桌面右侧栏：国家飞到左侧可见区中央；手机底部抽屉：飞到抽屉上方，国旗不被遮挡、可再点关闭
-      var offsetX = W > 720 ? countryEl.offsetWidth / 2 : 0;
-      var offsetY = W > 720 ? 0 : countryEl.offsetHeight / 2;
-      flyTo(c.mx, c.my, Math.max(countryZoom(c), Math.min(view.z, 8)), offsetX, offsetY);
+      wireStudyNews(d);
+      // 全屏详情盖住地图；先把视野飞到该国，关闭详情回到地图时即为该国视角
+      flyTo(c.mx, c.my, Math.max(countryZoom(c), Math.min(view.z, 8)), 0, 0);
     }
 
     function closeCountry() {
@@ -962,6 +1617,9 @@
       if (closed) return;
       closed = true;
       stopAnims();
+      clearTimeout(idTimer);
+      if (idAbort) idAbort.abort();
+      dropUnderlay();
       window.removeEventListener('hashchange', close);
       document.removeEventListener('keydown', onKey);
       resizeObserver.disconnect();
@@ -973,13 +1631,22 @@
 
     function onKey(ev) {
       if (ev.key !== 'Escape') return;
-      if (!countryEl.hidden) { closeCountry(); ev.stopPropagation(); }
+      if (!sourcePanel.hidden) { closeSourcePanel(); ev.stopPropagation(); }
+      else if (!countryEl.hidden) { closeCountry(); ev.stopPropagation(); }
       else close();
     }
 
     overlay.querySelector('.world-close').addEventListener('click', close);
     document.addEventListener('keydown', onKey);
     window.addEventListener('hashchange', close);
+
+    // 打开地图即静默检查远端留学资料更新；有新数据且详情页开着时原位刷新留学区块
+    loadStudyRemote(false).then(function (remote) {
+      if (closed || !remote || countryEl.hidden || !openCode) return;
+      var box = countryEl.querySelector('.world-study-detail');
+      var c = byCode[openCode];
+      if (box && c) box.innerHTML = studyDetailInner(c.data);
+    }, function () { /* 离线/远端不可达：静默用本地打包资料 */ });
 
     var resizeObserver = new ResizeObserver(function () {
       measure();
