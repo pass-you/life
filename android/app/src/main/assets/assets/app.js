@@ -5921,6 +5921,7 @@
       '" data-year-finance aria-haspopup="dialog" title="年度收支 · 净收入 ' + formatCents(yearNet) +
       '" aria-label="年度收支，净收入 ' + formatCents(yearNet) + '">¥</button>' +
       planEntryMarkup() +
+      worldEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (!yearReachable(prevYear) ? ' disabled' : '') + '>回顾上一年</button>' +
       '<div class="stepper">' +
@@ -5946,6 +5947,7 @@
 
     wireYearFinanceEntry(year);
     wirePlanEntry();
+    wireWorldEntry();
     wireMovieEntry(year);
     wireMusicEntry(year);
     wireReview('year', year);
@@ -6212,6 +6214,7 @@
       '" data-month-finance aria-haspopup="dialog" title="本月收支 · 净收入 ' + formatCents(monthNet) +
       '" aria-label="本月收支，净收入 ' + formatCents(monthNet) + '">¥</button>' +
       planEntryMarkup() +
+      worldEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (prev ? '' : ' disabled') + '>回顾上个月</button>' +
       '<div class="stepper">' +
@@ -6239,6 +6242,7 @@
 
     wireMonthFinanceEntry(year, month);
     wirePlanEntry();
+    wireWorldEntry();
     wireMovieEntry(year, month);
     wireMusicEntry(year, month);
     wireReview('month', year, month);
@@ -6305,6 +6309,7 @@
       '" data-expense-open aria-haspopup="dialog" title="记账 · 净支出 ' + formatCents(expenseTotal) +
       '" aria-label="记账，今日净支出 ' + formatCents(expenseTotal) + '">¥</button>' +
       planEntryMarkup() +
+      worldEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (prev ? '' : ' disabled') + '>回顾昨天</button>' +
       '<div class="stepper">' +
@@ -6392,6 +6397,7 @@
     wireReview('day', year, month, day);
     wireExpenseEntry(year, month, day);
     wirePlanEntry();
+    wireWorldEntry();
     wireMovieEntry(year, month, day);
     wireMusicEntry(year, month, day);
   }
@@ -6606,6 +6612,27 @@
     entry.classList.toggle('has-plans', active > 0);
     entry.title = '计划 · ' + active + ' 项进行中';
     entry.setAttribute('aria-label', '计划，' + active + ' 项进行中');
+  }
+
+  // 世界入口与记账同款小圆按钮：打开仿百度地图的世界地图，国家标签可进国家详情页。
+  const WORLD_ICON =
+    '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<circle cx="12" cy="12" r="8.6"/>' +
+    '<path d="M3.4 12h17.2M12 3.4c2.6 2.3 3.9 5.2 3.9 8.6s-1.3 6.3-3.9 8.6c-2.6-2.3-3.9-5.2-3.9-8.6s1.3-6.3 3.9-8.6Z"/>' +
+    '</svg>';
+
+  function worldEntryMarkup() {
+    return '<button type="button" class="expense-entry world-entry" data-world-open' +
+      ' aria-haspopup="dialog" title="世界 · 世界地图与各国留学指南"' +
+      ' aria-label="世界，世界地图与各国留学指南">' + WORLD_ICON + '</button>';
+  }
+
+  function wireWorldEntry() {
+    const button = app.querySelector('[data-world-open]');
+    if (!button) return;
+    button.addEventListener('click', function () {
+      if (window.WorldMap) window.WorldMap.open();
+    });
   }
 
   // path 为索引数组（如 [0, 2]）；返回对应节点或 null。
@@ -9685,8 +9712,8 @@
       '<div class="movie-head"><div class="movie-head-title">' +
       '<p class="eyebrow">音乐</p>' +
       '<h2 id="music-title">今天想听点什么？</h2>' +
-      '<p class="sub">' + year + ' 年 ' + month + ' 月 ' + day + ' 日 · ' +
-      '<span id="music-source-note">正在连接曲库…</span></p>' +
+      '<p class="sub">' + year + ' 年 ' + month + ' 月 ' + day + ' 日' +
+      '<span id="music-source-note" hidden></span></p>' +
       '</div><div class="movie-head-actions">' +
       '<button type="button" class="collection-entry" data-lib="wish" aria-pressed="false" ' +
       'aria-label="想听的音乐"><span class="collection-text">想听的音乐</span>' +
@@ -9774,7 +9801,8 @@
     function updateSourceNote() {
       const state = MusicSource.state();
       if (sourceNote) {
-        sourceNote.textContent = state.source + (state.error ? ' · ' + state.error : '');
+        sourceNote.textContent = state.error ? ' · ' + state.error : '';
+        sourceNote.hidden = !state.error;
       }
     }
 

@@ -1,16 +1,16 @@
 {
-  "version": "1.2.24",
-  "notes": "新增音乐功能（Apple Music/iTunes 在线曲库、想听/听过、月/年听过归档、随 MD 保存恢复）；移除本机兜底快照，浏览器/客户端本地不再留正文副本；数据防丢依靠未识别章节保留+云端提交历史",
+  "version": "1.2.25",
+  "notes": "新增「世界」模块：日/月/年地球小圆入口，百度地图底图（z3–z20 同级缩放精度）+ 拖动惯性/滚轮锚点缩放/双指捏合，250 国国旗标签点击进国家页（简介/语言/留学成本与本科·研究生申请条件/生活成本）；修复国旗点击被指针捕获吞掉无法进入国家页的问题；音乐流派池改走 iTunes RSS 流派榜，三端同步",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 16728360,
-    "sha256": "8c0fa50b10d03e1708ceee5cdabcad4a070b679789bec13713483bfbc9de40ae"
+    "size": 19844408,
+    "sha256": "01840e211b5f5253705aaaa47a307adf47bbf70c942f01ec2d0309a29a543b0d"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 5850009,
-    "sha256": "01884cffb86187d363eaa7f9955113af233f9fb2f8c3be98b4147844bd42a90c"
+    "size": 6330824,
+    "sha256": "456a5d51fb7c0babff4aefb6d7b060fb2e5c80d84f028b0c4c86fca7cb154667"
   }
 }

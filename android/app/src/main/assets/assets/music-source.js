@@ -1,8 +1,7 @@
 /* 音乐曲库客户端：Apple Music / iTunes 公开接口（免 Key、免注册）。
  *
  * 为什么选它：itunes.apple.com 国内可直连、返回 CORS 头（Access-Control-Allow-Origin: *），
- * 搜索 / 流派池 / 条目详情 / 专辑曲目全都免 Key；封面走 mzstatic CDN，
- * 每首歌还带 30 秒官方试听（previewUrl）。Deezer 国内连不通，豆瓣音乐接口已废弃，
+ * 搜索 / 流派榜（RSS）/ 条目详情 / 专辑曲目全都免 Key；封面走 mzstatic CDN，
  * MusicBrainz 没有封面和试听，都不如这一条完整。
  *
  * 商店（storefront）决定曲库和展示语言：US 欧美英文、TW 华语中文、HK 粤语、JP 日文。
@@ -17,7 +16,7 @@ window.MusicSource = (function () {
 
   const API = 'https://itunes.apple.com/';
   const PAGE = 40;
-  const POOL_LIMIT = 200; // 接口单次上限；offset 参数实测被忽略，翻页只能本地切片
+  const POOL_LIMIT = 200; // 单次请求上限（榜单实际最多返回约 100 条）；offset 实测被忽略，翻页只能本地切片
   const MAX_PAGE = POOL_LIMIT / PAGE;
   const MEMO_TTL = 5 * 60 * 1000;
 
@@ -25,51 +24,43 @@ window.MusicSource = (function () {
     US: '欧美', TW: '华语', HK: '粤语', JP: '日本'
   };
 
-  // 中文类型 → 各商店的流派检索词（attribute=genreTerm）。
-  // 接口按关键词匹配流派，回来的条目再按 match 关键词本地过滤一遍，保证纯度。
+  // 中文类型 → iTunes 流派 id（各商店通用，只有流行按商店细分为本地流行乐）。
+  // 流派池走 RSS 流派榜（rss/topsongs/genre=id），曲目天然属于该流派；
+  // match 关键词只用于收藏条目的本地过滤（各商店的流派名语言不同）。
   const GENRES = [
-    { label: '流行', terms: { US: 'Pop', TW: 'Mandopop', HK: 'Cantopop', JP: 'J-Pop' },
+    { label: '流行', id: 14, storeIds: { TW: 1253, HK: 1251, JP: 27 },
       match: ['pop', '流行'] },
-    { label: '摇滚', terms: { US: 'Rock', TW: 'Rock', HK: 'Rock', JP: 'Rock' },
-      match: ['rock', '搖滾', '摇滚', 'ロック'] },
-    { label: '嘻哈', terms: { US: 'Hip-Hop/Rap', TW: 'Hip-Hop/Rap', HK: 'Hip-Hop/Rap', JP: 'Hip-Hop/Rap' },
+    { label: '摇滚', id: 21, match: ['rock', '搖滾', '摇滚', 'ロック'] },
+    { label: '嘻哈', id: 18,
       match: ['hip-hop', 'hip hop', 'rap', '嘻哈', '饒舌', '说唱', 'ヒップホップ'] },
-    { label: 'R&B', terms: { US: 'R&B/Soul', TW: 'R&B/Soul', HK: 'R&B/Soul', JP: 'R&B/Soul' },
+    { label: 'R&B', id: 15,
       match: ['r&b', 'soul', '節奏', '节奏', '靈魂', '灵魂', 'ソウル'] },
-    { label: '电子', terms: { US: 'Electronic', TW: 'Electronic', HK: 'Electronic', JP: 'Electronic' },
+    { label: '电子', id: 7,
       match: ['electronic', 'electronica', '電子', '电子', 'techno', 'house', 'trance', 'エレクトロ'] },
-    { label: '舞曲', terms: { US: 'Dance', TW: 'Dance', HK: 'Dance', JP: 'Dance' },
-      match: ['dance', '舞曲', 'ダンス'] },
-    { label: '另类', terms: { US: 'Alternative', TW: 'Alternative', HK: 'Alternative', JP: 'Alternative' },
+    { label: '舞曲', id: 17, match: ['dance', '舞曲', 'ダンス'] },
+    { label: '另类', id: 20,
       match: ['alternative', '另類', '另类', 'indie', 'オルタナティブ', 'インディ'] },
-    { label: '民谣', terms: { US: 'Singer/Songwriter', TW: 'Folk', HK: 'Folk', JP: 'Folk' },
+    { label: '民谣', id: 1289,
       match: ['folk', 'singer/songwriter', '民謠', '民谣', '唱作', 'フォーク'] },
-    { label: '爵士', terms: { US: 'Jazz', TW: 'Jazz', HK: 'Jazz', JP: 'Jazz' },
-      match: ['jazz', '爵士', 'ジャズ'] },
-    { label: '蓝调', terms: { US: 'Blues', TW: 'Blues', HK: 'Blues', JP: 'Blues' },
-      match: ['blues', '藍調', '蓝调', 'ブルース'] },
-    { label: '乡村', terms: { US: 'Country', TW: 'Country', HK: 'Country', JP: 'Country' },
-      match: ['country', '鄉村', '乡村', 'カントリー'] },
-    { label: '古典', terms: { US: 'Classical', TW: 'Classical', HK: 'Classical', JP: 'Classical' },
-      match: ['classical', '古典', 'orchestra', 'opera', 'クラシック'] },
-    { label: '金属', terms: { US: 'Metal', TW: 'Metal', HK: 'Metal', JP: 'Metal' },
-      match: ['metal', '金屬', '金属', 'メタル'] },
-    { label: '原声', terms: { US: 'Soundtrack', TW: 'Soundtrack', HK: 'Soundtrack', JP: 'Anime' },
+    { label: '爵士', id: 11, match: ['jazz', '爵士', 'ジャズ'] },
+    { label: '蓝调', id: 2, match: ['blues', '藍調', '蓝调', 'ブルース'] },
+    { label: '乡村', id: 6, match: ['country', '鄉村', '乡村', 'カントリー'] },
+    { label: '古典', id: 5, match: ['classical', '古典', 'orchestra', 'opera', 'クラシック'] },
+    { label: '金属', id: 1153, match: ['metal', '金屬', '金属', 'メタル'] },
+    { label: '原声', id: 16, storeIds: { JP: 29 },
       match: ['soundtrack', '原聲', '原声', '配樂', '配乐', 'anime', '動畫', '动漫', 'サウンドトラック', 'アニメ'] }
   ];
 
   // 地区 → 商店。韩流没有开放商店，固定走 US 的 K-Pop 池。
   const REGION_STORE = { '欧美': 'US', '华语': 'TW', '粤语': 'HK', '日本': 'JP' };
-  const KPOP = { store: 'US', term: 'K-Pop' };
+  const KPOP = { store: 'US', id: 51 };
 
-  // 「全部」类型时每个商店可随机取的流派池。
+  // 「全部」类型时每个商店可随机取的流派榜 id。
   const STORE_POOLS = {
-    US: ['Pop', 'Rock', 'Hip-Hop/Rap', 'R&B/Soul', 'Electronic', 'Dance', 'Alternative',
-      'Jazz', 'Blues', 'Country', 'Folk', 'Classical', 'Metal', 'Singer/Songwriter',
-      'Soundtrack', 'K-Pop'],
-    TW: ['Mandopop', 'C-Pop', 'Pop', 'Rock', 'Hip-Hop/Rap', 'Electronic', 'Folk', 'Soundtrack'],
-    HK: ['Cantopop', 'Pop', 'Rock', 'Hip-Hop/Rap', 'Electronic', 'Soundtrack'],
-    JP: ['J-Pop', 'Anime', 'Rock', 'Electronic', 'Jazz', 'Classical', 'Hip-Hop/Rap']
+    US: [14, 21, 18, 15, 7, 17, 20, 11, 2, 6, 1289, 5, 1153, 10, 16, 51],
+    TW: [1253, 1250, 14, 21, 18, 7, 1289, 16],
+    HK: [1251, 14, 21, 18, 7, 16],
+    JP: [27, 29, 21, 7, 11, 5, 18]
   };
 
   let probing = null;
@@ -157,6 +148,7 @@ window.MusicSource = (function () {
     if (!label || label === '全部') return true;
     const genre = genreOf(label);
     if (!genre) return true;
+    if (item && item.poolGenre) return item.poolGenre === label; // 流派榜条目已按流派归类
     const names = (item && item.genres) || [];
     if (!names.length) return true; // 缺流派资料时不要误杀
     return names.some(function (name) {
@@ -181,19 +173,24 @@ window.MusicSource = (function () {
     return value >= min && value < max;
   }
 
-  // 随机取一个流派池：地区定商店，类型定检索词；都选「全部」时全库随机。
+  // 随机取一个流派榜：地区定商店，类型定榜单 id；都选「全部」时全库随机。
   // 池子在一次推荐流里保持不变（offset 翻页才有意义），换一批 / 改筛选时重取。
   function pickPool(genre, region) {
     if (region === '韩国') {
-      return { store: KPOP.store, term: KPOP.term };
+      return { store: KPOP.store, id: KPOP.id };
     }
     const stores = REGION_STORE[region] ? [REGION_STORE[region]] : Object.keys(STORES);
     const store = stores[Math.floor(Math.random() * stores.length)];
     const picked = genreOf(genre);
-    const term = picked
-      ? (picked.terms[store] || picked.terms.US)
-      : STORE_POOLS[store][Math.floor(Math.random() * STORE_POOLS[store].length)];
-    return { store: store, term: term };
+    if (picked) {
+      return {
+        store: store,
+        id: (picked.storeIds && picked.storeIds[store]) || picked.id,
+        label: picked.label
+      };
+    }
+    const ids = STORE_POOLS[store];
+    return { store: store, id: ids[Math.floor(Math.random() * ids.length)] };
   }
 
   function clampPage(page) {
@@ -208,29 +205,46 @@ window.MusicSource = (function () {
     });
   }
 
-  // 接口的 offset 参数实测被忽略（任何 offset 都返回同一批结果），所以一个
-  // 流派池一次取满 200 条（接口上限），本地切成 5 页 × 40 条。随机深页按池深
-  // 取模映射进池内；「换一批」换池子，多样性由 商店 × 流派 的池组合保证。
+  // search 的 genreTerm 是关键词匹配而非流派过滤（Blues 会返回歌名含 Blue 的流行歌，
+  // 蓝调 / 另类经常整池为空），所以流派池改走 RSS 流派榜取曲目 id，
+  // 再批量 lookup 补齐时长 / 专辑等字段。offset 实测被忽略，榜单一次取满、本地切页。
   const poolMemo = new Map();
 
   function poolItems(pool) {
-    const cacheKey = pool.store + '|' + pool.term;
+    const cacheKey = pool.store + '|' + pool.id;
     const hit = poolMemo.get(cacheKey);
     if (hit && Date.now() - hit.at < MEMO_TTL) return hit.promise;
-    const promise = request(searchUrl({
-      term: pool.term, attribute: 'genreTerm', country: pool.store, limit: POOL_LIMIT
-    })).then(function (payload) {
-      const raw = payload && Array.isArray(payload.results) ? payload.results : [];
-      return raw.map(function (entry) { return normalizeTrack(entry, pool.store); })
-        .filter(Boolean);
+    const promise = request(API + pool.store.toLowerCase() + '/rss/topsongs/limit=' +
+      POOL_LIMIT + '/genre=' + pool.id + '/json').then(function (payload) {
+      const entries = payload && payload.feed && Array.isArray(payload.feed.entry)
+        ? payload.feed.entry : [];
+      const ids = entries.map(function (entry) {
+        return entry && entry.id && entry.id.attributes && entry.id.attributes['im:id'];
+      }).filter(Boolean);
+      if (!ids.length) return [];
+      return request(API + 'lookup?id=' + ids.join(',') + '&country=' + pool.store +
+        '&entity=song&limit=' + POOL_LIMIT).then(function (detailPayload) {
+        const rows = detailPayload && Array.isArray(detailPayload.results)
+          ? detailPayload.results : [];
+        const byId = new Map();
+        rows.forEach(function (row) {
+          const track = normalizeTrack(row, pool.store);
+          if (track) byId.set(String(row.trackId), track);
+        });
+        // lookup 返回顺序不保证，按榜单顺序还原
+        return ids.map(function (num) { return byId.get(String(num)); }).filter(Boolean)
+          .map(function (track) {
+            if (pool.label) track.poolGenre = pool.label;
+            return track;
+          });
+      });
     });
     poolMemo.set(cacheKey, { at: Date.now(), promise: promise });
     promise.catch(function () { poolMemo.delete(cacheKey); });
     return promise;
   }
 
-  // 年代 / 时长 / 类型纯度在本地过滤（接口只认流派词）；
-  // 整页被滤空就继续取下一页（与电影的 Cinemeta 路径同一套做法）。
+  // 年代 / 时长在本地过滤；整页被滤空就继续取下一页（与电影的 Cinemeta 路径同一套做法）。
   function discover(opts, tries) {
     const pool = opts.pool || pickPool(opts.genre, opts.region);
     return poolItems(pool).then(function (all) {
@@ -253,7 +267,7 @@ window.MusicSource = (function () {
   }
 
   // 搜索商店：选了地区就用对应商店；否则按关键词文字猜——CJK 用 TW（简体也认），
-  // 假名用 JP，其余用 US。TW 商店的英文检索词同样有效（Mandopop 等）。
+  // 假名用 JP，其余用 US。
   function searchStore(keyword, region) {
     if (region === '韩国') return 'US';
     if (REGION_STORE[region]) return REGION_STORE[region];
@@ -383,7 +397,7 @@ window.MusicSource = (function () {
   function discoverCached(options) {
     const opts = options || {};
     const pool = opts.pool || pickPool(opts.genre, opts.region);
-    const cacheKey = ['discover', pool.store, pool.term, opts.genre, opts.from, opts.to,
+    const cacheKey = ['discover', pool.store, pool.id, opts.genre, opts.from, opts.to,
       opts.duration && opts.duration.min, opts.duration && opts.duration.max, opts.page].join('|');
     return memoJSON(cacheKey, function () {
       return discover(Object.assign({}, opts, { pool: pool }), 3);
@@ -443,7 +457,6 @@ window.MusicSource = (function () {
 
   function state() {
     return {
-      source: 'Apple Music 曲库（免 Key）',
       healthy: healthy,
       error: lastError
     };
