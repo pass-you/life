@@ -6763,7 +6763,47 @@
     let renderSeq = 0;
     let editing = false;
 
+    // 当前编辑草稿：退出编辑（保存 / 返回 / 关闭浮层 / 切换编辑）时自动提交，
+    // 与页面其它记录的即时保存语义一致，绝不静默丢弃用户输入。
+    let activeDraft = null;
+
+    function commitDraft(force) {
+      const draft = activeDraft;
+      if (!draft) return;
+      activeDraft = null;
+      // 先刷编辑器：Vditor input 回调有延迟，最后几个字必须写回 node.text。
+      flushVditorEditors();
+      const node = draft.node;
+      let start = draft.times.start;
+      let end = draft.times.end;
+      if (start !== null && end !== null && end < start) {
+        const swap = start;
+        start = end;
+        end = swap;
+      }
+      const progress = Math.min(100, Math.max(0, Math.round(Number(draft.progressEl.value) || 0)));
+      const hasText = !!(node.text || '').trim();
+      if (draft.isNew) {
+        const untouched = !hasText && end === null && progress === 0 && start === draft.initialStart;
+        const at = draft.list ? draft.list.indexOf(node) : -1;
+        if (untouched && !force) {
+          // 点开新建但什么都没写：清掉可能已入列的空节点，不留垃圾计划。
+          if (at >= 0) { draft.list.splice(at, 1); markDirty(); }
+          return;
+        }
+        if (draft.list && at < 0) draft.list.push(node);
+      }
+      if (force || node.start !== start || node.end !== end || node.progress !== progress ||
+          draft.isNew) {
+        node.start = start;
+        node.end = end;
+        node.progress = progress;
+        markDirty();
+      }
+    }
+
     function releaseEdit() {
+      commitDraft(false);
       if (editField) {
         releaseVditorEditor(editField.editor);
         editField = null;
@@ -6843,6 +6883,10 @@
         ? { text: '', start: planRoundMinute(Date.now()), end: null, progress: 0, children: [] }
         : planNodeAt(path);
       if (!node) { renderList(); return; }
+      const draftList = isNew
+        ? (parentPath ? (planNodeAt(parentPath) || {}).children : state.plans)
+        : null;
+      if (isNew && !draftList) { renderList(); return; }
       const title = isNew ? (parentPath ? '新建子阶段' : '新建计划') : '编辑计划';
       const units = [
         ['second', '秒'], ['minute', '分钟'], ['hour', '小时'], ['day', '天'],
@@ -6884,6 +6928,14 @@
       const range = body.querySelector('#plan-progress');
       const progressNum = body.querySelector('#plan-progress-num');
       const errorEl = body.querySelector('#plan-error');
+      activeDraft = {
+        node: node,
+        isNew: isNew,
+        list: draftList,
+        times: times,
+        progressEl: progressNum,
+        initialStart: isNew ? node.start : null
+      };
 
       function renderTimeBtn(btn, ms, emptyText) {
         btn.textContent = ms !== null ? PlanRecord.formatTime(ms) : emptyText;
@@ -6908,6 +6960,11 @@
         return node.text;
       }, function (value) {
         node.text = value;
+        // 新建计划首次写入内容即入列表：实时落盘 / 云同步 / 刷新页面都不丢。
+        if (isNew && draftList && (value || '').trim() && draftList.indexOf(node) < 0) {
+          draftList.push(node);
+          markDirty();
+        }
       }, 220, '这个阶段要完成什么？支持 Markdown 语法……');
 
       function showError(text) {
@@ -6966,15 +7023,7 @@
           showError('写点计划内容，或设置一个时间段');
           return;
         }
-        node.start = start;
-        node.end = end;
-        node.progress = clampPercent(progressNum.value);
-        if (isNew) {
-          const list = parentPath ? (planNodeAt(parentPath) || {}).children : state.plans;
-          if (!list) { renderList(); return; }
-          list.push(node);
-        }
-        markDirty();
+        commitDraft(true);
         renderList();
       });
       setTimeout(function () {
@@ -7032,7 +7081,7 @@
       if (!overlay.isConnected) return;
       const dtp = document.querySelector('.plan-dtp-overlay');
       if (dtp) dtp.remove();
-      flushVditorEditors();
+      releaseEdit();
       clearInterval(tick);
       overlay.remove();
       document.removeEventListener('keydown', onKey);
