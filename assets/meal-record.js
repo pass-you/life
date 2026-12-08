@@ -1,7 +1,11 @@
 /* 食谱收藏：同一道菜的认定 + Markdown 行格式（解析 / 生成）。
  *
- * 食谱库只有一个（TheMealDB），条目 id 是稳定数字，同一道菜靠 id 认定；
+ * 在线条目：TheMealDB 是 1–9 位稳定数字；天聚中餐源（可选）是 tian-<数字>，
+ * 与 TheMealDB 数字 id 永不冲突，同一道菜靠 id 认定；
  * 没有 id 的旧行按菜名（忽略大小写与多余空白）认定。
+ * 自建食谱（「我的食谱」）用 my- 前缀 id，只按 id 认定，绝不与在线条目
+ * 按菜名合并；完整内容写在 `## 我的食谱` 章节（### 每道菜一块，见
+ * parseMyRecipes / buildMyRecipeLines），想做 / 做过收藏行里只存索引。
  *
  * 一行示例：
  *   - Beef Lo Mein · meal=52952 · 2026-12-08 · https://… · 国家=中国 · 分类=牛肉
@@ -14,13 +18,30 @@
 })(typeof window !== 'undefined' ? window : null, function () {
   'use strict';
 
+  // 在线条目：TheMealDB 1–9 位数字 / 天聚 tian-<数字>；自建食谱 my- + 小写字母数字。
+  const MEAL_ID_RE = /^(?:\d{1,9}|tian-\d{1,9}|my-[0-9a-z]{1,12})$/;
+  // 本地附件封面：<MD名>.assets/<sha256前16位>.<ext>，与日记图片同一套外置引用。
+  const ASSET_COVER_RE = /^[^/\\\s]+\.assets\/[0-9a-f]{16}\.(?:png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i;
+
   function textKey(value) {
     return String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
   }
 
+  function coverOk(value) {
+    return /^https?:\/\//.test(value) || ASSET_COVER_RE.test(value) || /^data:image\//i.test(value);
+  }
+
   function mealIdOf(item) {
     const id = item && typeof item.id === 'string' ? item.id.trim() : '';
-    return /^\d{1,9}$/.test(id) ? id : '';
+    return MEAL_ID_RE.test(id) ? id : '';
+  }
+
+  function isMyMealId(id) {
+    return /^my-[0-9a-z]{1,12}$/.test(String(id || '').trim());
+  }
+
+  function myRecipeId() {
+    return 'my-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   }
 
   function mealKeyOf(item) {
@@ -35,6 +56,8 @@
     if (!a || !b) return false;
     const idA = mealIdOf(a);
     const idB = mealIdOf(b);
+    // 自建食谱与在线条目是两本账：同名菜也不互相合并、不互相覆盖。
+    if (isMyMealId(idA) !== isMyMealId(idB)) return false;
     if (idA && idB) return idA === idB;
     const titleA = textKey(a.title);
     const titleB = textKey(b.title);
@@ -49,8 +72,15 @@
       target.id = source.id;
       changed = true;
     }
-    ['title', 'area', 'category', 'cover'].forEach(function (field) {
+    ['title', 'area', 'category', 'cover', 'tips'].forEach(function (field) {
       if (!target[field] && source[field]) {
+        target[field] = source[field];
+        changed = true;
+      }
+    });
+    ['ingredients', 'steps', 'photos'].forEach(function (field) {
+      const has = Array.isArray(target[field]) && target[field].length;
+      if (!has && Array.isArray(source[field]) && source[field].length) {
         target[field] = source[field];
         changed = true;
       }
@@ -74,15 +104,45 @@
     return out;
   }
 
+  function oneLine(value) {
+    return String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+  }
+
+  function normalizeIngredients(list) {
+    return (Array.isArray(list) ? list : []).map(function (row) {
+      return {
+        name: oneLine(row && row.name),
+        measure: oneLine(row && row.measure)
+      };
+    }).filter(function (row) { return !!row.name; });
+  }
+
+  function normalizeSteps(list) {
+    return (Array.isArray(list) ? list : []).map(oneLine).filter(Boolean);
+  }
+
+  function normalizePhotos(list) {
+    return (Array.isArray(list) ? list : []).map(function (value) {
+      return typeof value === 'string' ? value.trim() : '';
+    }).filter(coverOk);
+  }
+
   function normalizeMealItem(item) {
     const raw = item && typeof item === 'object' ? item : {};
-    const title = typeof raw.title === 'string' ? raw.title.replace(/\s+/g, ' ').trim() : '';
-    const id = typeof raw.id === 'string' && /^\d{1,9}$/.test(raw.id.trim()) ? raw.id.trim() : '';
-    const cover = typeof raw.cover === 'string' && /^https?:\/\//.test(raw.cover) ? raw.cover : '';
+    const title = oneLine(raw.title);
+    const id = typeof raw.id === 'string' && MEAL_ID_RE.test(raw.id.trim()) ? raw.id.trim() : '';
+    const coverRaw = typeof raw.cover === 'string' ? raw.cover.trim() : '';
+    const cover = coverOk(coverRaw) ? coverRaw : '';
     const added = /^\d{4}-\d{2}-\d{2}$/.test(raw.added || '') ? raw.added : '';
-    const area = typeof raw.area === 'string' ? raw.area.replace(/\s+/g, ' ').trim() : '';
-    const category = typeof raw.category === 'string' ? raw.category.replace(/\s+/g, ' ').trim() : '';
-    return { id: id, title: title, area: area, category: category, cover: cover, added: added };
+    const area = oneLine(raw.area);
+    const category = oneLine(raw.category);
+    return {
+      id: id, title: title, area: area, category: category, cover: cover, added: added,
+      ingredients: normalizeIngredients(raw.ingredients),
+      steps: normalizeSteps(raw.steps),
+      photos: normalizePhotos(raw.photos),
+      tips: typeof raw.tips === 'string' ? raw.tips.replace(/\r\n?/g, '\n').trim() : ''
+    };
   }
 
   function parseMealLine(line, fallbackDate) {
@@ -96,7 +156,7 @@
       const tagged = /^(国家|分类|meal)=(.+)$/.exec(parts[index]);
       if (!tagged) continue;
       if (tagged[1] === 'meal') {
-        if (/^\d{1,9}$/.test(tagged[2].trim())) {
+        if (MEAL_ID_RE.test(tagged[2].trim())) {
           item.id = tagged[2].trim();
         }
       } else if (tagged[1] === '国家') {
@@ -106,9 +166,12 @@
       }
       parts.splice(index, 1);
     }
-    if (parts.length > 1 && /^https?:\/\/\S+$/.test(parts[parts.length - 1])) item.cover = parts.pop();
+    if (parts.length > 1 && coverOk(parts[parts.length - 1]) &&
+        !/^\d{4}-\d{2}-\d{2}$/.test(parts[parts.length - 1])) {
+      item.cover = parts.pop();
+    }
     if (parts.length > 1 && /^\d{4}-\d{2}-\d{2}$/.test(parts[parts.length - 1])) item.added = parts.pop();
-    if (parts.length > 1 && /^\d{1,9}$/.test(parts[parts.length - 1]) && !item.id) {
+    if (parts.length > 1 && MEAL_ID_RE.test(parts[parts.length - 1]) && !item.id) {
       item.id = parts.pop();
     }
     item.title = parts.join(' · ').trim();
@@ -137,6 +200,180 @@
     return '- ' + bits.join(' · ');
   }
 
+  /* ---------------- 我的食谱：章节块格式 ----------------
+   *
+   * ### 菜名 · meal=my-xxxx · 2026-12-08 · 国家=中国 · 分类=荤菜
+   * - 封面：<附件引用 / http / dataURL>
+   * - 食材：
+   *   - 五花肉 · 500g
+   * - 做法：
+   *   1. 切块焯水
+   * - 照片：
+   *   - <附件引用>
+   * - 小贴士：
+   *   自由文本（可多行）
+   */
+
+  // 正文行以 # / \ 开头时转义，避免被 MD 结构解析当作标题（与日记字段同一套口径）。
+  function escapeBlockLine(line) {
+    return /^[#\\]/.test(line) ? '\\' + line : line;
+  }
+
+  function unescapeBlockLine(line) {
+    return /^\\[#\\]/.test(line) ? line.slice(1) : line;
+  }
+
+  function parseMyRecipeHeading(text) {
+    let parts = String(text || '').split(/\s+·\s+/).map(function (part) { return part.trim(); });
+    const item = {
+      title: '', id: '', area: '', category: '', cover: '', added: '',
+      ingredients: [], steps: [], photos: [], tips: []
+    };
+    for (let index = parts.length - 1; index >= 0; index -= 1) {
+      const tagged = /^(国家|分类|meal)=(.+)$/.exec(parts[index]);
+      if (!tagged) continue;
+      if (tagged[1] === 'meal') {
+        if (isMyMealId(tagged[2])) item.id = tagged[2].trim();
+      } else if (tagged[1] === '国家') {
+        item.area = tagged[2].trim();
+      } else {
+        item.category = tagged[2].trim();
+      }
+      parts.splice(index, 1);
+    }
+    if (parts.length > 1 && /^\d{4}-\d{2}-\d{2}$/.test(parts[parts.length - 1])) item.added = parts.pop();
+    item.title = parts.join(' · ').trim();
+    return item.title ? item : null;
+  }
+
+  function parseMyRecipes(lines) {
+    const out = [];
+    let current = null;
+    let field = '';
+
+    function flush() {
+      if (!current) return;
+      current.tips = current.tips.join('\n').replace(/\n+$/, '');
+      out.push(normalizeMyRecipe(current));
+      current = null;
+      field = '';
+    }
+
+    (Array.isArray(lines) ? lines : []).forEach(function (line) {
+      let match = /^###\s+(.+?)\s*$/.exec(line);
+      if (match) {
+        flush();
+        current = parseMyRecipeHeading(match[1]);
+        return;
+      }
+      if (!current) return;
+      match = /^-\s*封面：\s*(\S+)\s*$/.exec(line);
+      if (match) { current.cover = match[1]; field = ''; return; }
+      if (/^-\s*食材：\s*$/.test(line)) { field = 'ingredients'; return; }
+      if (/^-\s*做法：\s*$/.test(line)) { field = 'steps'; return; }
+      if (/^-\s*照片：\s*$/.test(line)) { field = 'photos'; return; }
+      match = /^-\s*小贴士：\s*(.*)$/.exec(line);
+      if (match) {
+        field = 'tips';
+        if (match[1].trim()) current.tips.push(match[1]);
+        return;
+      }
+      if (field === 'ingredients') {
+        match = /^\s*-\s+(.+?)\s*$/.exec(line);
+        if (match) {
+          const bits = match[1].split(/\s+·\s+/);
+          const name = bits.shift().trim();
+          if (name) current.ingredients.push({ name: name, measure: bits.join(' · ').trim() });
+          return;
+        }
+        if (!line.trim()) return;
+        field = '';
+        return;
+      }
+      if (field === 'steps') {
+        match = /^\s*(?:\d+[.)]|-)\s+(.+?)\s*$/.exec(line);
+        if (match) { current.steps.push(match[1]); return; }
+        if (!line.trim()) return;
+        field = '';
+        return;
+      }
+      if (field === 'photos') {
+        match = /^\s*-\s+(\S+)\s*$/.exec(line);
+        if (match) { current.photos.push(match[1]); return; }
+        if (!line.trim()) return;
+        field = '';
+        return;
+      }
+      if (field === 'tips') {
+        current.tips.push(unescapeBlockLine(line.replace(/^ {1,2}/, '')));
+      }
+    });
+    flush();
+    return uniqueMyRecipes(out);
+  }
+
+  function normalizeMyRecipe(item) {
+    const recipe = normalizeMealItem(item);
+    if (!isMyMealId(recipe.id)) recipe.id = myRecipeId();
+    return recipe;
+  }
+
+  function uniqueMyRecipes(list) {
+    const out = [];
+    (Array.isArray(list) ? list : []).forEach(function (item) {
+      if (!item || !item.title) return;
+      const recipe = normalizeMyRecipe(item);
+      const index = out.findIndex(function (kept) { return kept.id === recipe.id; });
+      if (index < 0) { out.push(recipe); return; }
+      // 同 id 两块（污染 / 手工复制）：保留内容更完整的一块，创建日期取更早。
+      const kept = out[index];
+      const richer = recipe.steps.length > kept.steps.length ? recipe : kept;
+      mergeMeal(richer, richer === recipe ? kept : recipe);
+      out[index] = richer;
+    });
+    return out;
+  }
+
+  function buildMyRecipeLines(list) {
+    const lines = [];
+    uniqueMyRecipes(list).forEach(function (item) {
+      if (!item.title) return;
+      const title = item.title.replace(/\s*·\s*/g, ' ').replace(/\s+/g, ' ').trim();
+      const bits = [title, 'meal=' + item.id];
+      if (item.added) bits.push(item.added);
+      if (item.area) bits.push('国家=' + item.area.replace(/\s*·\s*/g, ' '));
+      if (item.category) bits.push('分类=' + item.category.replace(/\s*·\s*/g, ' '));
+      lines.push('### ' + bits.join(' · '));
+      if (item.cover) lines.push('- 封面：' + item.cover);
+      if (item.ingredients.length) {
+        lines.push('- 食材：');
+        item.ingredients.forEach(function (row) {
+          const name = row.name.replace(/\s*·\s*/g, ' ').replace(/\s+/g, ' ').trim();
+          const measure = String(row.measure || '').replace(/\s*·\s*/g, ' ').replace(/\s+/g, ' ').trim();
+          lines.push('  - ' + name + (measure ? ' · ' + measure : ''));
+        });
+      }
+      if (item.steps.length) {
+        lines.push('- 做法：');
+        item.steps.forEach(function (step, index) {
+          lines.push('  ' + (index + 1) + '. ' + step.replace(/\s+/g, ' ').trim());
+        });
+      }
+      if (item.photos.length) {
+        lines.push('- 照片：');
+        item.photos.forEach(function (ref) { lines.push('  - ' + ref); });
+      }
+      if (item.tips) {
+        lines.push('- 小贴士：');
+        item.tips.split('\n').forEach(function (line) {
+          lines.push('  ' + escapeBlockLine(line));
+        });
+      }
+      lines.push('');
+    });
+    return lines;
+  }
+
   return {
     sameMeal: sameMeal,
     mergeMeal: mergeMeal,
@@ -145,6 +382,12 @@
     normalizeMealItem: normalizeMealItem,
     parseMealLine: parseMealLine,
     parseMealLines: parseMealLines,
-    mealRecordLine: mealRecordLine
+    mealRecordLine: mealRecordLine,
+    isMyMealId: isMyMealId,
+    myRecipeId: myRecipeId,
+    normalizeMyRecipe: normalizeMyRecipe,
+    uniqueMyRecipes: uniqueMyRecipes,
+    parseMyRecipes: parseMyRecipes,
+    buildMyRecipeLines: buildMyRecipeLines
   };
 });

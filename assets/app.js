@@ -588,6 +588,8 @@
     localMusic: [],
     // 食谱收藏：想做 / 做过，随 MD 一起保存（TheMealDB，免 Key）。
     mealLibrary: { wish: [], cooked: [] },
+    // 我的食谱：用户自建食谱（完整内容随 MD 保存，照片走附件外置）。
+    myRecipes: [],
     // 计划：全局列表（时间段可跨月/跨年），每项 { text, start, end, progress, children }
     plans: [],
     // 未识别的二级章节（未来功能 / 新版数据）：原样保留并写回，绝不能在导入时丢弃。
@@ -2417,7 +2419,7 @@
       'placeholder="' + (tokenSaved ? '已保存，留空继续使用' : 'github_pat_… 或 ghp_…') + '"></label>' +
       '</div>' +
       '<p class="cloud-hint">token 会随日历 md 文件一起保存（明文），换浏览器或换设备导入同一个文件即可自动恢复，不会经过任何第三方服务器；' +
-      '分享或公开该文件前，请先点「断开」清除 token，并清除文件里的 TMDB Key（找电影「Key」面板）与高德 Key（世界地图图源面板）。' +
+      '分享或公开该文件前，请先点「断开」清除 token，并清除文件里的 TMDB Key（找电影「Key」面板）、高德 Key（世界地图图源面板）与天行 Key（食谱「中餐源」面板）。' +
       '建议在 GitHub → Settings → Developer settings → Fine-grained tokens 生成：' +
       '只勾这个仓库，权限只给 <b>Contents: Read and write</b>。' +
       '<a href="https://github.com/settings/tokens?type=fine-grained" target="_blank" rel="noopener">创建 token</a>' +
@@ -2504,7 +2506,7 @@
         return;
       }
       if (!probe.private) {
-        const first = window.confirm('这个仓库是公开的，日历内容（包含日记、电影清单、TMDB Key、高德 Key）会被所有人看到。继续吗？');
+        const first = window.confirm('这个仓库是公开的，日历内容（包含日记、电影清单、TMDB Key、高德 Key、天行 Key）会被所有人看到。继续吗？');
         if (!first) {
           setStatus('已取消：请换一个私有仓库', true);
           return;
@@ -2847,6 +2849,8 @@
     state.musicLibrary = parsed.musicLibrary || { wish: [], listened: [] };
     // 食谱清单同理：想做 / 做过随文件恢复，下一次写入不会覆盖文件里的收藏。
     state.mealLibrary = parsed.mealLibrary || { wish: [], cooked: [] };
+    // 我的食谱同理随文件恢复，下一次写入不会覆盖文件里的自建食谱。
+    state.myRecipes = parsed.myRecipes || [];
     // 本地音乐库同理随文件恢复；播放队列里已被移除的歌同步剔除。
     state.localMusic = parsed.localMusic || [];
     if (window.MusicLocal) {
@@ -2875,6 +2879,8 @@
     if (parsed.github) restoreCloudFromMarkdown(parsed.github);
     // 高德 Key 与开关同理：随文件恢复，换设备不用重填；文件里没有则保留本机配置。
     if (parsed.amap && window.WorldMap) WorldMap.restoreAmap(parsed.amap);
+    // 天聚中餐源 Key 与开关同理：文件里有就覆盖本机，没有则保留本机配置。
+    if (parsed.tian && window.MealSource) MealSource.restoreTian(parsed.tian);
     applyTheme(state.color);
     maybeAskBirthday();
   }
@@ -11422,7 +11428,7 @@
 
   /* ---------------- 食谱 ---------------- */
 
-  // 食谱库只有一个（TheMealDB，免 Key），所以没有片源切换和 Key 面板；
+  // 食谱库：TheMealDB（免 Key）＋ 可选天聚中餐源（「中餐源」面板，默认关闭）；
   // 其余整套交互与「找电影」同构：随机字母页推荐、换一批、国家 / 分类筛选、
   // 想做 / 做过、月 / 年「做过」归档、随 MD 保存恢复。
   const MEAL_ICON =
@@ -11447,7 +11453,9 @@
 
   const {
     sameMeal, mergeMeal, uniqueMeals, mealKeyOf, normalizeMealItem,
-    parseMealLine, mealRecordLine
+    parseMealLine, mealRecordLine,
+    isMyMealId, myRecipeId, normalizeMyRecipe, uniqueMyRecipes,
+    parseMyRecipes, buildMyRecipeLines
   } = window.MealRecord;
 
   function mealList(kind) {
@@ -11456,6 +11464,76 @@
     }
     if (!Array.isArray(state.mealLibrary[kind])) state.mealLibrary[kind] = [];
     return state.mealLibrary[kind];
+  }
+
+  function myRecipeList() {
+    if (!Array.isArray(state.myRecipes)) state.myRecipes = [];
+    return state.myRecipes;
+  }
+
+  function myRecipeById(id) {
+    if (!isMyMealId(id)) return null;
+    return myRecipeList().filter(function (item) { return item.id === id; })[0] || null;
+  }
+
+  // 收藏行只存索引（id / 菜名 / 封面等），完整内容始终以「我的食谱」条目为准。
+  function myMealView(id) {
+    const recipe = myRecipeById(id);
+    if (!recipe) return null;
+    const stored = findMeal('cooked', id) || findMeal('wish', id);
+    return {
+      id: recipe.id, title: recipe.title, area: recipe.area, category: recipe.category,
+      cover: recipe.cover || (stored ? stored.cover : ''),
+      added: stored && stored.added ? stored.added : recipe.added,
+      ingredients: recipe.ingredients, steps: recipe.steps,
+      photos: recipe.photos, tips: recipe.tips
+    };
+  }
+
+  // 给收藏里的自建食谱补齐索引字段（导入 / 打开页面后跑一次）。
+  function syncMyMeals() {
+    let changed = false;
+    MEAL_COLLECTIONS.forEach(function (kind) {
+      mealList(kind).forEach(function (item) {
+        if (!isMyMealId(item.id)) return;
+        const recipe = myRecipeById(item.id);
+        if (!recipe) return;
+        ['title', 'area', 'category', 'cover'].forEach(function (field) {
+          if (!item[field] && recipe[field]) { item[field] = recipe[field]; changed = true; }
+        });
+      });
+    });
+    return changed;
+  }
+
+  // 附件引用（<MD名>.assets/哈希.ext）在桌面 / 安卓桥下相对路径取不到，
+  // 统一走 resolveLocalImage 解析成会话地址；http / data / blob 直接用。
+  function resolveMealImages(root) {
+    if (!root || !root.querySelectorAll) return;
+    const imgs = [];
+    if (root.matches && root.matches('img[data-meal-ref]')) imgs.push(root);
+    Array.prototype.forEach.call(root.querySelectorAll('img[data-meal-ref]'), function (n) { imgs.push(n); });
+    imgs.forEach(function (img) {
+      if (img.dataset.mealResolved) return;
+      img.dataset.mealResolved = '1';
+      const ref = img.getAttribute('data-meal-ref');
+      resolveLocalImage(ref).then(function (dataUrl) {
+        if (!img.isConnected) return;
+        if (dataUrl) img.src = dataUrl;
+        else markImageBroken(img, ref, '找不到图片文件');
+      });
+    });
+    const bgs = [];
+    if (root.matches && root.matches('[data-meal-bg]')) bgs.push(root);
+    Array.prototype.forEach.call(root.querySelectorAll('[data-meal-bg]'), function (n) { bgs.push(n); });
+    bgs.forEach(function (node) {
+      if (node.dataset.mealResolved) return;
+      node.dataset.mealResolved = '1';
+      const ref = node.getAttribute('data-meal-bg');
+      resolveLocalImage(ref).then(function (dataUrl) {
+        if (node.isConnected && dataUrl) node.style.backgroundImage = 'url("' + dataUrl + '")';
+      });
+    });
   }
 
   function findSameMeal(item) {
@@ -11548,12 +11626,13 @@
       removeMealEverywhere(meal);
       return false;
     }
+    const mine = isMyMealId(meal.id) ? myRecipeById(meal.id) : null;
     addMeal(kind, {
       id: meal.id,
-      title: meal.title || '',
-      area: meal.area || '',
-      category: meal.category || '',
-      cover: meal.cover || '',
+      title: meal.title || (mine ? mine.title : ''),
+      area: meal.area || (mine ? mine.area : ''),
+      category: meal.category || (mine ? mine.category : ''),
+      cover: meal.cover || (mine ? mine.cover : ''),
       added: dayStamp()
     });
     return true;
@@ -11735,8 +11814,18 @@
   function renderMealBadge(detailEl, id, title) {
     const link = detailEl.querySelector('.detail-source');
     if (!link) return;
+    if (isMyMealId(id)) {
+      link.removeAttribute('href');
+      link.textContent = '我的食谱';
+      link.setAttribute('aria-label', '自建食谱《' + (title || id) + '》');
+      return;
+    }
+    const tian = MealSource.isTianId(id);
     link.href = MealSource.pageUrl(id);
-    link.setAttribute('aria-label', '在 TheMealDB 打开《' + (title || id) + '》的条目页');
+    link.textContent = tian ? '天聚数行' : 'TheMealDB';
+    link.setAttribute('aria-label', tian
+      ? '查看天聚数行「菜谱查询」接口页'
+      : '在 TheMealDB 打开《' + (title || id) + '》的条目页');
   }
 
   function openMealFiche(ui, id, title) {
@@ -11744,92 +11833,26 @@
     const detail = ui.detail;
     const detailBody = ui.detailBody;
     detail.hidden = false;
-    detailBody.innerHTML = '<div class="detail-loading">' +
-      '<span class="detail-spinner"></span><span>正在读取食谱…</span></div>';
     const back = ui.overlay.querySelector('.detail-back');
     if (back) back.focus();
     renderMealBadge(detail, id, title);
+    if (isMyMealId(id)) {
+      const mine = myMealView(id);
+      if (!mine) {
+        detailBody.innerHTML = '<div class="detail-loading"><span>这道自建食谱已被删除。</span></div>';
+        return;
+      }
+      if (ui.remember) ui.remember(mine);
+      renderMealFiche(ui, mine);
+      return;
+    }
+    detailBody.innerHTML = '<div class="detail-loading">' +
+      '<span class="detail-spinner"></span><span>正在读取食谱…</span></div>';
     MealSource.detail(id).then(function (meal) {
       if (!meal || detail.hidden) return;
       renderMealBadge(detail, meal.id, meal.title);
       if (ui.remember) ui.remember(meal);
-      const fact = function (label, valueHtml) {
-        return valueHtml
-          ? '<div class="fact-row"><dt>' + esc(label) + '</dt><dd>' + valueHtml + '</dd></div>'
-          : '';
-      };
-      const facts =
-        fact('国家', esc(meal.area)) +
-        fact('分类', esc(meal.category)) +
-        fact('食材', meal.ingredients.length ? meal.ingredients.length + ' 种' : '') +
-        fact('标签', esc(meal.tags.join(' / ')));
-      const ingRows = meal.ingredients.map(function (row) {
-        return '<li class="meal-ing-row">' +
-          '<span class="meal-ing-name">' + esc(row.name) + '</span>' +
-          '<span class="meal-ing-measure">' + esc(row.measure) + '</span></li>';
-      }).join('');
-      const stepRows = meal.steps.map(function (step) {
-        return '<li>' + esc(step) + '</li>';
-      }).join('');
-      detailBody.innerHTML =
-        '<article class="movie-fiche meal-fiche">' +
-        '<header class="fiche-hero' + (meal.cover ? '' : ' is-plain') + '">' +
-        (meal.cover
-          ? '<div class="fiche-shot-wrap" aria-hidden="true"><div class="fiche-shot-fill" style="background-image:url(' +
-            esc(meal.cover) + ')"></div><div class="fiche-shot" style="background-image:url(' +
-            esc(meal.cover) + ')"></div></div>'
-          : '') +
-        '<div class="fiche-veil" aria-hidden="true"></div>' +
-        '<div class="fiche-hero-inner">' +
-        '<div class="fiche-posterbox">' +
-        (meal.cover
-          ? '<img class="fiche-poster" src="' + esc(meal.cover) + '" alt="《' +
-            esc(meal.title) + '》成品图" decoding="async">'
-          : '<div class="fiche-poster is-plain">' + esc(meal.title.slice(0, 4)) + '</div>') +
-        '</div>' +
-        '<div class="fiche-info">' +
-        '<p class="fiche-kicker">TheMealDB 食谱库</p>' +
-        '<h2 class="fiche-title">' + esc(meal.title) + '</h2>' +
-        '<p class="fiche-meta">' +
-        esc([meal.area, meal.category].filter(Boolean).join(' · ')) + '</p>' +
-        (meal.tags.length
-          ? '<div class="fiche-tags">' + meal.tags.map(function (name) {
-            return '<span class="fiche-tag">' + esc(name) + '</span>';
-          }).join('') + '</div>'
-          : '') +
-        '<div class="fiche-foot">' +
-        '<div class="movie-marks fiche-marks">' + mealMarkButton('wish', meal, '想做') +
-        mealMarkButton('cooked', meal, '做过') + '</div>' +
-        '</div></div></div></header>' +
-        '<div class="fiche-body">' +
-        '<div class="fiche-main">' +
-        (ingRows
-          ? '<section class="fiche-section">' +
-            '<h3 class="fiche-label">食材清单</h3>' +
-            '<ul class="meal-ing-list">' + ingRows + '</ul></section>'
-          : '') +
-        '<section class="fiche-section">' +
-        '<h3 class="fiche-label">做法步骤</h3>' +
-        (stepRows
-          ? '<ol class="meal-steps">' + stepRows + '</ol>'
-          : '<p class="fiche-overview">这道菜暂时没有做法步骤。</p>') +
-        '</section>' +
-        '</div>' +
-        '<aside class="fiche-side">' +
-        (facts
-          ? '<section class="fact-card"><h3 class="fact-title">食谱资料</h3>' +
-            '<dl class="fact-list">' + facts + '</dl></section>'
-          : '') +
-        '<div class="fiche-links">' +
-        '<a class="btn btn-primary fiche-link" href="' + esc(MealSource.pageUrl(meal.id)) +
-        '" target="_blank" rel="noopener noreferrer">在 TheMealDB 查看 ↗</a>' +
-        (meal.youtube
-          ? '<a class="btn fiche-link" href="' + esc(meal.youtube) +
-            '" target="_blank" rel="noopener noreferrer">观看视频做法 ↗</a>' : '') +
-        (meal.source
-          ? '<a class="btn fiche-link" href="' + esc(meal.source) +
-            '" target="_blank" rel="noopener noreferrer">原始菜谱 ↗</a>' : '') +
-        '</div></aside></div></article>';
+      renderMealFiche(ui, meal);
     }).catch(function (error) {
       if (detail.hidden) return;
       detailBody.innerHTML = '<div class="detail-loading"><span>' +
@@ -11838,11 +11861,124 @@
     });
   }
 
+  // 在线条目与自建食谱共用同一套 fiche 版式：封面 / 食材清单 / 做法步骤 /
+  // 资料卡；自建食谱多出过程照片与「编辑」入口，在线条目保留外链与标签。
+  function renderMealFiche(ui, meal) {
+    const detailBody = ui.detailBody;
+    const mine = isMyMealId(meal.id);
+    const tian = !mine && MealSource.isTianId(meal.id);
+    const direct = isInlineOrRemoteSrc(meal.cover);
+    const coverAttr = direct
+      ? ' style="background-image:url(' + esc(meal.cover) + ')"'
+      : ' data-meal-bg="' + esc(meal.cover) + '"';
+    const fact = function (label, valueHtml) {
+      return valueHtml
+        ? '<div class="fact-row"><dt>' + esc(label) + '</dt><dd>' + valueHtml + '</dd></div>'
+        : '';
+    };
+    const facts =
+      fact('国家', esc(meal.area)) +
+      fact('分类', esc(meal.category)) +
+      fact('食材', meal.ingredients && meal.ingredients.length ? meal.ingredients.length + ' 种' : '') +
+      (mine ? '' :
+        fact('特性', esc(meal.feature || '')) +
+        fact('标签', esc((meal.tags || []).join(' / '))));
+    const ingRows = (meal.ingredients || []).map(function (row) {
+      return '<li class="meal-ing-row">' +
+        '<span class="meal-ing-name">' + esc(row.name) + '</span>' +
+        '<span class="meal-ing-measure">' + esc(row.measure) + '</span></li>';
+    }).join('');
+    const stepRows = (meal.steps || []).map(function (step) {
+      return '<li>' + esc(step) + '</li>';
+    }).join('');
+    const tips = mine ? meal.tips : meal.tip;
+    const photoRows = (meal.photos || []).map(function (ref) {
+      const pDirect = isInlineOrRemoteSrc(ref);
+      return '<img class="meal-photo" alt="过程照片"' +
+        (pDirect ? ' src="' + esc(ref) + '"' : ' data-meal-ref="' + esc(ref) + '"') +
+        ' decoding="async">';
+    }).join('');
+    detailBody.innerHTML =
+      '<article class="movie-fiche meal-fiche">' +
+      '<header class="fiche-hero' + (meal.cover ? '' : ' is-plain') + '">' +
+      (meal.cover
+        ? '<div class="fiche-shot-wrap" aria-hidden="true"><div class="fiche-shot-fill"' + coverAttr +
+          '></div><div class="fiche-shot"' + coverAttr + '></div></div>'
+        : '') +
+      '<div class="fiche-veil" aria-hidden="true"></div>' +
+      '<div class="fiche-hero-inner">' +
+      '<div class="fiche-posterbox">' +
+      (meal.cover
+        ? '<img class="fiche-poster" alt="《' + esc(meal.title) + '》成品图" decoding="async"' +
+          (direct ? ' src="' + esc(meal.cover) + '"' : ' data-meal-ref="' + esc(meal.cover) + '"') + '>'
+        : '<div class="fiche-poster is-plain">' + esc(meal.title.slice(0, 4)) + '</div>') +
+      '</div>' +
+      '<div class="fiche-info">' +
+      '<p class="fiche-kicker">' +
+      (mine ? '我的食谱' : tian ? '天聚中餐源' : 'TheMealDB 食谱库') + '</p>' +
+      '<h2 class="fiche-title">' + esc(meal.title) + '</h2>' +
+      '<p class="fiche-meta">' +
+      esc([meal.area, meal.category].filter(Boolean).join(' · ')) + '</p>' +
+      (!mine && meal.tags && meal.tags.length
+        ? '<div class="fiche-tags">' + meal.tags.map(function (name) {
+          return '<span class="fiche-tag">' + esc(name) + '</span>';
+        }).join('') + '</div>'
+        : '') +
+      '<div class="fiche-foot">' +
+      '<div class="movie-marks fiche-marks">' + mealMarkButton('wish', meal, '想做') +
+      mealMarkButton('cooked', meal, '做过') + '</div>' +
+      '</div></div></div></header>' +
+      '<div class="fiche-body">' +
+      '<div class="fiche-main">' +
+      (ingRows
+        ? '<section class="fiche-section">' +
+          '<h3 class="fiche-label">食材清单</h3>' +
+          '<ul class="meal-ing-list">' + ingRows + '</ul></section>'
+        : '') +
+      '<section class="fiche-section">' +
+      '<h3 class="fiche-label">做法步骤</h3>' +
+      (stepRows
+        ? '<ol class="meal-steps">' + stepRows + '</ol>'
+        : '<p class="fiche-overview">这道菜暂时没有做法步骤。</p>') +
+      '</section>' +
+      (tips
+        ? '<section class="fiche-section">' +
+          '<h3 class="fiche-label">小贴士</h3>' +
+          '<p class="fiche-overview meal-tips">' + esc(tips).replace(/\n/g, '<br>') + '</p></section>'
+        : '') +
+      (photoRows
+        ? '<section class="fiche-section">' +
+          '<h3 class="fiche-label">过程照片</h3>' +
+          '<div class="meal-photos">' + photoRows + '</div></section>'
+        : '') +
+      '</div>' +
+      '<aside class="fiche-side">' +
+      (facts
+        ? '<section class="fact-card"><h3 class="fact-title">食谱资料</h3>' +
+          '<dl class="fact-list">' + facts + '</dl></section>'
+        : '') +
+      '<div class="fiche-links">' +
+      (mine
+        ? '<button type="button" class="btn btn-primary fiche-link" data-my-edit="' + esc(meal.id) + '">编辑这道食谱</button>'
+        : '<a class="btn btn-primary fiche-link" href="' + esc(MealSource.pageUrl(meal.id)) +
+          '" target="_blank" rel="noopener noreferrer">' +
+          (tian ? '天聚数行接口页 ↗' : '在 TheMealDB 查看 ↗') + '</a>' +
+          (meal.youtube
+            ? '<a class="btn fiche-link" href="' + esc(meal.youtube) +
+              '" target="_blank" rel="noopener noreferrer">观看视频做法 ↗</a>' : '') +
+          (meal.source
+            ? '<a class="btn fiche-link" href="' + esc(meal.source) +
+              '" target="_blank" rel="noopener noreferrer">原始菜谱 ↗</a>' : '')) +
+      '</div></aside></div></article>';
+    resolveMealImages(detailBody);
+  }
+
   /* ---------------- 月 / 年「做过」归档 ---------------- */
 
   function openRecipeArchive(year, month, scope) {
     if (document.querySelector('.expense-modal')) return;
     if (dedupeMeals()) markDirty();
+    if (syncMyMeals()) markDirty();
     const title = scope === 'month' ? '本月做过的食谱' : '本年做过的食谱';
     const empty = scope === 'month'
       ? '这个月还没有标记做过的食谱。' : '这一年还没有标记做过的食谱。';
@@ -11881,20 +12017,23 @@
 
     function archiveCard(item) {
       const cover = item.cover ? MealSource.poster(item.cover) : '';
+      const direct = isInlineOrRemoteSrc(cover);
       const name = item.title || '';
       const open = ' data-open="' + esc(item.id) + '" data-title="' + esc(name) + '"';
+      const meta = [isMyMealId(item.id) ? '我的' : '', item.area].filter(Boolean).join(' · ');
       return '<article class="movie-card">' +
         '<button type="button" class="movie-poster' + (cover ? '' : ' is-plain') + '"' + open +
         ' aria-label="查看《' + esc(name) + '》的详情">' +
         (cover
-          ? '<img class="movie-poster-img" src="' + esc(cover) + '" alt="" loading="lazy" decoding="async">'
+          ? '<img class="movie-poster-img"' + (direct ? ' src="' + esc(cover) + '"' : ' data-meal-ref="' + esc(cover) + '"') +
+            ' alt="" loading="lazy" decoding="async">'
           : '') +
         '<span class="movie-poster-fallback">' + esc(name.slice(0, 4)) + '</span>' +
         '</button>' +
         '<div class="movie-body"><h3 class="movie-name">' +
         '<button type="button" class="movie-name-btn"' + open + '>' + esc(name) + '</button>' +
         '</h3>' +
-        (item.area ? '<p class="movie-meta">' + esc(item.area) + '</p>' : '') +
+        (meta ? '<p class="movie-meta">' + esc(meta) + '</p>' : '') +
         '</div></article>';
     }
 
@@ -11905,6 +12044,7 @@
         : '<p class="movie-empty">' + empty + '</p>';
       const count = overlay.querySelector('[data-meal-count]');
       if (count) count.textContent = list.length + ' 道';
+      resolveMealImages(grid);
     }
 
     function closeDetailView() {
@@ -11926,6 +12066,8 @@
     function onKey(event) {
       if (event.key !== 'Escape') return;
       event.preventDefault();
+      // 我的食谱页 / 编辑器在上层时，Esc 交给它们处理。
+      if (document.querySelector('.my-meal-editor') || document.querySelector('.my-meal-modal')) return;
       if (!detail.hidden) closeDetailView();
       else close();
     }
@@ -11950,6 +12092,16 @@
       }
       if (event.target.closest('[data-detail-close]')) {
         closeDetailView();
+        return;
+      }
+      const myEdit = event.target.closest('[data-my-edit]');
+      if (myEdit) {
+        const recipe = myRecipeById(myEdit.dataset.myEdit);
+        if (recipe) openMyRecipeEditor(recipe, function () {
+          render();
+          openMealFiche(ui, recipe.id, recipe.title);
+          refreshRecipeEntry();
+        });
         return;
       }
       const mark = event.target.closest('[data-mark]');
@@ -11995,6 +12147,7 @@
       return;
     }
     if (dedupeMeals()) markDirty();
+    if (syncMyMeals()) markDirty();
     const filters = { region: '全部', category: '全部', sort: 'default', query: '' };
     const feed = {
       online: null,
@@ -12026,9 +12179,6 @@
     }
 
     function requestPage() {
-      if (feed.online !== true) {
-        return Promise.resolve({ items: [], hasMore: false, offline: true });
-      }
       const keyword = filters.query.trim();
       if (!keyword && feed.page <= 1 && !filtersActive()) {
         feed.page = pickFreshPage(feed.totalPages);
@@ -12039,19 +12189,46 @@
         category: filters.category === '全部' ? '' : filters.category,
         page: feed.page
       };
-      return MealSource.discover(payload);
+      const localHits = keyword ? myRecipeSearchHits(keyword) : [];
+      if (feed.online !== true) {
+        // 在线库没连上：自建食谱的搜索结果照常给出。
+        return Promise.resolve({ items: localHits, hasMore: false, offline: true, page: 1, totalPages: 1 });
+      }
+      return MealSource.discover(payload).then(function (page) {
+        // 自建食谱命中插在搜索第一页最前；翻页 / 推荐流不重复插入。
+        if (!localHits.length || feed.page > 1) return page;
+        return {
+          items: localHits.concat(page.items || []),
+          page: page.page, totalPages: page.totalPages,
+          hasMore: page.hasMore, note: page.note
+        };
+      });
+    }
+
+    function myRecipeSearchHits(keyword) {
+      const needle = keyword.toLowerCase();
+      return myRecipeList().filter(function (item) {
+        if (filters.region !== '全部' && item.area !== filters.region) return false;
+        if (filters.category !== '全部' && item.category !== filters.category) return false;
+        const hay = [item.title, item.area, item.category, item.id, item.tips,
+          (item.ingredients || []).map(function (row) { return row.name; }).join(' '),
+          (item.steps || []).join(' ')].join(' ').toLowerCase();
+        return hay.indexOf(needle) >= 0;
+      }).map(function (item) { return myMealView(item.id) || item; });
     }
 
     function cardMarkup(meal, priority) {
       const id = meal.id;
+      const mine = isMyMealId(id);
       const posterSrc = meal.cover ? MealSource.poster(meal.cover) : '';
-      const line = [meal.area, meal.category].filter(Boolean).join(' · ');
+      const direct = isInlineOrRemoteSrc(posterSrc);
+      const line = [mine ? '我的' : '', meal.area, meal.category].filter(Boolean).join(' · ');
       return '<article class="movie-card">' +
         '<button type="button" class="movie-poster' + (posterSrc ? '' : ' is-plain') +
         '" data-open="' + esc(id) + '" data-title="' + esc(meal.title) + '" aria-label="查看《' + esc(meal.title) + '》的详情">' +
         (posterSrc
-          ? '<img class="movie-poster-img" src="' + esc(posterSrc) +
-            '" width="300" height="300" alt="" loading="' + (priority ? 'eager' : 'lazy') + '"' +
+          ? '<img class="movie-poster-img"' + (direct ? ' src="' + esc(posterSrc) + '"' : ' data-meal-ref="' + esc(posterSrc) + '"') +
+            ' width="300" height="300" alt="" loading="' + (priority ? 'eager' : 'lazy') + '"' +
             (priority ? ' fetchpriority="high"' : '') + ' decoding="async">'
           : '') +
         '<span class="movie-poster-fallback">' + esc(meal.title.slice(0, 4)) + '</span>' +
@@ -12083,14 +12260,36 @@
       '<button type="button" class="collection-entry" data-lib="cooked" aria-pressed="false" ' +
       'aria-label="做过的食谱"><span class="collection-text">做过的食谱</span>' +
       '<span class="collection-short">做过</span> <b data-lib-count="cooked">0</b></button>' +
+      '<button type="button" class="collection-entry" data-my-open aria-haspopup="dialog" ' +
+      'aria-label="我的食谱"><span class="collection-text">我的食谱</span>' +
+      '<span class="collection-short">我的</span> <b data-my-count>0</b></button>' +
+      '<button type="button" class="movie-key-open" id="meal-tian-open" aria-label="中餐源设置">中餐源</button>' +
       '<button type="button" class="expense-close movie-close" aria-label="关闭食谱">×</button>' +
       '</div></div>' +
       '<div class="movie-scroll" id="meal-scroll">' +
+      '<div class="movie-keypanel" id="meal-tianpanel" tabindex="-1" hidden>' +
+      '<p class="movie-keytitle">可选：天聚数行中餐源（全中文菜谱）</p>' +
+      '<p class="movie-keytext">默认关闭——当前是 TheMealDB 国际库（免 Key，中餐条目较少）。' +
+      '开启并填入天聚数行「菜谱查询」接口的 Key 后，「中国」筛选与中文搜索改用中餐源：' +
+      '菜名、食材用量、做法、小贴士全中文（官方接口无成品图，卡片用文字占位）。' +
+      '免费 100 次/天，额度用尽或 Key 失效时自动回落 TheMealDB。' +
+      'Key 与开关随日历 MD 文件一起保存（明文），换设备导入即恢复；分享或公开文件前请先清除。</p>' +
+      '<label class="meal-tian-toggle"><input type="checkbox" id="meal-tian-on">' +
+      '启用中餐源（「中国」筛选 / 中文搜索）</label>' +
+      '<div class="movie-keyrow">' +
+      '<input id="meal-tian-key" type="password" spellcheck="false" autocomplete="off" ' +
+      'aria-label="天聚数行 API Key" placeholder="粘贴天聚数行 API Key（填完点别处或回车生效）">' +
+      '<button type="button" class="btn btn-sm" id="meal-tian-clear" hidden>清除</button>' +
+      '<a class="btn btn-sm" href="https://www.tianapi.com/apiview/23" target="_blank" ' +
+      'rel="noopener noreferrer">去申请 Key</a>' +
+      '</div>' +
+      '<p class="movie-keyhint" id="meal-tian-hint" role="status" aria-live="polite"></p>' +
+      '</div>' +
       '<div class="movie-controls">' +
       '<div class="movie-toolbar">' +
       '<label class="movie-search"><svg viewBox="0 0 24 24" aria-hidden="true">' +
       '<circle cx="11" cy="11" r="6.4"/><path d="m16 16 4 4"/></svg>' +
-      '<input id="meal-search" type="search" placeholder="搜索菜名（英文）" autocomplete="off" aria-label="搜索食谱">' +
+      '<input id="meal-search" type="search" placeholder="搜索菜名 / 食材（我的食谱支持中文）" autocomplete="off" aria-label="搜索食谱">' +
       '</label>' +
       '<label class="movie-sort"><span>排序</span><select id="meal-sort" aria-label="排序方式">' +
       MEAL_FEED_SORTS.map(function (item) {
@@ -12130,6 +12329,53 @@
     const closeButton = overlay.querySelector('.movie-close');
     const detail = overlay.querySelector('#meal-detail');
     const detailBody = overlay.querySelector('#meal-detail-body');
+    const tianPanel = overlay.querySelector('#meal-tianpanel');
+    const tianOpen = overlay.querySelector('#meal-tian-open');
+    const tianOn = overlay.querySelector('#meal-tian-on');
+    const tianKeyInput = overlay.querySelector('#meal-tian-key');
+    const tianClear = overlay.querySelector('#meal-tian-clear');
+    const tianHint = overlay.querySelector('#meal-tian-hint');
+
+    function syncTianPanel() {
+      const cfg = MealSource.getTian();
+      tianOn.checked = cfg.on;
+      if (tianKeyInput.value !== cfg.key) tianKeyInput.value = cfg.key;
+      tianClear.hidden = !cfg.key;
+      const st = MealSource.state().tian;
+      tianHint.textContent = st.blocked
+        ? '中餐源暂不可用：' + st.blocked + '（已回落 TheMealDB）'
+        : cfg.on && st.configured
+          ? '中餐源已启用：「中国」筛选与中文搜索走天聚中餐源。'
+          : cfg.on && cfg.key
+            ? 'Key 格式不对：应为 16–64 位十六进制字符，请核对后重填。'
+            : '';
+    }
+
+    // Key 输入在 change（失焦 / 回车）时才提交：避免半截 Key 就发请求白耗额度。
+    function applyTianChange() {
+      const changed = MealSource.setTian({ key: tianKeyInput.value.trim(), on: tianOn.checked });
+      syncTianPanel();
+      updateSourceNote();
+      if (!changed) return;
+      markDirty();
+      if (!libraryKind) resetFeed();
+    }
+    tianOn.addEventListener('change', applyTianChange);
+    tianKeyInput.addEventListener('change', applyTianChange);
+    tianOpen.addEventListener('click', function () {
+      tianPanel.hidden = !tianPanel.hidden;
+      if (!tianPanel.hidden) {
+        syncTianPanel();
+        tianPanel.focus();
+      }
+    });
+    tianClear.addEventListener('click', function () {
+      // 清除链路：本机 Key 与开关一并移除，置脏后下一次落盘 / 推送
+      // 会删掉 MD 头部的「天行 Key / 中餐源」两行。
+      tianKeyInput.value = '';
+      tianOn.checked = false;
+      applyTianChange();
+    });
     let libraryKind = null;
     const detailUi = {
       overlay: overlay,
@@ -12155,24 +12401,32 @@
         const badge = button.querySelector('[data-lib-count]');
         if (badge) badge.textContent = String(count);
       });
+      const myBadge = overlay.querySelector('[data-my-count]');
+      if (myBadge) myBadge.textContent = String(myRecipeList().length);
     }
 
     function updateSourceNote() {
       const state = MealSource.state();
       if (sourceNote) {
-        sourceNote.textContent = 'TheMealDB 食谱库（免 Key）' +
-          (state.error ? ' · ' + state.error : '');
+        let text = 'TheMealDB 食谱库（免 Key）';
+        if (state.tian.on && state.tian.configured) {
+          text = 'TheMealDB ＋ 天聚中餐源' +
+            (state.tian.blocked ? '（' + state.tian.blocked + '，已回落）' : '');
+        }
+        sourceNote.textContent = text + (state.error ? ' · ' + state.error : '');
       }
     }
 
     function libraryCard(item, priority) {
       const posterSrc = item.cover ? MealSource.poster(item.cover) : '';
+      const direct = isInlineOrRemoteSrc(posterSrc);
+      const mine = isMyMealId(item.id);
       return '<article class="movie-card">' +
         '<button type="button" class="movie-poster' + (posterSrc ? '' : ' is-plain') +
         '" data-open="' + esc(item.id) + '" data-title="' + esc(item.title) + '" aria-label="查看《' + esc(item.title) + '》的详情">' +
         (posterSrc
-          ? '<img class="movie-poster-img" src="' + esc(posterSrc) +
-            '" width="300" height="300" alt="" loading="' + (priority ? 'eager' : 'lazy') + '"' +
+          ? '<img class="movie-poster-img"' + (direct ? ' src="' + esc(posterSrc) + '"' : ' data-meal-ref="' + esc(posterSrc) + '"') +
+            ' width="300" height="300" alt="" loading="' + (priority ? 'eager' : 'lazy') + '"' +
             (priority ? ' fetchpriority="high"' : '') + ' decoding="async">'
           : '') +
         '<span class="movie-poster-fallback">' + esc(item.title.slice(0, 4)) + '</span>' +
@@ -12180,7 +12434,7 @@
         '<div class="movie-body"><h3 class="movie-name">' +
         '<button type="button" class="movie-name-btn" data-open="' + esc(item.id) + '" data-title="' + esc(item.title) + '">' +
         esc(item.title) + '</button></h3>' +
-        '<p class="movie-meta">' + esc([item.area, item.category, item.added ? item.added + ' 收藏' : '']
+        '<p class="movie-meta">' + esc([mine ? '我的' : '', item.area, item.category, item.added ? item.added + ' 收藏' : '']
           .filter(Boolean).join(' · ')) + '</p>' +
         '<div class="movie-marks">' + mealMarkButton('wish', item, '想做') +
         mealMarkButton('cooked', item, '做过') + '</div>' +
@@ -12194,13 +12448,17 @@
     }
 
     function localKeywordHit(item, needle) {
-      const hay = [item.title, item.area, item.category, item.id].join(' ').toLowerCase();
+      const hay = [item.title, item.area, item.category, item.id,
+        (item.ingredients || []).map(function (row) { return row.name; }).join(' ')
+      ].join(' ').toLowerCase();
       return hay.indexOf(needle) >= 0;
     }
 
     function libraryFiltered() {
       const needle = filters.query.trim().toLowerCase();
-      return mealList(libraryKind).filter(function (item) {
+      return mealList(libraryKind).map(function (item) {
+        return isMyMealId(item.id) ? (myMealView(item.id) || item) : item;
+      }).filter(function (item) {
         if (filters.region !== '全部' && item.area !== filters.region) return false;
         if (filters.category !== '全部' && item.category !== filters.category) return false;
         if (needle && !localKeywordHit(item, needle)) return false;
@@ -12240,6 +12498,7 @@
           return libraryCard(item, index < 4);
         }).join('') + '</div>'
         : '<p class="movie-empty">没有符合条件的食谱，换个关键词或筛选条件试试。</p>';
+      resolveMealImages(libraryEl);
     }
 
     // 清单与推荐流共用搜索框和筛选条，切换视图时换成对应的排序选项。
@@ -12364,6 +12623,8 @@
         feed.totalPages = page.totalPages || 0;
         feed.hasMore = !!page.hasMore && items.length > 0;
         feed.note = page.note || '';
+        // 搜索命中自建食谱时，在线库的空结果提示不再盖过本地命中。
+        if (filters.query.trim() && myRecipeSearchHits(filters.query.trim()).length) feed.note = '';
         if (!visible.length && remaining > 0) {
           if (feed.hasMore) return fetchChunk(token, remaining - 1, used);
           // 翻到末尾还是全被过滤：回绕到另一个随机页补找。
@@ -12390,6 +12651,7 @@
       grid.innerHTML = feed.items.map(function (item, index) {
         return cardMarkup(item, index < 6);
       }).join('');
+      resolveMealImages(grid);
     }
 
     function loadMore() {
@@ -12411,6 +12673,7 @@
             grid.insertAdjacentHTML('beforeend', result.items.map(function (item, index) {
               return cardMarkup(item, isFirst && index < 6);
             }).join(''));
+            resolveMealImages(grid);
           }
           // 预先抓取最可能被点开的前两道，点开时接近瞬开。
           result.items.slice(0, 2).forEach(function (item) {
@@ -12570,8 +12833,14 @@
     function onKey(event) {
       if (event.key !== 'Escape') return;
       event.preventDefault();
+      if (document.querySelector('.my-meal-editor') || document.querySelector('.my-meal-modal')) return;
       if (!detail.hidden) {
         closeDetail();
+        return;
+      }
+      if (!tianPanel.hidden) {
+        tianPanel.hidden = true;
+        tianOpen.focus();
         return;
       }
       close();
@@ -12636,6 +12905,28 @@
         return;
       }
 
+      const myOpen = event.target.closest('[data-my-open]');
+      if (myOpen) {
+        openMyRecipesPage(function () {
+          renderLibraryButtons();
+          if (libraryKind) renderLibraryView();
+          else if (filters.query.trim()) resetFeed();
+          refreshRecipeEntry();
+        });
+        return;
+      }
+      const myEdit = event.target.closest('[data-my-edit]');
+      if (myEdit) {
+        const recipe = myRecipeById(myEdit.dataset.myEdit);
+        if (recipe) openMyRecipeEditor(recipe, function () {
+          renderLibraryButtons();
+          if (libraryKind) renderLibraryView();
+          else if (filters.query.trim()) resetFeed();
+          openMealFiche(detailUi, recipe.id, recipe.title);
+          refreshRecipeEntry();
+        });
+        return;
+      }
       const lib = event.target.closest('[data-lib]');
       if (lib) {
         if (libraryKind === lib.dataset.lib && !libraryEl.hidden) closeLibrary();
@@ -12737,6 +13028,7 @@
 
     applySortOptions();
     updateSourceNote();
+    syncTianPanel();
     MealSource.online().then(function (available) {
       if (!overlay.isConnected) return;
       feed.online = available;
@@ -12751,6 +13043,469 @@
     if (!window.matchMedia || window.matchMedia('(pointer: fine)').matches) {
       searchInput.focus();
     }
+  }
+
+  /* ---------------- 我的食谱（二级页 + 创建 / 编辑） ----------------
+   * 自建食谱与在线条目同一套卡片 / 详情版式；完整内容（食材 / 步骤 / 照片 /
+   * 小贴士）写在 MD 的「## 我的食谱」章节，照片走日记同款附件外置
+   * （<MD名>.assets/，写不进去时回退压缩内嵌，绝不丢图）。 */
+
+  // 编辑后同步想做 / 做过里的索引行（菜名 / 封面等以食谱本体为准）。
+  function updateMyMealIndexes(recipe) {
+    MEAL_COLLECTIONS.forEach(function (kind) {
+      mealList(kind).forEach(function (item) {
+        if (item.id !== recipe.id) return;
+        item.title = recipe.title;
+        item.area = recipe.area;
+        item.category = recipe.category;
+        item.cover = recipe.cover;
+      });
+    });
+  }
+
+  function openMyRecipesPage(onChanged) {
+    if (document.querySelector('.my-meal-modal')) return;
+    const known = {};
+    const overlay = document.createElement('div');
+    overlay.className = 'expense-modal movie-modal meal-modal my-meal-modal';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'my-meal-title');
+    overlay.innerHTML =
+      '<div class="expense-sheet movie-sheet">' +
+      '<div class="movie-head"><div class="movie-head-title">' +
+      '<p class="eyebrow">食谱 · 二级页</p>' +
+      '<h2 id="my-meal-title">我的食谱' +
+      '<span class="movie-count" data-my-meal-count>0 道</span></h2>' +
+      '<p class="sub">自己创建的食谱 · 内容随日历 MD 保存，照片存进附件文件夹</p>' +
+      '</div><div class="movie-head-actions">' +
+      '<button type="button" class="btn btn-primary btn-sm" data-my-create>＋ 创建食谱</button>' +
+      '<button type="button" class="expense-close movie-close" aria-label="关闭我的食谱">×</button>' +
+      '</div></div>' +
+      '<div class="movie-scroll">' +
+      '<div class="movie-grid" id="my-meal-grid"></div></div>' +
+      MEAL_DETAIL_SHELL +
+      '</div>';
+    document.body.appendChild(overlay);
+    document.body.classList.add('modal-open');
+
+    const grid = overlay.querySelector('#my-meal-grid');
+    const detail = overlay.querySelector('#meal-detail');
+    const detailBody = overlay.querySelector('#meal-detail-body');
+    const ui = {
+      overlay: overlay,
+      detail: detail,
+      detailBody: detailBody,
+      remember: function (meal) { known[meal.id] = meal; }
+    };
+
+    function myCard(item) {
+      const cover = item.cover || '';
+      const direct = isInlineOrRemoteSrc(cover);
+      const meta = [item.area, item.category, item.added ? item.added + ' 创建' : '']
+        .filter(Boolean).join(' · ');
+      return '<article class="movie-card">' +
+        '<button type="button" class="movie-poster' + (cover ? '' : ' is-plain') +
+        '" data-open="' + esc(item.id) + '" data-title="' + esc(item.title) +
+        '" aria-label="查看《' + esc(item.title) + '》的详情">' +
+        (cover
+          ? '<img class="movie-poster-img"' + (direct ? ' src="' + esc(cover) + '"' : ' data-meal-ref="' + esc(cover) + '"') +
+            ' width="300" height="300" alt="" loading="lazy" decoding="async">'
+          : '') +
+        '<span class="movie-poster-fallback">' + esc(item.title.slice(0, 4)) + '</span>' +
+        '</button>' +
+        '<div class="movie-body"><h3 class="movie-name">' +
+        '<button type="button" class="movie-name-btn" data-open="' + esc(item.id) +
+        '" data-title="' + esc(item.title) + '">' + esc(item.title) + '</button></h3>' +
+        (meta ? '<p class="movie-meta">' + esc(meta) + '</p>' : '') +
+        '<div class="movie-marks">' + mealMarkButton('wish', item, '想做') +
+        mealMarkButton('cooked', item, '做过') + '</div>' +
+        '<div class="my-meal-card-actions">' +
+        '<button type="button" class="movie-remove" data-my-edit="' + esc(item.id) + '">编辑</button>' +
+        '<button type="button" class="movie-remove" data-my-delete="' + esc(item.id) +
+        '" aria-label="删除《' + esc(item.title) + '》">删除</button>' +
+        '</div></div></article>';
+    }
+
+    function render() {
+      const list = myRecipeList().slice().sort(function (a, b) {
+        return String(b.added || '').localeCompare(String(a.added || '')) ||
+          String(a.title || '').localeCompare(String(b.title || ''), 'zh-Hans-CN');
+      });
+      grid.innerHTML = list.length
+        ? list.map(myCard).join('')
+        : '<p class="movie-empty">还没有自己的食谱 · 点右上角「＋ 创建食谱」写下第一道拿手菜。</p>';
+      const count = overlay.querySelector('[data-my-meal-count]');
+      if (count) count.textContent = list.length + ' 道';
+      resolveMealImages(grid);
+    }
+
+    function closeDetail() {
+      detail.hidden = true;
+      detailBody.innerHTML = '';
+    }
+
+    function afterChange() {
+      render();
+      refreshRecipeEntry();
+      if (onChanged) onChanged();
+    }
+
+    function close() {
+      if (!overlay.isConnected) return;
+      overlay.remove();
+      if (!document.querySelector('.expense-modal')) {
+        document.body.classList.remove('modal-open');
+      }
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('hashchange', close);
+      const back = document.querySelector('[data-my-open]');
+      if (back) back.focus();
+    }
+
+    function onKey(event) {
+      if (event.key !== 'Escape') return;
+      if (document.querySelector('.my-meal-editor')) return;
+      event.preventDefault();
+      if (!detail.hidden) closeDetail();
+      else close();
+    }
+
+    function syncMarks() {
+      Array.prototype.forEach.call(overlay.querySelectorAll('[data-mark]'), function (button) {
+        const meal = { id: button.dataset.id, title: button.dataset.title };
+        const on = mealIsIn(button.dataset.mark, meal);
+        button.classList.toggle('is-on', on);
+        button.setAttribute('aria-pressed', String(on));
+        button.textContent = (on ? '✓ ' : '＋ ') + mealMarkLabel(button.dataset.mark);
+      });
+    }
+
+    overlay.addEventListener('click', function (event) {
+      if (event.target === overlay) { close(); return; }
+      if (event.target.closest('.movie-close')) { close(); return; }
+      if (event.target.closest('[data-detail-close]')) { closeDetail(); return; }
+      if (event.target.closest('[data-my-create]')) {
+        openMyRecipeEditor(null, function () { afterChange(); });
+        return;
+      }
+      const edit = event.target.closest('[data-my-edit]');
+      if (edit) {
+        const recipe = myRecipeById(edit.dataset.myEdit);
+        if (recipe) openMyRecipeEditor(recipe, function (saved) {
+          afterChange();
+          if (!detail.hidden) openMealFiche(ui, saved.id, saved.title);
+        });
+        return;
+      }
+      const del = event.target.closest('[data-my-delete]');
+      if (del) {
+        const recipe = myRecipeById(del.dataset.myDelete);
+        if (!recipe) return;
+        if (!window.confirm('删除《' + recipe.title + '》？食谱内容会从 MD 移除，想做 / 做过里的收藏一并清除（附件图片文件保留）。')) return;
+        const list = myRecipeList();
+        const index = list.findIndex(function (item) { return item.id === recipe.id; });
+        if (index >= 0) list.splice(index, 1);
+        removeMealEverywhere({ id: recipe.id, title: recipe.title });
+        markDirty();
+        if (!detail.hidden) closeDetail();
+        afterChange();
+        return;
+      }
+      const mark = event.target.closest('[data-mark]');
+      if (mark) {
+        const id = mark.dataset.id;
+        const meal = known[id] || myMealView(id) || { id: id, title: mark.dataset.title || '' };
+        toggleMeal(mark.dataset.mark, meal);
+        dedupeMeals();
+        markDirty();
+        syncMarks();
+        afterChange();
+        return;
+      }
+      const open = event.target.closest('[data-open]');
+      if (open) openMealFiche(ui, open.dataset.open, open.dataset.title);
+    });
+
+    overlay.addEventListener('error', function (event) {
+      const img = event.target;
+      if (!img || img.tagName !== 'IMG' || img.dataset.mealRef) return;
+      img.classList.add('is-broken');
+      const poster = img.closest('.movie-poster');
+      if (poster) poster.classList.add('is-plain');
+    }, true);
+
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('hashchange', close);
+    render();
+    overlay.querySelector('[data-my-create]').focus();
+  }
+
+  // 创建 / 编辑弹层：recipe 为 null 时新建。照片入库走 ingestImageBlob
+  // （压缩 → 哈希命名 → 外置附件；通道都不通时回退压缩内嵌）。
+  function openMyRecipeEditor(recipe, onSaved) {
+    if (document.querySelector('.my-meal-editor')) return;
+    const editing = !!recipe;
+    const draft = {
+      cover: editing ? recipe.cover : '',
+      photos: editing ? recipe.photos.slice() : []
+    };
+    let pending = 0;
+
+    const overlay = document.createElement('div');
+    overlay.className = 'expense-modal my-meal-editor';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'myr-heading');
+    overlay.innerHTML =
+      '<div class="expense-sheet myr-sheet">' +
+      '<div class="myr-head"><h2 id="myr-heading">' + (editing ? '编辑食谱' : '创建食谱') + '</h2>' +
+      '<button type="button" class="expense-close" aria-label="关闭编辑器">×</button></div>' +
+      '<div class="myr-body">' +
+      '<label class="myr-field"><span>菜名 *</span>' +
+      '<input id="myr-title" type="text" maxlength="80" placeholder="例如：外婆红烧肉" autocomplete="off"></label>' +
+      '<div class="myr-pair">' +
+      '<label class="myr-field"><span>国家 / 菜系</span>' +
+      '<input id="myr-area" type="text" maxlength="30" list="myr-areas" placeholder="中国" autocomplete="off"></label>' +
+      '<label class="myr-field"><span>分类</span>' +
+      '<input id="myr-category" type="text" maxlength="30" list="myr-cats" placeholder="荤菜 / 甜点…" autocomplete="off"></label>' +
+      '</div>' +
+      '<datalist id="myr-areas">' + MEAL_REGIONS.filter(function (v) { return v !== '全部'; })
+        .map(function (v) { return '<option value="' + esc(v) + '">'; }).join('') + '</datalist>' +
+      '<datalist id="myr-cats">' + MEAL_GENRES.filter(function (v) { return v !== '全部'; })
+        .map(function (v) { return '<option value="' + esc(v) + '">'; }).join('') + '</datalist>' +
+      '<section class="myr-field"><span>封面照片</span>' +
+      '<div class="myr-cover" id="myr-cover-box"></div>' +
+      '<div class="myr-photo-actions">' +
+      '<button type="button" class="btn btn-sm" id="myr-cover-pick">选择封面照片</button>' +
+      '<button type="button" class="btn btn-sm" id="myr-cover-clear" hidden>移除封面</button>' +
+      '<input id="myr-cover-file" type="file" accept="image/*" hidden></div></section>' +
+      '<section class="myr-field"><span>食材清单</span>' +
+      '<div id="myr-ing-list"></div>' +
+      '<button type="button" class="btn btn-sm" id="myr-add-ing">＋ 加一行食材</button></section>' +
+      '<section class="myr-field"><span>做法步骤</span>' +
+      '<div class="myr-steps" id="myr-step-list"></div>' +
+      '<button type="button" class="btn btn-sm" id="myr-add-step">＋ 加一步做法</button></section>' +
+      '<section class="myr-field"><span>过程照片（可选）</span>' +
+      '<div class="myr-photos" id="myr-photo-list"></div>' +
+      '<button type="button" class="btn btn-sm" id="myr-photo-pick">添加照片</button>' +
+      '<input id="myr-photo-file" type="file" accept="image/*" multiple hidden></section>' +
+      '<label class="myr-field"><span>小贴士（可选）</span>' +
+      '<textarea id="myr-tips" rows="3" placeholder="火候、替代食材、失败教训…"></textarea></label>' +
+      '<p class="myr-hint">照片自动压缩后存进「' + esc(assetsDirName()) + '」附件文件夹，MD 里只留引用；' +
+      '当前环境写不进附件文件夹时压缩内嵌进 MD，图片不会丢。</p>' +
+      '</div>' +
+      '<div class="myr-foot">' +
+      '<button type="button" class="btn" id="myr-cancel">取消</button>' +
+      '<button type="button" class="btn btn-primary" id="myr-save">' + (editing ? '保存修改' : '创建食谱') + '</button>' +
+      '</div></div>';
+    document.body.appendChild(overlay);
+    document.body.classList.add('modal-open');
+
+    const titleInput = overlay.querySelector('#myr-title');
+    const areaInput = overlay.querySelector('#myr-area');
+    const catInput = overlay.querySelector('#myr-category');
+    const tipsInput = overlay.querySelector('#myr-tips');
+    const ingList = overlay.querySelector('#myr-ing-list');
+    const stepList = overlay.querySelector('#myr-step-list');
+    const coverBox = overlay.querySelector('#myr-cover-box');
+    const coverClear = overlay.querySelector('#myr-cover-clear');
+    const photoList = overlay.querySelector('#myr-photo-list');
+    const saveButton = overlay.querySelector('#myr-save');
+
+    if (editing) {
+      titleInput.value = recipe.title;
+      areaInput.value = recipe.area;
+      catInput.value = recipe.category;
+      tipsInput.value = recipe.tips;
+      recipe.ingredients.forEach(function (row) { addIngRow(row.name, row.measure); });
+      recipe.steps.forEach(function (step) { addStepRow(step); });
+    }
+    if (!ingList.children.length) addIngRow('', '');
+    if (!stepList.children.length) addStepRow('');
+
+    function addIngRow(name, measure) {
+      const row = document.createElement('div');
+      row.className = 'myr-ing-row';
+      row.innerHTML =
+        '<input type="text" class="myr-ing-name" maxlength="60" placeholder="食材名" aria-label="食材名">' +
+        '<input type="text" class="myr-ing-measure" maxlength="40" placeholder="用量（如 500g）" aria-label="用量">' +
+        '<button type="button" class="myr-row-x" aria-label="删除这行食材">×</button>';
+      row.querySelector('.myr-ing-name').value = name || '';
+      row.querySelector('.myr-ing-measure').value = measure || '';
+      ingList.appendChild(row);
+    }
+
+    function addStepRow(text) {
+      const row = document.createElement('div');
+      row.className = 'myr-step-row';
+      row.innerHTML =
+        '<textarea rows="2" maxlength="600" placeholder="这一步做什么…" aria-label="做法步骤"></textarea>' +
+        '<button type="button" class="myr-row-x" aria-label="删除这一步">×</button>';
+      row.querySelector('textarea').value = text || '';
+      stepList.appendChild(row);
+    }
+
+    function renderCover() {
+      coverClear.hidden = !draft.cover;
+      if (!draft.cover) {
+        coverBox.innerHTML = '<span class="myr-cover-empty">暂无封面 · 卡片用菜名文字占位</span>';
+        return;
+      }
+      const direct = isInlineOrRemoteSrc(draft.cover);
+      coverBox.innerHTML = '<img class="myr-cover-img" alt="封面预览"' +
+        (direct ? ' src="' + esc(draft.cover) + '"' : ' data-meal-ref="' + esc(draft.cover) + '"') + '>';
+      resolveMealImages(coverBox);
+    }
+
+    function renderPhotos() {
+      photoList.innerHTML = draft.photos.map(function (ref, index) {
+        const direct = isInlineOrRemoteSrc(ref);
+        return '<span class="myr-photo">' +
+          '<img alt="过程照片预览"' + (direct ? ' src="' + esc(ref) + '"' : ' data-meal-ref="' + esc(ref) + '"') + '>' +
+          '<button type="button" class="myr-row-x" data-photo-x="' + index + '" aria-label="移除这张照片">×</button>' +
+          '</span>';
+      }).join('');
+      resolveMealImages(photoList);
+    }
+
+    function collect() {
+      const ingredients = [];
+      Array.prototype.forEach.call(ingList.children, function (row) {
+        const name = row.querySelector('.myr-ing-name').value.trim();
+        const measure = row.querySelector('.myr-ing-measure').value.trim();
+        if (name) ingredients.push({ name: name, measure: measure });
+      });
+      const steps = [];
+      Array.prototype.forEach.call(stepList.querySelectorAll('textarea'), function (area) {
+        const text = area.value.replace(/\s+/g, ' ').trim();
+        if (text) steps.push(text);
+      });
+      return {
+        title: titleInput.value.replace(/\s+/g, ' ').trim(),
+        area: areaInput.value.replace(/\s+/g, ' ').trim(),
+        category: catInput.value.replace(/\s+/g, ' ').trim(),
+        cover: draft.cover,
+        ingredients: ingredients,
+        steps: steps,
+        photos: draft.photos.slice(),
+        tips: tipsInput.value.replace(/\r\n?/g, '\n').trim()
+      };
+    }
+
+    const initialSnapshot = JSON.stringify(collect());
+
+    function syncSaveState() {
+      saveButton.disabled = pending > 0;
+      saveButton.textContent = pending > 0 ? '照片处理中…' : (editing ? '保存修改' : '创建食谱');
+    }
+
+    // 照片入库：与日记插图同一通道（压缩 → 哈希 → 附件外置 / 内嵌回退）。
+    function ingestFiles(files, apply) {
+      const list = Array.prototype.slice.call(files || []).filter(function (file) {
+        return file && /^image\//.test(file.type);
+      });
+      if (!list.length) return;
+      pending += list.length;
+      syncSaveState();
+      list.forEach(function (file) {
+        ingestImageBlob(file, true).then(function (result) {
+          if (!overlay.isConnected) return;
+          apply(result.ref || result.dataUrl);
+        }).catch(function () {
+          if (overlay.isConnected) setNotice('有一张照片读取失败，其余照常保存', true);
+        }).then(function () {
+          pending -= 1;
+          if (overlay.isConnected) syncSaveState();
+        });
+      });
+    }
+
+    function close() {
+      if (!overlay.isConnected) return;
+      overlay.remove();
+      if (!document.querySelector('.expense-modal')) {
+        document.body.classList.remove('modal-open');
+      }
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('hashchange', close);
+    }
+
+    function cancel() {
+      if (JSON.stringify(collect()) !== initialSnapshot &&
+          !window.confirm('放弃未保存的修改？')) return;
+      close();
+    }
+
+    function onKey(event) {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      cancel();
+    }
+
+    function save() {
+      if (pending > 0) return;
+      const value = collect();
+      if (!value.title) {
+        setNotice('菜名不能为空', true);
+        titleInput.focus();
+        return;
+      }
+      const saved = normalizeMyRecipe(Object.assign({}, value, {
+        id: editing ? recipe.id : myRecipeId(),
+        added: editing ? recipe.added : dayStamp()
+      }));
+      const list = myRecipeList();
+      if (editing) {
+        const index = list.findIndex(function (item) { return item.id === saved.id; });
+        if (index >= 0) list[index] = saved;
+        else list.push(saved);
+      } else {
+        list.push(saved);
+      }
+      updateMyMealIndexes(saved);
+      markDirty();
+      close();
+      if (onSaved) onSaved(saved);
+    }
+
+    overlay.addEventListener('click', function (event) {
+      if (event.target === overlay) { cancel(); return; }
+      if (event.target.closest('.expense-close')) { cancel(); return; }
+      if (event.target.closest('#myr-cancel')) { cancel(); return; }
+      if (event.target.closest('#myr-save')) { save(); return; }
+      if (event.target.closest('#myr-add-ing')) { addIngRow('', ''); return; }
+      if (event.target.closest('#myr-add-step')) { addStepRow(''); return; }
+      if (event.target.closest('#myr-cover-pick')) { overlay.querySelector('#myr-cover-file').click(); return; }
+      if (event.target.closest('#myr-cover-clear')) { draft.cover = ''; renderCover(); return; }
+      if (event.target.closest('#myr-photo-pick')) { overlay.querySelector('#myr-photo-file').click(); return; }
+      const photoX = event.target.closest('[data-photo-x]');
+      if (photoX) {
+        draft.photos.splice(Number(photoX.dataset.photoX), 1);
+        renderPhotos();
+        return;
+      }
+      const rowX = event.target.closest('.myr-row-x');
+      if (rowX) {
+        const row = rowX.closest('.myr-ing-row, .myr-step-row');
+        if (row) row.remove();
+      }
+    });
+    overlay.querySelector('#myr-cover-file').addEventListener('change', function (event) {
+      ingestFiles(event.target.files, function (ref) { draft.cover = ref; renderCover(); });
+      event.target.value = '';
+    });
+    overlay.querySelector('#myr-photo-file').addEventListener('change', function (event) {
+      ingestFiles(event.target.files, function (ref) { draft.photos.push(ref); renderPhotos(); });
+      event.target.value = '';
+    });
+
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('hashchange', close);
+    renderCover();
+    renderPhotos();
+    syncSaveState();
+    titleInput.focus();
   }
 
   /* ---------------- Markdown 导入 / 导出 ---------------- */
@@ -12813,7 +13568,7 @@
       '',
       '> 此文件由「人生日历」生成，可直接导入网站恢复记录。',
       '',
-      '- 格式版本：18',
+      '- 格式版本：19',
       '- 导出时间：' + nowStamp(),
       '- 主题色：' + state.color
     ];
@@ -12839,6 +13594,15 @@
     if (amapCfg && /^[a-f0-9]{16,64}$/i.test(amapCfg.key)) {
       parts.push('- 高德 Key：' + amapCfg.key);
       parts.push('- 高德地理编码：' + (amapCfg.on ? '开启' : '关闭'));
+    }
+
+    // 天聚中餐源 Key 与开关同样随文件走（与高德 Key 同一套语义：文件里有就覆盖
+    // 本机，没有就保留本机）；明文，分享或公开文件前先在食谱「中餐源」面板清除。
+    const tianCfg = window.MealSource && typeof MealSource.getTian === 'function'
+      ? MealSource.getTian() : null;
+    if (tianCfg && /^[a-f0-9]{16,64}$/i.test(tianCfg.key)) {
+      parts.push('- 天行 Key：' + tianCfg.key);
+      parts.push('- 中餐源：' + (tianCfg.on ? '开启' : '关闭'));
     }
 
     // GitHub 同步配置同样随文件走：换浏览器 / 换设备导入同一个 MD 就能继续同步。
@@ -12893,6 +13657,16 @@
       });
       parts.push('');
     });
+
+    // 我的食谱：完整内容独立章节（### 每道菜一块），照片是附件引用，
+    // 云端同步 / 导出副本按既有附件链路一起走。
+    if (myRecipeList().length) {
+      const myLines = buildMyRecipeLines(myRecipeList());
+      if (myLines.length) {
+        parts.push('## 我的食谱', '');
+        myLines.forEach(function (line) { parts.push(line); });
+      }
+    }
 
     // 本地音乐：元数据全进 MD（每首一行），音频本体永不进 git。
     if (localMusicList().length) {
@@ -12991,6 +13765,7 @@
     let birthdayType = null;
     let tmdbKey = null;
     let amap = null;
+    let tian = null;
     let github = null;
     let year = null;
     let month = null;
@@ -13004,6 +13779,8 @@
     let mealSection = null;
     let localSection = false;
     let planLines = null; // 「## 计划」章节的原始行，章节结束后统一解析
+    let myRecipeLines = null; // 「## 我的食谱」章节的原始行，章节结束后统一解析
+    let parsedMyRecipes = [];
     let parsedPlans = [];
     // 未识别章节原样保留：旧版逻辑丢弃「## 计划」正是数据丢失的根因，
     // 任何本版不认识的二级章节（未来功能 / 其他设备新版数据）都必须原样读回写回。
@@ -13095,13 +13872,15 @@
           const mark = fenceMatch[1].charAt(0);
           if (!fence) fence = mark;
           else if (mark === fence) fence = '';
-          if (planLines) planLines.push(line);
+          if (myRecipeLines) myRecipeLines.push(line);
+          else if (planLines) planLines.push(line);
           else if (otherLines) otherLines.push(line);
           else if (target) target.lines.push(line);
           return;
         }
         if (fence) {
-          if (planLines) planLines.push(line);
+          if (myRecipeLines) myRecipeLines.push(line);
+          else if (planLines) planLines.push(line);
           else if (otherLines) otherLines.push(line);
           else if (target) target.lines.push(line);
           return;
@@ -13113,9 +13892,13 @@
       // 几 MB 的大文件导入主要省在这里。
       if (line.charCodeAt(0) !== 35) {
         if (inHeader) {
-          // 头部只有「-」列表行有语义（格式版本 / 主题色 / TMDB Key / 高德 Key）。
+          // 头部只有「-」列表行有语义（格式版本 / 主题色 / TMDB Key / 高德 Key / 天行 Key）。
           if (line.charCodeAt(0) !== 45) return;
         } else {
+          if (myRecipeLines) {
+            myRecipeLines.push(line);
+            return;
+          }
           if (planLines) {
             planLines.push(line);
             return;
@@ -13165,6 +13948,17 @@
           return;
         }
       }
+      // 「## 我的食谱」章节结束：任意其他二级标题终止收集；### 菜名块属于章节内部。
+      if (myRecipeLines) {
+        if (/^##\s/.test(line) || /^###\s*(?:年度计划|月份\s*[·・])/.test(line) ||
+            /^####\s*(?:日期\s*[·・]|月计划|本月收入)/.test(line)) {
+          parsedMyRecipes = parseMyRecipes(myRecipeLines);
+          myRecipeLines = null;
+        } else {
+          myRecipeLines.push(line);
+          return;
+        }
+      }
       // 未识别章节同样在下一个结构标题处结束；三级标题属于章节内部，原样保留。
       if (otherLines) {
         if (/^##\s/.test(line) || /^###\s*(?:年度计划|月份\s*[·・])/.test(line) ||
@@ -13198,6 +13992,11 @@
           if (match) amap.key = match[1];
           match = /^-\s*高德地理编码：\s*(开启|关闭)\s*$/.exec(line);
           if (match) amap.on = match[1] === '开启';
+          if (!tian) tian = { key: '', on: false };
+          match = /^-\s*天行\s*Key：\s*([A-Fa-f0-9]{16,64})\s*$/.exec(line);
+          if (match) tian.key = match[1];
+          match = /^-\s*中餐源：\s*(开启|关闭)\s*$/.exec(line);
+          if (match) tian.on = match[1] === '开启';
           if (!github) github = { full: '', branch: '', path: '', token: '' };
           match = /^-\s*GitHub\s*仓库：\s*(\S+)\s*$/.exec(line);
           if (match) github.full = match[1];
@@ -13226,7 +14025,7 @@
       }
 
       // 其他未识别的二级标题：进入原样保留模式（含子标题与正文）。
-      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|想听的音乐|听过的音乐|想做的食谱|做过的食谱|本地音乐|年度\s*[·・])/.test(line)) {
+      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|想听的音乐|听过的音乐|想做的食谱|做过的食谱|我的食谱|本地音乐|年度\s*[·・])/.test(line)) {
         flush();
         endOther();
         recognized = true;
@@ -13280,6 +14079,20 @@
         movieSection = null;
         musicSection = null;
         mealSection = match[1] === '想做的食谱' ? 'wish' : 'cooked';
+        return;
+      }
+
+      if (/^##\s*我的食谱\s*$/.test(line)) {
+        flush();
+        endOther();
+        recognized = true;
+        year = null;
+        month = null;
+        day = null;
+        movieSection = null;
+        musicSection = null;
+        mealSection = null;
+        myRecipeLines = [];
         return;
       }
 
@@ -13485,6 +14298,10 @@
       parsedPlans = PlanRecord.parsePlans(planLines);
       planLines = null;
     }
+    if (myRecipeLines) {
+      parsedMyRecipes = parseMyRecipes(myRecipeLines);
+      myRecipeLines = null;
+    }
 
     // 导入后立刻合并两个片源的同一部片：旧文件里可能已经存了中英文两份，
     // 合并结果会随下次保存写回 MD。
@@ -13511,11 +14328,13 @@
       birthdayType: birthdayType,
       tmdbKey: tmdbKey,
       amap: amap && amap.key ? amap : null,
+      tian: tian && tian.key ? tian : null,
       github: github && github.token && github.full ? github : null,
       warnings: warnings,
       library: library,
       musicLibrary: musicLibrary,
       mealLibrary: mealLibrary,
+      myRecipes: parsedMyRecipes,
       localMusic: localMusic,
       plans: parsedPlans,
       passthrough: passthrough
@@ -13890,6 +14709,13 @@
         const keyOpen = modal.querySelector('#movie-key-open');
         if (keyOpen) keyOpen.click();
         else keyPanel.hidden = true;
+        return true;
+      }
+      const tianPanelEl = modal.querySelector('#meal-tianpanel');
+      if (tianPanelEl && !tianPanelEl.hidden) {
+        const tianOpenEl = modal.querySelector('#meal-tian-open');
+        if (tianOpenEl) tianOpenEl.click();
+        else tianPanelEl.hidden = true;
         return true;
       }
       const close = modal.querySelector('.expense-close');

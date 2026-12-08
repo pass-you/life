@@ -4880,6 +4880,21 @@ body.modal-open {
   margin: 0;
 }
 
+/* 食谱 · 中餐源开关（复用找电影 Key 面板的版式） */
+.meal-tian-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.meal-tian-toggle input {
+  accent-color: var(--accent-ink);
+}
+
 .movie-key-open {
   padding: 5px 11px;
   border: 1px solid var(--line);
@@ -8284,5 +8299,258 @@ body.modal-open {
   .meal-steps li {
     font-size: 14px;
     line-height: 1.85;
+  }
+}
+
+/* ---------------- 我的食谱（二级页 + 创建 / 编辑） ---------------- */
+
+/* 详情页的过程照片：方图小墙，点开不放大（编辑器里可移除）。 */
+.meal-photos {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 10px;
+  max-width: 760px;
+}
+
+.meal-photo {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  object-fit: cover;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--accent-ghost);
+}
+
+.meal-tips {
+  white-space: normal;
+}
+
+/* 我的食谱卡片：编辑 / 删除并排，复用移除按钮的低调样式。 */
+.my-meal-card-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.my-meal-card-actions .movie-remove {
+  flex: 1 1 auto;
+}
+
+/* 编辑器：居中弹层（expense-modal 同款遮罩），表单竖向滚动。 */
+.my-meal-editor {
+  z-index: 1001;
+}
+
+.myr-sheet {
+  display: flex;
+  flex-direction: column;
+  width: min(640px, 100%);
+  max-height: min(88vh, 820px);
+  padding: 0;
+  overflow: hidden;
+}
+
+.myr-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 22px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.myr-head h2 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 22px;
+  font-weight: 500;
+}
+
+.myr-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.myr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+}
+
+.myr-field > span {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.myr-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.myr-field input[type="text"],
+.myr-field textarea,
+.myr-ing-row input,
+.myr-step-row textarea {
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+}
+
+.myr-field textarea,
+.myr-step-row textarea {
+  resize: vertical;
+  line-height: 1.7;
+}
+
+.myr-field input:focus,
+.myr-field textarea:focus,
+.myr-ing-row input:focus,
+.myr-step-row textarea:focus {
+  outline: none;
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 3px var(--accent-ghost);
+}
+
+.myr-ing-row {
+  display: grid;
+  grid-template-columns: 1fr 0.8fr 30px;
+  gap: 8px;
+  align-items: center;
+}
+
+.myr-ing-row + .myr-ing-row,
+.myr-step-row + .myr-step-row {
+  margin-top: 8px;
+}
+
+.myr-step-row {
+  display: grid;
+  grid-template-columns: 1fr 30px;
+  gap: 8px;
+  align-items: start;
+}
+
+.myr-row-x {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.myr-row-x:hover {
+  color: var(--accent-ink);
+  border-color: var(--accent-line);
+  background: var(--accent-ghost);
+}
+
+.myr-cover {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 96px;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  background: var(--accent-ghost);
+  overflow: hidden;
+}
+
+.myr-cover-empty {
+  padding: 18px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.myr-cover-img {
+  width: 148px;
+  height: 148px;
+  object-fit: cover;
+  border-radius: 10px;
+  margin: 10px;
+}
+
+.myr-photo-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.myr-photos {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.myr-photo {
+  position: relative;
+  display: inline-flex;
+}
+
+.myr-photo img {
+  width: 92px;
+  height: 92px;
+  object-fit: cover;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.myr-photo .myr-row-x {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  width: 22px;
+  height: 22px;
+  font-size: 12px;
+}
+
+.myr-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.myr-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 22px 18px;
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 600px) {
+  .myr-sheet {
+    max-height: 92vh;
+  }
+
+  .myr-head,
+  .myr-body,
+  .myr-foot {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  .myr-pair {
+    grid-template-columns: 1fr;
+  }
+
+  .myr-ing-row {
+    grid-template-columns: 1fr 0.7fr 28px;
   }
 }

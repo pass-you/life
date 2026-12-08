@@ -1,6 +1,7 @@
-/* 食谱库客户端：TheMealDB（免 Key、无注册、CORS 全开，国内可直连）。
+/* 食谱库客户端：TheMealDB（免 Key、无注册、CORS 全开，国内可直连）
+ * ＋ 可选的天聚数行 TianAPI「菜谱查询」中餐源（默认关闭，Key 自行申请填写）。
  *
- * 接口口径（都已实测）：
+ * TheMealDB 接口口径（都已实测）：
  * - search.php?f=<字母>：按首字母返回全量条目（含分类 / 国家 / 做法），26 个字母
  *   就是「全部」推荐流的 26 个随机深页，等价于找电影的随机跳页。
  * - filter.php?a=<国家> / filter.php?c=<分类>：只给 id / 菜名 / 缩略图。
@@ -8,9 +9,19 @@
  * - search.php?s=<关键词>：按菜名搜索，返回全量字段。
  * - lookup.php?i=<id>：条目详情（食材 20 组、做法、视频 / 原文链接）。
  *
+ * TianAPI 中餐源（https://www.tianapi.com/apiview/23，CORS 全开、国内直连）：
+ * - caipu/index?key=&word=&page=&num=：列表即含做法 / 原料 / 调料 / 提示全字段，
+ *   不传 word 时按 page 返回不同菜品；只在「中国」筛选或中文关键词时才请求，
+ *   免费额度 100 次/天，额度用尽 / Key 无效时自动回落 TheMealDB 并给出提示。
+ * - caipu/cpinfo?key=&id=：条目详情；列表已带全字段，正常情况下零额外请求。
+ * - 中餐条目 id 用 tian-<数字> 前缀，与 TheMealDB 数字 id 永不冲突；官方接口
+ *   纯文本无成品图，卡片走既有文字占位样式。
+ * - 配置存本机 localStorage（life.meal.tian / life.meal.tianKey），并按高德 Key
+ *   的既有模式随日历 MD 头部保存 / 恢复（getTian / restoreTian）。
+ *
  * 缩略图用官方 /preview 变体（约 10KB），详情大图用原图。
- * 菜名 / 做法是英文（与 Cinemeta 英文片库同一取舍）；国家、分类翻成中文。
- * 请求只直连 TheMealDB，不经过第三方中转，也不需要任何 Key。
+ * TheMealDB 菜名 / 做法是英文（与 Cinemeta 英文片库同一取舍）；国家、分类翻成中文。
+ * 请求只直连 TheMealDB 与 TianAPI，不经过第三方中转。
  */
 window.MealSource = (function () {
   'use strict';
@@ -20,6 +31,12 @@ window.MealSource = (function () {
   const MEMO_TTL = 5 * 60 * 1000;
   const PAGE_SIZE = 12;
   const LETTERS = 'abcdefghijklmnopqrstuvwxyz';
+
+  // TianAPI 中餐源：Key 字符集与高德一致（十六进制），默认关闭。
+  const TIAN_API = 'https://apis.tianapi.com/caipu/';
+  const TIAN_KEY_RE = /^[a-f0-9]{16,64}$/i;
+  const TIAN_ID_RE = /^tian-\d{1,9}$/;
+  const TIAN_SITE = 'https://www.tianapi.com/apiview/23';
 
   // 中文分类 → 接口分类名（list.php?c=list 的官方口径）。
   const CATEGORIES = [
@@ -171,6 +188,192 @@ window.MealSource = (function () {
   let probing = null;
   let healthy = null;
   const memo = {};
+  // TianAPI 运行态：blocked 记录额度 / Key 级故障原因，配置变更或重试时解除。
+  let tianBlocked = '';
+
+  function prefGet(key, fallback) {
+    try {
+      const value = localStorage.getItem(key);
+      return value === null ? fallback : value;
+    } catch (error) { return fallback; }
+  }
+
+  function prefSet(key, value) {
+    try { localStorage.setItem(key, value); } catch (error) { /* 隐私模式 */ }
+  }
+
+  function tianSig() {
+    return prefGet('life.meal.tian', '0') + '|' + prefGet('life.meal.tianKey', '');
+  }
+
+  function getTian() {
+    return {
+      key: prefGet('life.meal.tianKey', '').trim(),
+      on: prefGet('life.meal.tian', '0') === '1'
+    };
+  }
+
+  function tianActive() {
+    const cfg = getTian();
+    return cfg.on && TIAN_KEY_RE.test(cfg.key) && !tianBlocked;
+  }
+
+  // 配置变更：作废全部缓存（含未配置时的空结果）并解除故障标记。
+  function tianReset() {
+    tianBlocked = '';
+    Object.keys(memo).forEach(function (key) { delete memo[key]; });
+  }
+
+  function setTian(cfg) {
+    const key = String(cfg && cfg.key || '').trim();
+    const on = cfg && cfg.on ? '1' : '0';
+    if (key === prefGet('life.meal.tianKey', '') && on === prefGet('life.meal.tian', '0')) {
+      return false;
+    }
+    prefSet('life.meal.tianKey', key);
+    prefSet('life.meal.tian', on);
+    tianReset();
+    return true;
+  }
+
+  // 导入恢复：与高德 Key 同一套语义——文件里有就覆盖本机，没有则不调用。
+  function restoreTian(cfg) {
+    const key = String(cfg && cfg.key || '').trim();
+    if (!TIAN_KEY_RE.test(key)) return false;
+    return setTian({ key: key, on: !!(cfg && cfg.on) });
+  }
+
+  function tianFetch(params, retried) {
+    const cfg = getTian();
+    const query = Object.keys(params).filter(function (name) {
+      return name !== 'endpoint' &&
+        params[name] !== '' && params[name] !== undefined && params[name] !== null;
+    }).map(function (name) {
+      return name + '=' + encodeURIComponent(params[name]);
+    }).join('&');
+    return fetch(TIAN_API + params.endpoint + '?key=' + encodeURIComponent(cfg.key) +
+      (query ? '&' + query : ''), { credentials: 'omit' }).then(function (response) {
+      if (!response.ok) throw new Error('中餐源响应异常（HTTP ' + response.status + '）');
+      return response.json();
+    }).then(function (data) {
+      const code = Number(data && data.code);
+      if (code === 200) return data.result || {};
+      if (code === 250) return {}; // 数据为空：按无结果处理
+      if (code === 130 && !retried) {
+        // QPS 超限是瞬时的：退避 1.2 秒重试一次（免费档 QPS 3）。
+        return new Promise(function (resolve) { setTimeout(resolve, 1200); })
+          .then(function () { return tianFetch(params, true); });
+      }
+      if (code === 150) tianBlocked = '今日免费额度（100 次）已用完';
+      else if (code === 140 || code === 160 || code === 190 || code === 230 || code === 240) {
+        tianBlocked = 'Key 无效或未申请「菜谱查询」接口';
+      } else if (code === 130) tianBlocked = '请求频率超限';
+      throw new Error(tianBlocked || ('中餐源返回错误（' + code + '）'));
+    });
+  }
+
+  // 「原料 250克；香菇 25克」→ 名称 + 用量两列；无数字用量的整段保留名称。
+  function tianIngredients(text) {
+    const out = [];
+    String(text || '').split(/[；;，,。]/).forEach(function (part) {
+      const piece = part.replace(/^[\s·]+|[\s·]+$/g, '');
+      if (!piece) return;
+      const match = /^(.+?)\s*([\d½⅓¼¾].*)$/.exec(piece);
+      out.push(match
+        ? { name: match[1].trim(), measure: match[2].trim() }
+        : { name: piece, measure: '' });
+    });
+    return out;
+  }
+
+  // 做法「1.xxx；2.xxx」按序号切步；无序号时按换行 / 句号切。
+  function tianSteps(text) {
+    const body = String(text || '').trim();
+    if (!body) return [];
+    const parts = /\d+[.、．)]/.test(body)
+      ? body.split(/\s*\d+[.、．)]\s*/)
+      : body.replace(/。/g, '。\n').split(/[\r\n]+/);
+    return parts.map(function (step) {
+      return step.replace(/^[\s；;。]+|[\s；;。]+$/g, '');
+    }).filter(Boolean);
+  }
+
+  function normalizeTian(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const num = String(raw.id || '').trim();
+    const title = String(raw.cp_name || '').replace(/\s+/g, ' ').trim();
+    if (!/^\d{1,9}$/.test(num) || !title) return null;
+    return {
+      id: 'tian-' + num,
+      title: title,
+      area: '中国',
+      category: String(raw.type_name || '').trim(),
+      cover: '',
+      tags: [],
+      ingredients: tianIngredients(raw.yuanliao).concat(tianIngredients(raw.tiaoliao)),
+      steps: tianSteps(raw.zuofa),
+      youtube: '',
+      source: '',
+      feature: String(raw.texing || '').trim(),
+      tip: String(raw.tishi || '').trim()
+    };
+  }
+
+  // 列表已含全字段：记进 tianKnown，详情 / 悬停预取零额外请求。
+  const tianKnown = {};
+
+  function tianList(word, page) {
+    return cached('tian:' + tianSig() + ':' + word + ':' + page, function () {
+      return tianFetch({ endpoint: 'index', word: word, page: page, num: PAGE_SIZE })
+        .then(function (result) {
+          const raws = Array.isArray(result.list) ? result.list : [];
+          const items = [];
+          const used = {};
+          raws.forEach(function (raw) {
+            const item = normalizeTian(raw);
+            if (!item || used[item.id]) return;
+            used[item.id] = true;
+            tianKnown[item.id] = item;
+            items.push(item);
+          });
+          return items;
+        });
+    });
+  }
+
+  // 接口不返回总条数：整页视为还有下一页；随机页 1–26 与字母页同一交互。
+  function tianPage(items, page) {
+    const full = items.length >= PAGE_SIZE;
+    return {
+      items: items,
+      page: page,
+      totalPages: full ? page + 1 : page,
+      hasMore: full
+    };
+  }
+
+  function tianCategoryHit(item, label) {
+    if (!label) return true;
+    if (item.category.indexOf(label) >= 0 || item.title.indexOf(label) >= 0) return true;
+    return item.ingredients.some(function (row) { return row.name.indexOf(label) >= 0; });
+  }
+
+  // 中餐源失败（额度 / Key / 网络）时的回落：中国筛选退回 TheMealDB 中国条目，
+  // 中文关键词 TheMealDB 无法检索，返回空并说明原因，不新增报错路径。
+  function tianFallback(area, keyword, page, error) {
+    const reason = tianBlocked || (error && error.message) || '网络异常';
+    if (area === '中国' && !/[\u4e00-\u9fff]/.test(keyword)) {
+      return areaPool('中国').then(function (items) {
+        const sliced = slicePage(items, page);
+        sliced.note = '中餐源暂不可用（' + reason + '），已回落 TheMealDB 中国条目。';
+        return sliced;
+      });
+    }
+    return Promise.resolve({
+      items: [], page: page, totalPages: page, hasMore: false,
+      note: '中餐源暂不可用（' + reason + '）。'
+    });
+  }
 
   function areaZh(value) {
     const text = String(value || '').trim();
@@ -318,12 +521,30 @@ window.MealSource = (function () {
 
   // 与 MovieSource.discover 同一套调用口径：q / area / category / page。
   // 国家 + 分类同时选中：两个 id 集合求交集，字段直接用筛选值，不逐条回查。
+  // 中餐源只在「中国」筛选或中文关键词时介入；未开启时零额外请求、行为不变。
   function discover(payload) {
     const opts = payload || {};
     const keyword = String(opts.q || '').trim();
     const area = opts.area && opts.area !== '全部' ? opts.area : '';
     const category = opts.category && opts.category !== '全部' ? opts.category : '';
     const page = Math.max(1, Number(opts.page) || 1);
+    const cjk = /[\u4e00-\u9fff]/.test(keyword);
+    // 中餐源开启（含额度 / Key 故障回落期）：中国筛选与中文搜索都进中餐分支，
+    // 故障时由 tianFallback 给出说明，而不是拿中文词去 TheMealDB 白查一场。
+    const cfgNow = getTian();
+    const tianReady = cfgNow.on && TIAN_KEY_RE.test(cfgNow.key);
+    if (tianReady && ((area === '中国' && !keyword) || (cjk && (!area || area === '中国')))) {
+      if (tianBlocked) return tianFallback(area, keyword, page, null);
+      const word = keyword || category;
+      return tianList(word, page).then(function (items) {
+        const narrowed = keyword && category
+          ? items.filter(function (item) { return tianCategoryHit(item, category); })
+          : items;
+        return tianPage(narrowed, page);
+      }).catch(function (error) {
+        return tianFallback(area, keyword, page, error);
+      });
+    }
     if (keyword) {
       return searchPool(keyword).then(function (items) {
         const narrowed = items.filter(function (item) {
@@ -357,11 +578,30 @@ window.MealSource = (function () {
   }
 
   function detail(id) {
-    if (!/^\d{1,9}$/.test(String(id || ''))) {
+    const key = String(id || '');
+    if (TIAN_ID_RE.test(key)) {
+      // 列表带全字段：命中缓存零请求；未命中且中餐源可用才走 cpinfo（计 1 次）。
+      if (tianKnown[key]) return Promise.resolve(tianKnown[key]);
+      if (!tianActive()) {
+        return Promise.reject(new Error(tianBlocked
+          ? '中餐源暂不可用（' + tianBlocked + '），稍后再试。'
+          : '这道菜来自天聚中餐源：在食谱页「中餐源」里开启并填写 Key 后可查看做法。'));
+      }
+      return cached('tianid:' + tianSig() + ':' + key, function () {
+        return tianFetch({ endpoint: 'cpinfo', id: key.slice(5) }).then(function (result) {
+          const raw = Array.isArray(result.list) ? result.list[0] : result;
+          const item = normalizeTian(raw && raw.id ? raw : Object.assign({ id: key.slice(5) }, raw));
+          if (!item) throw new Error('中餐源里没有这个条目');
+          tianKnown[item.id] = item;
+          return item;
+        });
+      });
+    }
+    if (!/^\d{1,9}$/.test(key)) {
       return Promise.reject(new Error('条目 id 无效'));
     }
-    return cached('id:' + id, function () {
-      return getJson('lookup.php?i=' + id).then(function (raws) {
+    return cached('id:' + key, function () {
+      return getJson('lookup.php?i=' + key).then(function (raws) {
         const item = raws.length ? normalize(raws[0]) : null;
         if (!item) throw new Error('食谱库里没有这个条目');
         return item;
@@ -370,6 +610,10 @@ window.MealSource = (function () {
   }
 
   function preload(id) {
+    // 中餐条目只在已有全字段缓存或中餐源可用时预取，避免悬停白耗额度。
+    if (TIAN_ID_RE.test(String(id || '')) && !tianKnown[id] && !tianActive()) {
+      return Promise.resolve(null);
+    }
     return detail(id).catch(function () { return null; });
   }
 
@@ -393,6 +637,7 @@ window.MealSource = (function () {
   function retry() {
     healthy = null;
     lastError = '';
+    tianBlocked = '';
     return online();
   }
 
@@ -411,10 +656,25 @@ window.MealSource = (function () {
       return /^https:\/\/www\.themealdb\.com\/images\/.+\.jpg$/.test(url || '')
         ? url + '/preview' : (url || '');
     },
-    pageUrl: function (id) { return SITE + id; },
+    pageUrl: function (id) {
+      return TIAN_ID_RE.test(String(id || '')) ? TIAN_SITE : SITE + id;
+    },
+    isTianId: function (id) { return TIAN_ID_RE.test(String(id || '')); },
+    getTian: getTian,
+    setTian: setTian,
+    restoreTian: restoreTian,
     areaZh: areaZh,
     state: function () {
-      return { provider: 'mealdb', error: healthy === false ? lastError : '' };
+      const cfg = getTian();
+      return {
+        provider: 'mealdb',
+        error: healthy === false ? lastError : '',
+        tian: {
+          on: cfg.on,
+          configured: TIAN_KEY_RE.test(cfg.key),
+          blocked: tianBlocked
+        }
+      };
     }
   };
 })();
