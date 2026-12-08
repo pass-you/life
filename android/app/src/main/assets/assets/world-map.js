@@ -590,7 +590,90 @@
     try { localStorage.setItem(key, value); } catch (err) { /* 隐私模式：本次会话内有效 */ }
   }
 
+  /* 数据按需加载：world-data.js（约 480KB）与 world-study.js（约 260KB）
+   * 不再随页面启动同步下载解析，首次点击世界入口才加载，日历各页零额外
+   * 开销。加载失败可重试；study 失败不阻塞地图（详情页回退基础三段，
+   * 联网时还有远端热更新兜底）。 */
+  var dataPending = null;
+  var loadingTip = null;
+
+  function loadScript(src) {
+    return new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      var settled = false;
+      function done(ok) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (ok) resolve();
+        else { s.remove(); reject(new Error('load failed: ' + src)); }
+      }
+      // 弱网/请求悬挂时 onerror 可能迟迟不来：15 秒兜底进入失败提示，可重试
+      var timer = setTimeout(function () { done(false); }, 15000);
+      s.onload = function () { done(true); };
+      s.onerror = function () { done(false); };
+      s.src = src;
+      document.head.appendChild(s);
+    });
+  }
+
+  function ensureData() {
+    if (root.WorldData && root.WorldData.length) return Promise.resolve();
+    if (!dataPending) {
+      dataPending = Promise.all([
+        loadScript('assets/world-data.js'),
+        loadScript('assets/world-study.js').catch(function () { /* 详情页回退基础资料 */ })
+      ]).then(function () {
+        if (!root.WorldData || !root.WorldData.length) throw new Error('bad data');
+      });
+      dataPending.catch(function () { dataPending = null; });
+    }
+    return dataPending;
+  }
+
   function open() {
+    if (session) { session.stage.focus(); return; }
+    if (root.WorldData && root.WorldData.length) { openMap(); return; }
+    if (loadingTip) return;
+    var cancelled = false;
+    var tip = document.createElement('div');
+    loadingTip = tip;
+    tip.setAttribute('role', 'status');
+    tip.style.cssText = 'position:fixed;inset:0;z-index:1000;display:flex;flex-direction:column;gap:14px;' +
+      'align-items:center;justify-content:center;background:var(--bg);color:var(--muted);font-size:14px;';
+    var msg = document.createElement('p');
+    msg.style.margin = '0';
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.style.cssText = 'padding:7px 18px;border:1px solid var(--line);border-radius:999px;' +
+      'background:var(--surface);color:var(--text);font-size:13px;cursor:pointer;';
+    tip.appendChild(msg);
+    tip.appendChild(btn);
+    document.body.appendChild(tip);
+    function dismiss() { tip.remove(); loadingTip = null; }
+    btn.addEventListener('click', function () {
+      if (btn.dataset.mode === 'retry') start();
+      else { cancelled = true; dismiss(); }
+    });
+    function start() {
+      msg.textContent = '正在加载世界地图…';
+      btn.textContent = '取消';
+      btn.dataset.mode = '';
+      ensureData().then(function () {
+        if (cancelled) return;
+        dismiss();
+        openMap();
+      }, function () {
+        if (cancelled) return;
+        msg.textContent = '世界地图数据加载失败，请检查网络';
+        btn.textContent = '重试';
+        btn.dataset.mode = 'retry';
+      });
+    }
+    start();
+  }
+
+  function openMap() {
     if (session) { session.stage.focus(); return; }
     if (!root.WorldData || !root.WorldData.length) return;
 
@@ -792,7 +875,7 @@
     }
 
     function dropUnderlay() {
-      underlay.forEach(function (e) { e.img.remove(); });
+      underlay.forEach(function (e) { e.img.removeAttribute('src'); e.img.remove(); });
       underlay = [];
     }
 
@@ -835,6 +918,7 @@
           }
           underlay.push(e);
         } else {
+          e.img.removeAttribute('src'); // 中止在途下载：旧网格瓦片已不需要，不占带宽
           e.img.remove();
         }
       });
@@ -1044,16 +1128,21 @@
 
     /* ----- 比例尺与级别 ----- */
 
+    // 拖动/飞行的多数帧里级别与比例尺文本不变：值变了才写 DOM，
+    // 避免每帧无效样式失效与布局计算。
+    var hudZ = '', hudPx = -1, hudText = '';
     function renderHud() {
-      zoomLabel.textContent = 'z' + Math.round(view.z);
+      var zt = 'z' + Math.round(view.z);
+      if (zt !== hudZ) { hudZ = zt; zoomLabel.textContent = zt; }
       var ll = source.toWgs(view.cx, view.cy);
       var metersPerPx = source.metersPerPx(view.z, ll[1]);
       var target = 90 * metersPerPx;
       var pow = Math.pow(10, Math.floor(Math.log10(target)));
       var nice = target / pow >= 5 ? 5 * pow : target / pow >= 2 ? 2 * pow : pow;
       var px = nice / metersPerPx;
-      scaleBar.style.width = px + 'px';
-      scaleText.textContent = nice >= 1000 ? (nice / 1000) + ' 公里' : nice + ' 米';
+      if (px !== hudPx) { hudPx = px; scaleBar.style.width = px + 'px'; }
+      var st = nice >= 1000 ? (nice / 1000) + ' 公里' : nice + ' 米';
+      if (st !== hudText) { hudText = st; scaleText.textContent = st; }
     }
 
     function render() {
@@ -1543,10 +1632,11 @@
       var item = ev.target.closest('.world-search-item');
       if (item) pickSearchItem(item);
     });
-    document.addEventListener('pointerdown', function (ev) {
+    function onDocPointerDown(ev) {
       if (!overlay.contains(ev.target) || !ev.target.closest('.world-search')) searchList.hidden = true;
       if (!ev.target.closest || !ev.target.closest('.world-tools')) closeSourcePanel();
-    });
+    }
+    document.addEventListener('pointerdown', onDocPointerDown);
 
     /* ----- 国家详情页 ----- */
 
@@ -1836,9 +1926,11 @@
       dropUnderlay();
       window.removeEventListener('hashchange', close);
       document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onDocPointerDown);
       resizeObserver.disconnect();
       overlay.remove();
       document.body.classList.remove('modal-open');
+      tileCache.forEach(function (e) { e.img.removeAttribute('src'); }); // 中止在途瓦片下载，关闭后不占带宽
       tileCache.clear();
       session = null;
     }
