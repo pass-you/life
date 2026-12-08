@@ -2410,7 +2410,7 @@
       'placeholder="' + (tokenSaved ? '已保存，留空继续使用' : 'github_pat_… 或 ghp_…') + '"></label>' +
       '</div>' +
       '<p class="cloud-hint">token 会随日历 md 文件一起保存（明文），换浏览器或换设备导入同一个文件即可自动恢复，不会经过任何第三方服务器；' +
-      '分享或公开该文件前，请先点「断开」清除 token。' +
+      '分享或公开该文件前，请先点「断开」清除 token，并清除文件里的 TMDB Key（找电影「Key」面板）与高德 Key（世界地图图源面板）。' +
       '建议在 GitHub → Settings → Developer settings → Fine-grained tokens 生成：' +
       '只勾这个仓库，权限只给 <b>Contents: Read and write</b>。' +
       '<a href="https://github.com/settings/tokens?type=fine-grained" target="_blank" rel="noopener">创建 token</a>' +
@@ -2497,7 +2497,7 @@
         return;
       }
       if (!probe.private) {
-        const first = window.confirm('这个仓库是公开的，日历内容（包含日记、电影清单、TMDB Key）会被所有人看到。继续吗？');
+        const first = window.confirm('这个仓库是公开的，日历内容（包含日记、电影清单、TMDB Key、高德 Key）会被所有人看到。继续吗？');
         if (!first) {
           setStatus('已取消：请换一个私有仓库', true);
           return;
@@ -2862,6 +2862,8 @@
     if (parsed.tmdbKey && window.MovieSource) MovieSource.restoreKey(parsed.tmdbKey);
     // GitHub token 同理：导入后自动恢复云端同步配置。
     if (parsed.github) restoreCloudFromMarkdown(parsed.github);
+    // 高德 Key 与开关同理：随文件恢复，换设备不用重填；文件里没有则保留本机配置。
+    if (parsed.amap && window.WorldMap) WorldMap.restoreAmap(parsed.amap);
     applyTheme(state.color);
     maybeAskBirthday();
   }
@@ -11241,6 +11243,15 @@
       parts.push('- TMDB Key：' + tmdbKey);
     }
 
+    // 高德 Key 与开关同样随文件走（与 TMDB Key 同一套语义：文件里有就覆盖本机，
+    // 没有就保留本机）；明文，分享或公开文件前先在图源面板清除。
+    const amapCfg = window.WorldMap && typeof WorldMap.getAmap === 'function'
+      ? WorldMap.getAmap() : null;
+    if (amapCfg && /^[a-f0-9]{16,64}$/i.test(amapCfg.key)) {
+      parts.push('- 高德 Key：' + amapCfg.key);
+      parts.push('- 高德地理编码：' + (amapCfg.on ? '开启' : '关闭'));
+    }
+
     // GitHub 同步配置同样随文件走：换浏览器 / 换设备导入同一个 MD 就能继续同步。
     // token 是明文，分享或公开文件前先在「云端同步」里断开清除。
     const syncCfg = window.LifeGithubSync && typeof LifeGithubSync.last === 'function'
@@ -11375,6 +11386,7 @@
     let birthday = null;
     let birthdayType = null;
     let tmdbKey = null;
+    let amap = null;
     let github = null;
     let year = null;
     let month = null;
@@ -11496,7 +11508,7 @@
       // 几 MB 的大文件导入主要省在这里。
       if (line.charCodeAt(0) !== 35) {
         if (inHeader) {
-          // 头部只有「-」列表行有语义（格式版本 / 主题色 / TMDB Key）。
+          // 头部只有「-」列表行有语义（格式版本 / 主题色 / TMDB Key / 高德 Key）。
           if (line.charCodeAt(0) !== 45) return;
         } else {
           if (planLines) {
@@ -11571,6 +11583,11 @@
           if (match) birthdayType = match[1] === '阴历' ? 'lunar' : 'solar';
           match = /^-\s*TMDB\s*Key：\s*([A-Za-z0-9._-]{8,100})\s*$/i.exec(line);
           if (match) tmdbKey = match[1];
+          if (!amap) amap = { key: '', on: false };
+          match = /^-\s*高德\s*Key：\s*([A-Fa-f0-9]{16,64})\s*$/.exec(line);
+          if (match) amap.key = match[1];
+          match = /^-\s*高德地理编码：\s*(开启|关闭)\s*$/.exec(line);
+          if (match) amap.on = match[1] === '开启';
           if (!github) github = { full: '', branch: '', path: '', token: '' };
           match = /^-\s*GitHub\s*仓库：\s*(\S+)\s*$/.exec(line);
           if (match) github.full = match[1];
@@ -11852,6 +11869,7 @@
       birthday: birthday,
       birthdayType: birthdayType,
       tmdbKey: tmdbKey,
+      amap: amap && amap.key ? amap : null,
       github: github && github.token && github.full ? github : null,
       warnings: warnings,
       library: library,
@@ -12354,6 +12372,9 @@
     if (!CLOUD.cfg) return;
     markCloudFailure({ offline: true, error: '网络已断开' });
   });
+  // 高德 Key / 开关变更（世界地图图源面板）：置脏后随既有通道落盘与云同步，
+  // buildMarkdown 会把头部两行一并写入或删除。
+  window.addEventListener('life:amap-change', markDirty);
   render();
   if (window.MusicPlayerUI) MusicPlayerUI.mountMiniBar();
   openMovieFromQuery();

@@ -6672,9 +6672,16 @@ body.modal-open {
   cursor: pointer;
 }
 
-.world-amap-key {
-  width: 100%;
+.world-amap-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   margin-top: 8px;
+}
+
+.world-amap-key {
+  flex: 1;
+  min-width: 0;
   padding: 7px 10px;
   border: 1px solid rgba(60, 60, 67, 0.18);
   border-radius: 10px;
@@ -6682,6 +6689,27 @@ body.modal-open {
   font: inherit;
   font-size: 12px;
 }
+
+.world-amap-clear {
+  flex: none;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid rgba(60, 60, 67, 0.18);
+  border-radius: 10px;
+  background: none;
+  color: #8c2f2f;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.world-amap-clear:hover {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.world-amap-clear[hidden] { display: none; }
+
 
 .world-amap-key:focus {
   outline: none;

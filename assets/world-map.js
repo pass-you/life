@@ -722,6 +722,33 @@
     try { localStorage.setItem(key, value); } catch (err) { /* 隐私模式：本次会话内有效 */ }
   }
 
+  /* 高德配置随日历 MD 文件走（与 TMDB Key 同一套语义）：
+   * getAmap 供 buildMarkdown 读当前值；restoreAmap 供导入时回填
+   * （文件里有就覆盖本机，没有则不调用、保留本机）。UI 变更通过
+   * life:amap-change 事件通知 app.js 置脏，随既有通道落盘/云同步。 */
+  function getAmap() {
+    return {
+      key: prefGet('life.world.amapKey', '').trim(),
+      on: prefGet('life.world.amap', '0') === '1'
+    };
+  }
+
+  function restoreAmap(cfg) {
+    var key = String(cfg && cfg.key || '').trim();
+    if (!/^[A-Fa-f0-9]{16,64}$/.test(key)) return false;
+    var on = cfg.on ? '1' : '0';
+    if (key === prefGet('life.world.amapKey', '') && on === prefGet('life.world.amap', '0')) return false;
+    prefSet('life.world.amapKey', key);
+    prefSet('life.world.amap', on);
+    geoCache = {}; // 配置变了，旧结果（含空结果）作废
+    if (session && session.syncAmap) session.syncAmap();
+    return true;
+  }
+
+  function amapNotify() {
+    window.dispatchEvent(new CustomEvent('life:amap-change'));
+  }
+
   /* 数据按需加载：world-data.js（约 480KB）与 world-study.js（约 260KB）
    * 不再随页面启动同步下载解析，首次点击世界入口才加载，日历各页零额外
    * 开销。加载失败可重试；study 失败不阻塞地图（详情页回退基础三段，
@@ -1628,9 +1655,13 @@
         '<label class="world-amap-toggle"><input type="checkbox" data-amap-on' +
         (prefGet('life.world.amap', '0') === '1' ? ' checked' : '') +
         '>Photon 无结果时用高德地理编码</label>' +
+        '<div class="world-amap-row">' +
         '<input type="password" class="world-amap-key" data-amap-key placeholder="高德 Web 服务 Key（自行申请填写）" aria-label="高德 Web 服务 Key" autocomplete="off" value="' +
         esc(prefGet('life.world.amapKey', '')) + '">' +
-        '<p class="world-amap-note">默认关闭；未开启或未填 Key 时仍走 Photon 兜底，不影响现有搜索。</p>' +
+        '<button type="button" class="world-amap-clear" data-amap-clear' +
+        (prefGet('life.world.amapKey', '') ? '' : ' hidden') + '>清除</button>' +
+        '</div>' +
+        '<p class="world-amap-note">默认关闭；未开启或未填 Key 时仍走 Photon 兜底。Key 与开关会随日历 MD 文件一起保存（明文），换设备导入即恢复；分享或公开文件前请先清除。</p>' +
         '</div>';
     }
 
@@ -1694,23 +1725,36 @@
 
     var amapSig = amapKeySig();
     function amapChanged() {
-      if (amapKeySig() === amapSig) return;
+      if (amapKeySig() === amapSig) return false;
       amapSig = amapKeySig();
       geoCache = {}; // 配置变更后旧结果（含空结果）作废，重输即按新配置搜索
+      // 输入时不重建面板（会丢焦点），只切换清除按钮的可见性
+      var clearBtn = sourcePanel.querySelector('[data-amap-clear]');
+      if (clearBtn) clearBtn.hidden = !prefGet('life.world.amapKey', '');
+      return true;
     }
     sourcePanel.addEventListener('change', function (ev) {
       if (!ev.target.matches('[data-amap-on]')) return;
       prefSet('life.world.amap', ev.target.checked ? '1' : '0');
-      amapChanged();
+      if (amapChanged()) amapNotify();
     });
     sourcePanel.addEventListener('input', function (ev) {
       if (!ev.target.matches('[data-amap-key]')) return;
       prefSet('life.world.amapKey', ev.target.value.trim());
-      amapChanged();
+      if (amapChanged()) amapNotify();
     });
 
     sourcePanel.addEventListener('click', function (ev) {
       var item = ev.target.closest('[data-source]');
+      if (ev.target.closest('[data-amap-clear]')) {
+        // 清除链路：本机 Key 与开关一并移除，置脏后下一次落盘/推送
+        // 会删掉 MD 头部的「高德 Key / 高德地理编码」两行。
+        prefSet('life.world.amapKey', '');
+        prefSet('life.world.amap', '0');
+        if (amapChanged()) amapNotify();
+        renderSourcePanel();
+        return;
+      }
       if (item) { applySource(item.dataset.source); closeSourcePanel(); return; }
       if (ev.target.closest('[data-refresh]')) {
         cacheBust = Date.now();
@@ -2182,11 +2226,18 @@
     });
     resizeObserver.observe(mapEl);
 
-    session = { stage: overlay.querySelector('.world-stage'), close: close };
+    session = {
+      stage: overlay.querySelector('.world-stage'),
+      close: close,
+      syncAmap: function () {
+        amapSig = amapKeySig();
+        if (!sourcePanel.hidden) renderSourcePanel();
+      }
+    };
     measure();
     requestRender();
     mapEl.focus({ preventScroll: true });
   }
 
-  root.WorldMap = { open: open };
+  root.WorldMap = { open: open, getAmap: getAmap, restoreAmap: restoreAmap };
 })(typeof window !== 'undefined' ? window : this);
