@@ -191,7 +191,7 @@
       metersPerPx: function (z, lat) { return Math.pow(2, 18 - z) * Math.cos(lat * Math.PI / 180); },
       fromWgs: function (lng, lat) { return bdProject(lat, lng); },
       toWgs: function (x, y) { return bdToWgs(x, y); },
-      worldOf: function (cx, cy) { return [cx, cy]; },
+      worldOf: function (cx, cy) { return [cx, -cy]; }, // pane 坐标 y 向下，与 tileTop 一致
       spanOf: function (L) { return 256 * Math.pow(2, 18 - L); },
       tileTop: function (ty, size) { return -ty * size - size; }, // 百度 y 向上
       tileLo: function (L) { return -Math.pow(2, L - 1); },
@@ -761,6 +761,8 @@
       var paneScale = Math.pow(2, view.z - zi);
       var si = scaleOf(zi);
       var w = source.worldOf(view.cx, view.cy);
+      // 百度瓦片行号 y 向上：行范围用回 y 向上米坐标，pane/锚点用 y 向下
+      var rowY = source.grid === 'bd' ? -w[1] : w[1];
       var vcx = w[0] * si, vcy = w[1] * si;
       var offX = W / 2 - (vcx - baseX) * paneScale;
       var offY = H / 2 - (vcy - baseY) * paneScale;
@@ -788,8 +790,8 @@
 
       var span0 = source.spanOf(zi);
       var rangeKey = sourceId + '/' + layer + '/' + zi + '/' +
-        Math.floor((w[0] - W / 2 / s) / span0) + '/' + Math.floor((w[0] + W / 2 / s) / span0) + '/' +
-        Math.floor((w[1] - H / 2 / s) / span0) + '/' + Math.floor((w[1] + H / 2 / s) / span0);
+        Math.floor((rowY - H / 2 / s) / span0) + '/' + Math.floor((rowY + H / 2 / s) / span0) + '/' +
+        Math.floor((w[0] - W / 2 / s) / span0) + '/' + Math.floor((w[0] + W / 2 / s) / span0);
       if (rangeKey === tileRangeKey) { maybeDropUnderlay(); return; }
       tileRangeKey = rangeKey;
 
@@ -801,8 +803,8 @@
         var span = source.spanOf(L); // 每瓦片米数
         var x0 = Math.floor((w[0] - W / 2 / s) / span) - 1;
         var x1 = Math.floor((w[0] + W / 2 / s) / span) + 1;
-        var y0 = Math.floor((w[1] - H / 2 / s) / span) - 1;
-        var y1 = Math.floor((w[1] + H / 2 / s) / span) + 1;
+        var y0 = Math.floor((rowY - H / 2 / s) / span) - 1;
+        var y1 = Math.floor((rowY + H / 2 / s) / span) + 1;
         var lo = source.tileLo(L), hi = source.tileHi(L);
         var base = 30 - back * 10;
         for (var tx = x0; tx <= x1; tx += 1) {
