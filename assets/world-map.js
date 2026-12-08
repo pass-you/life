@@ -859,9 +859,9 @@
       // 百度瓦片行号 y 向上：行范围用回 y 向上米坐标，pane/锚点用 y 向下
       var rowY = source.grid === 'bd' ? -w[1] : w[1];
       var vcx = w[0] * si, vcy = w[1] * si;
-      var offX = W / 2 - (vcx - baseX) * paneScale;
-      var offY = H / 2 - (vcy - baseY) * paneScale;
-      tilesEl.style.transform = 'translate(' + offX + 'px,' + offY + 'px) scale(' + paneScale + ')';
+      // 先重锚再算 pane 位移：飞行结束帧跨整数级时若先用旧锚点算 translate，
+      // 高缩放级会留下千万像素级偏移且动画结束后无后续帧纠正，整屏瓦片飞出
+      // 视口（合成层还会钳制超大坐标），只剩图钉没有底图。
       if (zi !== paneZi || Math.abs(vcx - baseX) > 16384 || Math.abs(vcy - baseY) > 16384) {
         paneZi = zi;
         baseX = Math.round(vcx);
@@ -882,6 +882,9 @@
           e.img.style.height = hpx + 'px';
         });
       }
+      var offX = W / 2 - (vcx - baseX) * paneScale;
+      var offY = H / 2 - (vcy - baseY) * paneScale;
+      tilesEl.style.transform = 'translate(' + offX + 'px,' + offY + 'px) scale(' + paneScale + ')';
 
       var span0 = source.spanOf(zi);
       var rangeKey = sourceId + '/' + layer + '/' + zi + '/' +
