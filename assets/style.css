@@ -7366,15 +7366,29 @@ body.modal-open {
   transform: translateY(0);
 }
 
-.local-card.is-playing .movie-name-btn {
+/* 触屏没有 hover：播放键常显，手机不用猜哪里能点。 */
+@media (hover: none) {
+  .local-play-badge {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.local-card.is-playing .movie-name {
   color: var(--accent-ink);
 }
 
 .local-file-state {
   margin: 2px 0 0;
   font-size: 11.5px;
+  line-height: 1.45;
   color: var(--muted);
-  min-height: 0;
+  /* 提示行占固定两行高度：有无缺失提示、标题长短，所有卡片底部按钮都在同一水平线。 */
+  height: 2.9em;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .local-file-state.is-missing {
@@ -7383,6 +7397,30 @@ body.modal-open {
 
 .local-card.is-missing .movie-poster {
   opacity: 0.62;
+}
+
+/* 本地音乐卡片版式统一：标题恒占两行高（短标题不抬升下方内容），
+ * 元信息一行，提示两行，移除按钮钉在卡片底部。 */
+.local-card .movie-name {
+  min-height: 2.7em;
+  cursor: pointer;
+}
+
+/* Chrome 117+：clamp 容器里只要有按钮/链接等块级化子元素，-webkit-box
+ * 会被强制改成 flow-root，两行截断失效（长标题撑到三行）。标题改纯文本，
+ * 整行点击由卡片委托处理，截断恢复生效。 */
+
+.local-card .movie-remove {
+  margin-top: auto;
+}
+
+/* 迷你条常驻音乐页：清单与详情底部留出播放条高度，最后一张卡不被盖住。 */
+.music-modal .movie-scroll {
+  padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
+}
+
+.music-modal .detail-body {
+  padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
 }
 
 .player-entry {

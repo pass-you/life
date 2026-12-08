@@ -2842,6 +2842,8 @@
     state.localMusic = parsed.localMusic || [];
     if (window.MusicLocal) {
       MusicLocal.pruneQueue(new Set(state.localMusic.map(function (item) { return item.hash; })));
+      // 会话记忆：刷新 / 重开后回到上次听到的歌与进度（暂停态，点播放续播）。
+      MusicLocal.restoreSession(state.localMusic);
     }
     // 计划随文件走：导入即恢复总计划与阶段子计划（含时间与完成度）。
     state.plans = parsed.plans || [];
@@ -10198,8 +10200,13 @@
           }).join('') + '</div>'
           : '') +
         '<div class="fiche-foot">' +
-        '<button type="button" class="preview-btn is-primary" data-local-play-full="' + esc(item.hash) +
-        '" aria-label="整曲播放《' + esc(item.title) + '》">▶ 播放整曲</button>' +
+        (function () {
+          const cur = window.MusicLocal && MusicLocal.currentItem();
+          const active = cur && cur.hash === item.hash && MusicLocal.player.playing;
+          return '<button type="button" class="preview-btn is-primary" data-local-play-full="' + esc(item.hash) +
+            '" aria-pressed="' + !!active + '" aria-label="' + (active ? '暂停' : '整曲播放') +
+            '《' + esc(item.title) + '》">' + (active ? '⏸ 暂停' : '▶ 播放整曲') + '</button>';
+        })() +
         (track && track.preview
           ? '<button type="button" class="preview-btn" data-preview="' + esc(track.preview) +
             '" data-pid="' + esc(track.id) + '" data-preview-label="▶ 试听 30 秒" ' +
@@ -10224,6 +10231,20 @@
       if (detail.hidden) return;
       detailBody.innerHTML = '<div class="detail-loading"><span>歌曲资料读取失败</span></div>';
     });
+  }
+
+  /* 详情页「播放整曲 / 暂停」跟随引擎状态就地更新（不重渲染整页）。 */
+  function syncFichePlayButton() {
+    if (!window.MusicLocal) return;
+    const btn = document.querySelector('[data-local-play-full]');
+    if (!btn) return;
+    const cur = MusicLocal.currentItem();
+    const active = cur && cur.hash === btn.dataset.localPlayFull && MusicLocal.player.playing;
+    const label = active ? '⏸ 暂停' : '▶ 播放整曲';
+    if (btn.textContent !== label) {
+      btn.textContent = label;
+      btn.setAttribute('aria-pressed', String(!!active));
+    }
   }
 
   /* ---------------- 月 / 年「听过」归档 ---------------- */
@@ -11141,16 +11162,17 @@
       playerEntryButton.addEventListener('click', function () {
         if (!window.MusicPlayerUI || !window.MusicLocal) return;
         const p = MusicLocal.player;
-        if (p.queue.length) MusicPlayerUI.openPlayer(p.queue, Math.max(0, p.index));
+        if (p.queue.length) MusicPlayerUI.openPlayer(p.queue, Math.max(0, p.index), true);
       });
     }
-    // 迷你条在音乐页打开时让位给头部「♪ 播放中」入口，关闭后恢复。
-    const miniBarEl = document.querySelector('.player-mini');
-    if (miniBarEl) miniBarEl.hidden = true;
+    // Spotify：迷你条在音乐页里也常驻，「♪ 播放中」入口同样保留。
     let playerUiUnsub = null;
     if (window.MusicLocal) {
       playerUiUnsub = MusicLocal.onChange(function () {
-        if (overlay.isConnected) renderLibraryButtons();
+        if (overlay.isConnected) {
+          renderLibraryButtons();
+          syncFichePlayButton();
+        }
       });
     }
 
@@ -11265,11 +11287,18 @@
         const item = localMusicList().find(function (entry) {
           return entry.hash === playFull.dataset.localPlayFull;
         });
-        if (item && window.MusicPlayerUI) {
+        if (item && window.MusicLocal) {
           stopMusicAudio();
-          const list = localMusicList().slice();
-          const index = list.findIndex(function (entry) { return entry.hash === item.hash; });
-          MusicPlayerUI.openPlayer(list, Math.max(0, index));
+          const cur = MusicLocal.currentItem();
+          if (cur && cur.hash === item.hash) {
+            // Spotify：同曲就地暂停 / 续播（含会话恢复后的续播），绝不从头重播。
+            MusicLocal.toggle();
+            syncFichePlayButton();
+          } else if (window.MusicPlayerUI) {
+            const list = localMusicList().slice();
+            const index = list.findIndex(function (entry) { return entry.hash === item.hash; });
+            MusicPlayerUI.openPlayer(list, Math.max(0, index));
+          }
         }
         return;
       }

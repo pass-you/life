@@ -613,7 +613,6 @@
   } catch (err) { /* 默认值 */ }
 
   const listeners = new Set();
-  function emit() { listeners.forEach(function (fn) { try { fn(player); } catch (err) { /* UI 异常不拦引擎 */ } }); }
   function onChange(fn) { listeners.add(fn); return function () { listeners.delete(fn); }; }
   function savePrefs() {
     try {
@@ -638,6 +637,67 @@
 
   function currentItem() { return player.queue[player.index] || null; }
 
+  // Spotify 式会话记忆：曲目 + 进度 + 是否在播随会话保存，刷新 / 重开 App
+  // 回到上次听到的位置（暂停态不自动出声，点播放即从记忆位置续播）。
+  const SESSION_KEY = 'life.music.session';
+  let sessionTimer = 0;
+  let sessionLastAt = 0;
+  function saveSession() {
+    try {
+      const item = currentItem();
+      // 会话还没恢复前不落盘：启动早期的空队列会把上次的进度记忆抹掉。
+      if (!item) { if (restoredSession) localStorage.removeItem(SESSION_KEY); return; }
+      localStorage.setItem(SESSION_KEY, JSON.stringify({
+        hash: item.hash,
+        position: Math.max(0, player.position || 0),
+        duration: player.duration || item.duration || 0,
+        playing: !!player.playing,
+        queue: player.queue.map(function (entry) { return entry.hash; }),
+        at: Date.now()
+      }));
+    } catch (err) { /* 隐私模式 */ }
+  }
+  function scheduleSessionSave() {
+    const now = Date.now();
+    if (now - sessionLastAt > 4000) { sessionLastAt = now; saveSession(); return; }
+    if (sessionTimer) return;
+    sessionTimer = setTimeout(function () {
+      sessionTimer = 0;
+      sessionLastAt = Date.now();
+      saveSession();
+    }, 4000 - (now - sessionLastAt));
+  }
+  function readSession() {
+    try { return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); }
+    catch (err) { return null; }
+  }
+  let restoredSession = false;
+  // items 为当前库（MD 恢复后调用）：按哈希重建队列与进度，不自动出声。
+  function restoreSession(items) {
+    if (restoredSession || player.queue.length) return false;
+    const saved = readSession();
+    if (!saved || !saved.hash) { restoredSession = true; return false; }
+    const byHash = new Map((items || []).map(function (entry) { return [entry.hash, entry]; }));
+    const item = byHash.get(saved.hash);
+    // 库还没加载出来（启动早期解析到空 MD）：不锁定，等下一次带库调用再试。
+    if (!item) return false;
+    restoredSession = true;
+    const queue = (Array.isArray(saved.queue) ? saved.queue : [])
+      .map(function (hash) { return byHash.get(hash); })
+      .filter(Boolean);
+    if (!queue.some(function (entry) { return entry.hash === item.hash; })) queue.push(item);
+    player.queue = queue;
+    player.index = queue.findIndex(function (entry) { return entry.hash === item.hash; });
+    player.duration = saved.duration || item.duration || 0;
+    // 上次听到曲尾（自然播完）：这次从头开始，而不是只剩最后半秒。
+    const pos = (saved.position >= player.duration - 1) ? 0 : (saved.position || 0);
+    player.position = Math.max(0, Math.min(pos, Math.max(0, player.duration - 0.5)));
+    player.reverse = false;
+    player.playing = false;
+    emit();
+    return true;
+  }
+
   function stopTicker() { if (ticker) { clearInterval(ticker); ticker = 0; } }
   function startTicker() {
     stopTicker();
@@ -659,6 +719,85 @@
       try { source.onended = null; source.stop(); } catch (err) { /* 已停 */ }
       source = null;
     }
+  }
+
+  function emit() {
+    listeners.forEach(function (fn) { try { fn(player); } catch (err) { /* UI 异常不拦引擎 */ } });
+    scheduleSessionSave();
+    updateMediaSession();
+  }
+
+  /* 系统媒体控制（锁屏 / 通知栏 / 耳机键）：元数据 + 封面 + 进度 + 动作。
+   * 不支持 MediaSession 的环境（部分 WebView / Node 测试）静默跳过。 */
+  let mediaCoverFor = '';
+  let mediaPosLast = -1;
+  function updateMediaSession() {
+    if (typeof navigator === 'undefined' || !navigator.mediaSession) return;
+    const ms = navigator.mediaSession;
+    const item = currentItem();
+    try {
+      ms.playbackState = item ? (player.playing ? 'playing' : 'paused') : 'none';
+      if (!item) { ms.metadata = null; mediaCoverFor = ''; return; }
+      if (mediaCoverFor !== item.hash) {
+        mediaCoverFor = item.hash;
+        mediaPosLast = -1;
+        const meta = { title: item.title, artist: item.artist || '', album: item.album || '' };
+        ms.metadata = new MediaMetadata(meta);
+        coverSrc(item).then(function (src) {
+          if (!src || mediaCoverFor !== item.hash || !navigator.mediaSession) return;
+          navigator.mediaSession.metadata = new MediaMetadata(Object.assign({
+            artwork: [{ src: src }]
+          }, meta));
+        }).catch(function () { /* 封面失败不影响控制 */ });
+      }
+      const posSec = Math.floor(player.position);
+      if (player.duration && posSec !== mediaPosLast && ms.setPositionState) {
+        mediaPosLast = posSec;
+        ms.setPositionState({
+          duration: player.duration,
+          position: Math.min(player.position, player.duration),
+          playbackRate: player.reverse ? 1 : player.rate
+        });
+      }
+    } catch (err) { /* 某些 WebView 只实现了一半 */ }
+  }
+  if (typeof navigator !== 'undefined' && navigator.mediaSession) {
+    const bind = function (action, fn) {
+      try { navigator.mediaSession.setActionHandler(action, fn); } catch (err) { /* 不支持该动作 */ }
+    };
+    bind('play', function () { if (!player.playing) toggle(); });
+    bind('pause', function () { if (player.playing) toggle(); });
+    bind('previoustrack', prev);
+    bind('nexttrack', function () { next(false); });
+    bind('seekto', function (d) { if (d && typeof d.seekTime === 'number') seek(d.seekTime); });
+    bind('seekbackward', function (d) { seekBy(-((d && d.seekOffset) || 10)); });
+    bind('seekforward', function (d) { seekBy((d && d.seekOffset) || 10); });
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', saveSession);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'hidden') saveSession();
+      });
+    }
+  }
+
+  /* Spotify 式随机：开启时生成一份乱序播放单（当前曲排第一），
+   * next / prev 沿这份顺序走，一轮内不重复；手动切歌以新曲重排。 */
+  let shuffleOrder = [];
+  let shufflePos = -1;
+  function rebuildShuffle() {
+    const count = player.queue.length;
+    shuffleOrder = [];
+    for (let i = 0; i < count; i += 1) if (i !== player.index) shuffleOrder.push(i);
+    for (let i = shuffleOrder.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = shuffleOrder[i];
+      shuffleOrder[i] = shuffleOrder[j];
+      shuffleOrder[j] = tmp;
+    }
+    shuffleOrder.unshift(player.index);
+    shufflePos = 0;
   }
 
   function ensureCtx() {
@@ -720,7 +859,9 @@
     startTicker();
   }
 
-  async function loadAndPlay(item, startPos) {
+  let autoSkipCount = 0;
+  async function loadAndPlay(item, startPos, auto) {
+    if (!auto) autoSkipCount = 0;
     const token = ++playToken;
     player.loading = true;
     player.error = '';
@@ -746,10 +887,18 @@
     if (!src) {
       player.loading = false;
       player.playing = false;
+      // Spotify：自动连播遇到本机缺文件的歌直接跳过，不让队列卡死；
+      // 手动点播仍给出可操作的提示。跳过次数以队列长度为上限，防全缺时死循环。
+      if (auto && autoSkipCount < player.queue.length - 1) {
+        autoSkipCount += 1;
+        next(true);
+        return;
+      }
       player.error = '本机没有这首歌的音频文件，配对设备也没拉到；可在「同步」里检查连接';
       emit();
       return;
     }
+    autoSkipCount = 0;
     el.src = src;
     await new Promise(function (resolve) {
       if (el.readyState >= 1) { resolve(); return; }
@@ -798,38 +947,60 @@
     emit();
   });
 
-  function playQueue(items, startIndex) {
-    player.queue = (items || []).slice();
-    player.index = Math.max(0, Math.min(startIndex || 0, player.queue.length - 1));
-    const item = currentItem();
-    if (item) loadAndPlay(item, player.reverse ? (item.duration || 0) : 0);
+  // keepState：只展示播放页（迷你条 / 「♪ 播放中」入口），不动播放状态。
+  function playQueue(items, startIndex, keepState) {
+    const list = (items || []).slice();
+    if (!list.length) return;
+    const index = Math.max(0, Math.min(startIndex || 0, list.length - 1));
+    const item = list[index];
+    const current = currentItem();
+    const same = current && item && current.hash === item.hash;
+    player.queue = list;
+    player.index = index;
+    if (player.shuffle) rebuildShuffle();
+    if (keepState) { emit(); return; }
+    if (same) {
+      // Spotify：同一首歌绝不从头重播——在播就暂停，暂停就从记住的进度续播。
+      if (player.loading) { emit(); return; }
+      toggle();
+      return;
+    }
+    loadAndPlay(item, player.reverse ? (item.duration || 0) : 0);
     emit();
   }
 
   function playAt(index) {
     if (index < 0 || index >= player.queue.length) return;
+    // 播放列表里点当前曲 = 暂停 / 继续（Spotify 行为），不重播。
+    if (index === player.index) { toggle(); return; }
     player.index = index;
+    if (player.shuffle) rebuildShuffle();
     const item = currentItem();
     if (item) loadAndPlay(item, player.reverse ? (item.duration || 0) : 0);
     emit();
   }
 
-  function nextIndex(auto) {
-    const count = player.queue.length;
-    if (!count) return -1;
-    if (player.shuffle && count > 1) {
-      let pick = player.index;
-      while (pick === player.index) pick = Math.floor(Math.random() * count);
-      return pick;
-    }
-    const next = player.index + 1;
-    if (next < count) return next;
-    if (auto && player.repeat === 'off') return -1;
-    return 0;
-  }
-
   function next(auto) {
-    const index = nextIndex(auto);
+    const count = player.queue.length;
+    if (!count) return;
+    let index;
+    if (player.shuffle && count > 1) {
+      if (shuffleOrder.length !== count) rebuildShuffle();
+      if (shufflePos + 1 < shuffleOrder.length) {
+        shufflePos += 1;
+        index = shuffleOrder[shufflePos];
+      } else if (auto && player.repeat === 'off') {
+        index = -1;
+      } else {
+        // 一轮放完：重洗（当前曲排第一），从下一首开始新一轮。
+        rebuildShuffle();
+        shufflePos = 1;
+        index = shuffleOrder[1];
+      }
+    } else {
+      index = player.index + 1;
+      if (index >= count) index = (auto && player.repeat === 'off') ? -1 : 0;
+    }
     if (index < 0) {
       player.playing = false;
       player.position = player.reverse ? 0 : player.duration;
@@ -837,7 +1008,10 @@
       emit();
       return;
     }
-    playAt(index);
+    player.index = index;
+    const item = currentItem();
+    if (item) loadAndPlay(item, player.reverse ? (item.duration || 0) : 0, auto);
+    emit();
   }
 
   function prev() {
@@ -846,14 +1020,31 @@
     if (played > 3 && player.duration > 6) { seek(player.reverse ? player.duration : 0); return; }
     const count = player.queue.length;
     if (!count) return;
-    playAt(player.index > 0 ? player.index - 1 : count - 1);
+    let index;
+    if (player.shuffle && count > 1 && shuffleOrder.length === count && shufflePos > 0) {
+      shufflePos -= 1;
+      index = shuffleOrder[shufflePos];
+    } else {
+      index = player.index > 0 ? player.index - 1 : count - 1;
+    }
+    player.index = index;
+    if (player.shuffle && shuffleOrder[shufflePos] !== index) rebuildShuffle();
+    const item = currentItem();
+    if (item) loadAndPlay(item, player.reverse ? (item.duration || 0) : 0);
+    emit();
   }
 
   function toggle() {
     const item = currentItem();
     if (!item) return;
     if (player.loading) return;
-    if (!el.src && !source) { loadAndPlay(item, 0); return; }
+    if (!el.src && !source) {
+      // 会话恢复 / 首次播放：从记住的进度续播，而不是从头。
+      loadAndPlay(item, player.reverse
+        ? (player.position || player.duration || item.duration || 0)
+        : player.position);
+      return;
+    }
     if (player.playing) {
       player.playing = false;
       if (player.reverse) {
@@ -933,7 +1124,12 @@
     emit();
   }
 
-  function toggleShuffle() { player.shuffle = !player.shuffle; savePrefs(); emit(); }
+  function toggleShuffle() {
+    player.shuffle = !player.shuffle;
+    if (player.shuffle) rebuildShuffle();
+    savePrefs();
+    emit();
+  }
   function cycleRepeat() {
     player.repeat = player.repeat === 'all' ? 'one' : player.repeat === 'one' ? 'off' : 'all';
     savePrefs();
@@ -971,6 +1167,7 @@
       return;
     }
     player.index = current ? player.queue.indexOf(current) : -1;
+    if (player.shuffle) rebuildShuffle();
     emit();
   }
 
@@ -1013,6 +1210,7 @@
     cycleRepeat: cycleRepeat,
     setVolume: setVolume,
     stop: stop,
+    restoreSession: restoreSession,
     pruneQueue: pruneQueue
   };
 });
