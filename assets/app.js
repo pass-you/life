@@ -1439,7 +1439,10 @@
     offlineNoticeAt: 0,
     conflictSeenSha: null,
     conflictSha: null,
-    lastPullAt: 0
+    lastPullAt: 0,
+    knownUnits: 0,
+    autoPush: true,
+    autoPull: true
   };
 
   const supportsFsa = typeof window.showOpenFilePicker === 'function' &&
@@ -1466,20 +1469,28 @@
   function countData() {
     let years = 0;
     let days = 0;
+    let entries = 0;
     Object.keys(state.years).forEach(function (key) {
       const node = state.years[key];
       if (!node || typeof node !== 'object') return;
+      if ((node.plan || '').trim()) entries += 1;
       if (yearHasContent(node)) years += 1;
       const months = node.months && typeof node.months === 'object' ? node.months : {};
       Object.keys(months).forEach(function (monthKey) {
         const month = months[monthKey];
-        if (!month || !month.days || typeof month.days !== 'object') return;
-        Object.keys(month.days).forEach(function (dayKey) {
-          if (hasDayContent(month.days[dayKey])) days += 1;
+        if (!month || typeof month !== 'object') return;
+        if ((month.plan || '').trim()) entries += 1;
+        if (monthIncomeCents(month) > 0) entries += 1;
+        const daysMap = month.days && typeof month.days === 'object' ? month.days : {};
+        Object.keys(daysMap).forEach(function (dayKey) {
+          if (hasDayContent(daysMap[dayKey])) {
+            days += 1;
+            entries += 1;
+          }
         });
       });
     });
-    return { years: years, days: days };
+    return { years: years, days: days, entries: entries };
   }
 
   function describeFileError(err) {
@@ -1738,9 +1749,35 @@
   /* ---------------- 云端同步（GitHub 私有仓库 · PAT） ---------------- */
 
   function hasLocalContent() {
+    return localRecordUnits() > 0;
+  }
+
+  // 记录单元计数（与 hasLocalContent 同源）：空文件推送闸用它判断
+  // 「这次推送会不会删掉已有记录」；纯新增不会触发闸。
+  function localRecordUnits() {
     const stats = countData();
-    return stats.years > 0 || stats.days > 0 || hasLibraryContent() ||
-      !!(state.plans && state.plans.length) || !!(state.passthrough && state.passthrough.length);
+    const counts = libraryCounts();
+    const music = musicCounts();
+    return stats.entries + counts.wish + counts.watched + music.wish + music.listened +
+      localMusicList().length +
+      (state.plans ? state.plans.length : 0) + (state.passthrough ? state.passthrough.length : 0);
+  }
+
+  // 云端自动同步开关：只存本机（localStorage），不写进 MD、不随文件跨设备同步；
+  // 每台设备独立决定是否自动推/拉，手动按钮始终可用。
+  const CLOUD_AUTO_PUSH_KEY = 'life.cloud.autoPush';
+  const CLOUD_AUTO_PULL_KEY = 'life.cloud.autoPull';
+  function loadCloudAutoPrefs() {
+    try {
+      CLOUD.autoPush = localStorage.getItem(CLOUD_AUTO_PUSH_KEY) !== '0';
+      CLOUD.autoPull = localStorage.getItem(CLOUD_AUTO_PULL_KEY) !== '0';
+    } catch (err) { /* 隐私模式：保持默认（都开） */ }
+  }
+  // 脚本初始化即读取（同步 localStorage）：开关不依赖异步启动链路，
+  // 启动期任何延迟都不会让自动推/拉短暂回到默认值。
+  loadCloudAutoPrefs();
+  function saveCloudAutoPref(key, on) {
+    try { localStorage.setItem(key, on ? '1' : '0'); } catch (err) { /* 本次会话仍生效 */ }
   }
 
   function cloudRepoLabel() {
@@ -1798,7 +1835,7 @@
   }
 
   function scheduleCloudPush() {
-    if (!CLOUD.cfg) return;
+    if (!CLOUD.cfg || !CLOUD.autoPush) return;
     if (!CLOUD.maxTimer) {
       CLOUD.maxTimer = setTimeout(function () {
         CLOUD.maxTimer = 0;
@@ -1815,7 +1852,7 @@
   }
 
   function retryCloudPush() {
-    if (!CLOUD.cfg) return;
+    if (!CLOUD.cfg || !CLOUD.autoPush) return;
     CLOUD.retryDelay = CLOUD.retryDelay
       ? Math.min(CLOUD.retryDelay * 2, 300000)
       : 30000;
@@ -1843,16 +1880,26 @@
     refreshCloudStatus();
   }
 
-  async function pushCloud(force) {
+  async function pullRemoteSafe(cfg) {
+    try {
+      return await LifeGithubSync.pull(cfg);
+    } catch (err) {
+      return { ok: false, error: err && err.message ? err.message : '读取失败' };
+    }
+  }
+
+  async function pushCloud(force, manual) {
     const cfg = CLOUD.cfg;
     if (!cfg) return;
+    // 自动推送开关关闭时，只有明确的手动操作（面板按钮 / 冲突选择）才推送。
+    if (!manual && !force && !CLOUD.autoPush) return;
     if (CLOUD.inflight) {
       // 正在拉取时先记账，等这次网络往返结束再推，避免改动被静默丢掉。
       CLOUD.queued = true;
       clearTimeout(CLOUD.timer);
       CLOUD.timer = setTimeout(function () {
         CLOUD.timer = 0;
-        pushCloud();
+        pushCloud(force, manual);
       }, 2000);
       return;
     }
@@ -1875,24 +1922,27 @@
         CLOUD.status = 'idle';
         refreshCloudStatus();
       }
+      if (manual) setNotice('云端与本地一致，无需推送', false);
       // 正文没变但上次有附件没推上去（断网等）：补推。
       pushCloudAssets(text);
       return;
     }
 
-    // 数据安全闸（2026-12-07 空文件覆盖事故）：本地没有任何记录时，
-    // 绝不把空文件自动推上云端；先回读云端，云端有记录就恢复本地。
+    // 数据安全闸（2026-12-07 空文件覆盖事故）：
+    // 1) 本地没有任何记录时绝不把空文件推上云端；云端有记录就恢复本地。
+    // 2) 本地记录数远少于上次同步的版本（疑似未加载完 / 误清空）时不自动覆盖，
+    //    回读云端并交给冲突二选一。
     // 只有冲突弹窗里明确选择「保留本地并覆盖云端」(force) 才允许清空。
-    if (!force && !hasLocalContent() && CLOUD.sha) {
+    const localUnits = localRecordUnits();
+    if (!force && localUnits === 0) {
+      if (!CLOUD.sha) {
+        if (manual) setNotice('本地还没有任何记录，无需推送', false);
+        return;
+      }
       CLOUD.inflight = true;
       CLOUD.status = 'pulling';
       refreshCloudStatus();
-      let remote;
-      try {
-        remote = await LifeGithubSync.pull(cfg);
-      } catch (err) {
-        remote = { ok: false, error: err && err.message ? err.message : '读取失败' };
-      }
+      const remote = await pullRemoteSafe(cfg);
       CLOUD.inflight = false;
       if (!remote.ok) {
         markCloudFailure(remote);
@@ -1902,6 +1952,27 @@
       if (remote.exists && cloudTextHasContent(remote.text)) {
         applyCloudContent(remote.text, remote.sha);
         setNotice('本地为空 · 已自动恢复云端记录，未推送空文件', false);
+      } else if (manual) {
+        setNotice('本地与云端都没有记录，无需推送', false);
+      }
+      return;
+    }
+    if (!force && CLOUD.sha && CLOUD.knownUnits > 0 && localUnits < CLOUD.knownUnits * 0.5) {
+      CLOUD.inflight = true;
+      CLOUD.status = 'pulling';
+      refreshCloudStatus();
+      const remote = await pullRemoteSafe(cfg);
+      CLOUD.inflight = false;
+      if (!remote.ok) {
+        markCloudFailure(remote);
+        if (!remote.auth && !remote.forbidden && !remote.notFound) retryCloudPush();
+        return;
+      }
+      if (remote.exists && cloudTextHasContent(remote.text)) {
+        CLOUD.status = 'conflict';
+        CLOUD.lastError = '本地记录明显少于云端，请确认后再覆盖';
+        refreshCloudStatus();
+        openCloudConflict(remote.text, remote.sha);
         return;
       }
     }
@@ -1911,7 +1982,7 @@
     refreshCloudStatus();
     let res;
     try {
-      res = await LifeGithubSync.push(cfg, text, CLOUD.sha);
+      res = await LifeGithubSync.push(cfg, text, CLOUD.sha, { allowEmpty: !!force });
     } catch (err) {
       res = { ok: false, error: err && err.message ? err.message : '推送失败' };
     }
@@ -1920,12 +1991,13 @@
     if (res.ok) {
       CLOUD.sha = res.sha || CLOUD.sha;
       CLOUD.knownDigest = digest;
+      CLOUD.knownUnits = localUnits;
       CLOUD.status = 'idle';
       CLOUD.lastSync = Date.now();
       CLOUD.lastError = '';
       CLOUD.retryDelay = 0;
       CLOUD.conflictSha = null;
-      LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: digest });
+      LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: digest, units: localUnits });
       refreshCloudStatus();
       pushCloudAssets(text);
     } else if (res.conflict) {
@@ -1934,11 +2006,12 @@
       if (res.remoteSha && LifeGithubSync.digest(res.remoteText || '') === digest) {
         CLOUD.sha = res.remoteSha;
         CLOUD.knownDigest = digest;
+        CLOUD.knownUnits = localUnits;
         CLOUD.status = 'idle';
         CLOUD.lastSync = Date.now();
         CLOUD.lastError = '';
         CLOUD.retryDelay = 0;
-        LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: digest });
+        LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: digest, units: localUnits });
         refreshCloudStatus();
         pushCloudAssets(text);
       } else if (!res.remote || res.remote.ok === false) {
@@ -1951,6 +2024,9 @@
         refreshCloudStatus();
         openCloudConflict(res.remoteText, res.remoteSha);
       }
+    } else if (res.empty) {
+      // 模块级空文件闸兜底：不重试（重试也还是空），状态收进设置。
+      markCloudFailure(res);
     } else {
       markCloudFailure(res);
       // 未知错误（非鉴权/权限/不存在）同样静默退避，避免弱网下永久挂着错误横幅。
@@ -1959,7 +2035,7 @@
 
     if (CLOUD.queued) {
       CLOUD.queued = false;
-      if (CLOUD.status === 'idle') pushCloud();
+      if (CLOUD.status === 'idle') pushCloud(force, manual);
     }
   }
 
@@ -1988,7 +2064,7 @@
           continue;
         }
         const local = await readLocalAssetBytes(ref);
-        if (!local) continue; // 本地也没有字节（只导入了 MD）：无法补传
+        if (!local || !local.bytes || !local.bytes.length) continue; // 空字节绝不上传
         files.push({ path: ref, base64: await blobToBase64(new Blob([local.bytes])) });
       }
       if (!files.length) return;
@@ -2041,12 +2117,13 @@
     }
     CLOUD.sha = sha || null;
     CLOUD.knownDigest = LifeGithubSync.digest(text);
+    CLOUD.knownUnits = localRecordUnits();
     CLOUD.status = 'idle';
     CLOUD.lastSync = Date.now();
     CLOUD.lastError = '';
     CLOUD.retryDelay = 0;
     CLOUD.conflictSha = null;
-    LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: CLOUD.knownDigest });
+    LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: CLOUD.knownDigest, units: CLOUD.knownUnits });
     currentKey = '';
     dirty = false;
     render();
@@ -2069,7 +2146,7 @@
       return;
     }
     // 后台拉取在断网/离线态直接跳过，不发请求；手动重试仍实测网络。
-    if (!manual && (navigator.onLine === false || CLOUD.status === 'offline')) {
+    if (!manual && (!CLOUD.autoPull || navigator.onLine === false || CLOUD.status === 'offline')) {
       if (navigator.onLine === false) markCloudFailure({ offline: true, error: '网络不可用' });
       return;
     }
@@ -2108,8 +2185,12 @@
       CLOUD.status = 'idle';
       refreshCloudStatus();
       if (hasLocalContent()) {
-        if (manual) setNotice('云端还没有文件，正在上传本地内容', false);
-        scheduleCloudPush();
+        if (manual) {
+          setNotice('云端还没有文件，正在上传本地内容', false);
+          pushCloud(false, true);
+        } else {
+          scheduleCloudPush();
+        }
       } else if (manual) {
         setNotice('云端还没有 ' + CLOUD.cfg.path + '，记录内容后会自动上传', false);
       }
@@ -2121,10 +2202,11 @@
     if (remoteDigest === localDigest) {
       CLOUD.sha = res.sha;
       CLOUD.knownDigest = remoteDigest;
+      CLOUD.knownUnits = localRecordUnits();
       CLOUD.status = 'idle';
       CLOUD.lastSync = Date.now();
       CLOUD.retryDelay = 0;
-      LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: remoteDigest });
+      LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: remoteDigest, units: CLOUD.knownUnits });
       refreshCloudStatus();
       if (manual) setNotice('云端与本地一致', false);
       return;
@@ -2142,10 +2224,14 @@
       }
       CLOUD.sha = res.sha;
       CLOUD.status = 'idle';
-      LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: CLOUD.knownDigest });
+      LifeGithubSync.saveMeta({ sha: CLOUD.sha, digest: CLOUD.knownDigest, units: CLOUD.knownUnits });
       refreshCloudStatus();
-      scheduleCloudPush();
-      if (manual) setNotice('云端没有新改动，正在推送本地内容', false);
+      if (manual) {
+        pushCloud(false, true);
+        setNotice('云端没有新改动，正在推送本地内容', false);
+      } else {
+        scheduleCloudPush();
+      }
       return;
     }
 
@@ -2190,6 +2276,7 @@
     if (meta) {
       CLOUD.sha = meta.sha;
       CLOUD.knownDigest = meta.digest;
+      CLOUD.knownUnits = meta.units || 0;
       CLOUD.lastSync = meta.at || 0;
     }
     refreshCloudStatus();
@@ -2448,8 +2535,8 @@
       });
       overlay.querySelector('#cloud-push').addEventListener('click', function () {
         close();
-        pushCloud();
         setNotice('正在推送本地内容到云端…', false);
+        pushCloud(false, true);
       });
       overlay.querySelector('#cloud-disconnect').addEventListener('click', async function () {
         if (!window.confirm('断开后云端文件不会删除，本机与 md 文件里的 token 都会移除。继续吗？')) return;
@@ -2492,6 +2579,14 @@
     }
     const cloudEntry = document.getElementById('settings-cloud');
     if (cloudEntry) cloudEntry.textContent = CLOUD.cfg ? '管理云端同步' : '连接云端同步';
+    const cloudPushBtn = document.getElementById('settings-cloud-push');
+    const cloudPullBtn = document.getElementById('settings-cloud-pull');
+    if (cloudPushBtn) cloudPushBtn.disabled = !CLOUD.cfg;
+    if (cloudPullBtn) cloudPullBtn.disabled = !CLOUD.cfg;
+    const autoPushBox = document.getElementById('settings-auto-push');
+    const autoPullBox = document.getElementById('settings-auto-pull');
+    if (autoPushBox) autoPushBox.checked = CLOUD.autoPush;
+    if (autoPullBox) autoPullBox.checked = CLOUD.autoPull;
     const reconnect = document.getElementById('settings-reconnect');
     if (reconnect) reconnect.hidden = !pendingHandle;
     const birthEl = document.getElementById('settings-birthday-status');
@@ -2582,8 +2677,14 @@
       '<p class="settings-status" id="settings-cloud-status"></p>' +
       '<div class="settings-actions">' +
       '<button type="button" class="btn btn-sm" id="settings-cloud">连接云端同步</button>' +
+      '<button type="button" class="btn btn-sm" id="settings-cloud-push">立即推送到云端</button>' +
+      '<button type="button" class="btn btn-sm" id="settings-cloud-pull">立即从云端拉取</button>' +
       '</div>' +
-      '<p class="settings-hint">日历同时写进你自己的 GitHub 私有仓库，换设备打开自动拉取，接着写。</p>' +
+      '<div class="settings-auto">' +
+      '<label class="settings-toggle"><input type="checkbox" id="settings-auto-push"><span>自动推送到云端</span></label>' +
+      '<label class="settings-toggle"><input type="checkbox" id="settings-auto-pull"><span>自动从云端拉取</span></label>' +
+      '</div>' +
+      '<p class="settings-hint">日历同时写进你自己的 GitHub 私有仓库。自动推送：编辑停止约 8 秒后推送；自动拉取：打开页面 / 切回标签页时拉取。关闭后改为全手动，随时用上面两个按钮同步。开关只保存在本机，不随文件同步。</p>' +
       '</section>' +
       (bridgeReady() ?
         '<section class="settings-section">' +
@@ -2639,6 +2740,33 @@
     }
     overlay.querySelector('#settings-reconnect').addEventListener('click', function () { run(reconnectHandle); });
     overlay.querySelector('#settings-cloud').addEventListener('click', function () { run(openCloudPanel); });
+    overlay.querySelector('#settings-cloud-push').addEventListener('click', function () {
+      if (!CLOUD.cfg) { run(openCloudPanel); return; }
+      run(function () {
+        setNotice('正在推送本地内容到云端…', false);
+        pushCloud(false, true);
+      });
+    });
+    overlay.querySelector('#settings-cloud-pull').addEventListener('click', function () {
+      if (!CLOUD.cfg) { run(openCloudPanel); return; }
+      run(function () { pullCloud(true); });
+    });
+    const autoPushInput = overlay.querySelector('#settings-auto-push');
+    const autoPullInput = overlay.querySelector('#settings-auto-pull');
+    autoPushInput.checked = CLOUD.autoPush;
+    autoPullInput.checked = CLOUD.autoPull;
+    autoPushInput.addEventListener('change', function () {
+      CLOUD.autoPush = autoPushInput.checked;
+      saveCloudAutoPref(CLOUD_AUTO_PUSH_KEY, CLOUD.autoPush);
+      if (CLOUD.autoPush && dirty) scheduleCloudPush();
+      refreshSettingsStatus();
+    });
+    autoPullInput.addEventListener('change', function () {
+      CLOUD.autoPull = autoPullInput.checked;
+      saveCloudAutoPref(CLOUD_AUTO_PULL_KEY, CLOUD.autoPull);
+      if (CLOUD.autoPull && CLOUD.cfg) pullCloud(false);
+      refreshSettingsStatus();
+    });
     overlay.querySelector('#settings-birthday').addEventListener('click', function () {
       run(function () { openBirthdayModal(false); });
     });
@@ -5349,6 +5477,19 @@
     return changed;
   }
 
+  // 触屏判定：pointer:coarse 之外补 maxTouchPoints——安卓 WebView / 部分
+  // 国产浏览器媒体查询不报 coarse，只按它判断会漏掉手机端插图按钮。
+  function isTouchDevice() {
+    return (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+      (navigator.maxTouchPoints || 0) > 0;
+  }
+  // 剪贴板读图能力：需要安全上下文 + Clipboard.read（安卓 Chrome/WebView 有；
+  // iOS Safari 只给读文本授权弹窗，不提供位图，不展示该入口避免必然失败）。
+  function canReadClipboardImages() {
+    return !!(window.isSecureContext && navigator.clipboard &&
+      typeof navigator.clipboard.read === 'function');
+  }
+
   function bindVditorField(host, getValue, setValue, height, placeholder) {
     if (!host) return null;
     const initial = getValue() || '';
@@ -5417,8 +5558,22 @@
       normalizeTaskLists(stripInvisibleNoise(initial)), true));
     const seedAsync = normalizedInitial.indexOf('](data:image/') >= 0;
     let seeding = seedAsync;
+    // 折叠完成与 Vditor 初始化（after）先后不定：先到的等后到的。
+    // 否则 setValue 写进的内容会被初始化渲染覆盖（浮层带图打开成空白）。
+    // editor 必须先 let 声明再赋值：Vditor 的 after 在构造器内同步触发，
+    // 此刻 const 绑定还在暂时性死区，applySeed 引用会抛 ReferenceError
+    // 且被 catch 吞掉——编辑器留空，下一次 flush 把空值写回模型（丢图根因）。
+    let editor = null;
+    let seedFolded = null;
+    function applySeed() {
+      if (!ready || !editor || seedFolded === null) return;
+      try { editor.setValue(seedFolded); } catch (err) { /* 忽略 */ }
+      seedFolded = null;
+      seeding = false;
+      scheduleImageUpgrade();
+    }
     try {
-      const editor = new window.Vditor(host, {
+      editor = new window.Vditor(host, {
         mode: 'ir',
         value: seedAsync ? '' : normalizedInitial,
         height: height,
@@ -5446,14 +5601,14 @@
         after: function () {
           ready = true;
           attachImgObserver();
+          applySeed();
           scheduleImageUpgrade();
         }
       });
       if (seedAsync) {
         folding.foldSource(initial).then(function (folded) {
-          try { editor.setValue(folded); } catch (err) { /* 忽略 */ }
-          seeding = false;
-          scheduleImageUpgrade();
+          seedFolded = folded;
+          applySeed();
         }).catch(function () { seeding = false; });
       }
       /* 粘贴/拖入图片一律在捕获阶段接管：Vditor 原生粘贴会把整段 MB 级
@@ -5474,10 +5629,29 @@
         }
         if (!ready) return;
         const value = currentMarkdown();
-        if (value === null) return;
-        setValue(value);
-        markDirty();
-        scheduleImageUpgrade();
+        if (value !== null) {
+          setValue(value);
+          markDirty();
+          scheduleImageUpgrade();
+          return;
+        }
+        // 取值被跳过（IME 组合期 / 反推异常）：稍后重试提交。否则图片只在
+        // 编辑器 DOM 里，数据模型仍是旧值——打开全屏浮层空白、关闭时旧值
+        // 还会把内嵌编辑器刚插的图刷掉（内容丢失）。
+        let attempts = 0;
+        const retryCommit = function () {
+          attempts += 1;
+          if (!ready) return;
+          const v = currentMarkdown();
+          if (v !== null) {
+            setValue(v);
+            markDirty();
+            scheduleImageUpgrade();
+            return;
+          }
+          if (attempts < 10) setTimeout(retryCommit, 150);
+        };
+        setTimeout(retryCommit, 150);
       }
       async function imageMarkdown(token, containerWidth) {
         const width = await imageNaturalWidth(token.blob);
@@ -5575,6 +5749,107 @@
       host.addEventListener('drop', function (event) {
         interceptImageTransfer(event, event.dataTransfer);
       }, true);
+      // 手机软键盘剪贴板基本只传文本，paste/drop 在触屏上不可靠：
+      // 给触屏设备一个常驻「插入图片」按钮，点开三选一：从相册选择 /
+      // 拍照 / 读取剪贴板图片。相册与拍照走系统选择器，选中后与粘贴
+      // 完全相同的压缩 + 外置入库链路；剪贴板走 Clipboard API（安卓
+      // Chrome/WebView 长按复制图片后系统剪贴板里有位图，软键盘粘贴
+      // 只给文本，这里直接把位图读出来）。桌面不显示。
+      if (isTouchDevice()) {
+        const wrap = host.closest('.md-field') || host.parentElement;
+        if (wrap && !wrap.querySelector('.md-img-btn')) {
+          const picker = document.createElement('input');
+          picker.type = 'file';
+          picker.accept = 'image/*';
+          picker.multiple = true;
+          picker.hidden = true;
+          const camera = document.createElement('input');
+          camera.type = 'file';
+          camera.accept = 'image/*';
+          camera.setAttribute('capture', 'environment');
+          camera.hidden = true;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'md-img-btn';
+          btn.title = '插入图片';
+          btn.setAttribute('aria-label', '插入图片');
+          btn.innerHTML =
+            '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+            '<rect x="3.5" y="5" width="17" height="14" rx="2"/>' +
+            '<circle cx="9" cy="10" r="1.6"/>' +
+            '<path d="M4.5 17.5l4.5-4.5 3.5 3.5 3-3 4 4"/></svg>';
+          const menu = document.createElement('div');
+          menu.className = 'md-img-menu';
+          menu.hidden = true;
+          menu.innerHTML =
+            '<button type="button" data-act="album">从相册选择</button>' +
+            '<button type="button" data-act="camera">拍照</button>' +
+            (canReadClipboardImages() ?
+              '<button type="button" data-act="clipboard">读取剪贴板图片</button>' : '');
+          wrap.appendChild(picker);
+          wrap.appendChild(camera);
+          wrap.appendChild(btn);
+          wrap.appendChild(menu);
+          function closeMenu() {
+            menu.hidden = true;
+            document.removeEventListener('pointerdown', onDocDown, true);
+          }
+          function onDocDown(event) {
+            if (!menu.contains(event.target) && event.target !== btn &&
+                !btn.contains(event.target)) closeMenu();
+          }
+          btn.addEventListener('click', function () {
+            if (!menu.hidden) { closeMenu(); return; }
+            menu.hidden = false;
+            // 触屏/合成点击先派发 pointerdown 再 click：立即挂外部关闭监听
+            // 会把本次点击自己的事件流当成「点了外面」，菜单开了即关。
+            // 下一拍再挂监听，跳过当前事件循环。
+            setTimeout(function () {
+              if (!menu.hidden) document.addEventListener('pointerdown', onDocDown, true);
+            }, 0);
+          });
+          menu.addEventListener('click', function (event) {
+            const act = event.target && event.target.dataset ? event.target.dataset.act : '';
+            if (!act) return;
+            closeMenu();
+            if (act === 'album') picker.click();
+            else if (act === 'camera') camera.click();
+            else if (act === 'clipboard') readClipboardImage();
+          });
+          function onPicked(input) {
+            const files = Array.prototype.filter.call(input.files || [], function (f) {
+              return f && f.type.indexOf('image/') === 0;
+            });
+            input.value = '';
+            if (!files.length) return;
+            handleImagePaste(files, '', '').catch(function () {
+              setNotice('插入图片失败，请重试', true);
+            });
+          }
+          picker.addEventListener('change', function () { onPicked(picker); });
+          camera.addEventListener('change', function () { onPicked(camera); });
+          async function readClipboardImage() {
+            try {
+              const items = await navigator.clipboard.read();
+              const blobs = [];
+              for (let i = 0; i < items.length; i += 1) {
+                const type = items[i].types.find(function (t) {
+                  return t.indexOf('image/') === 0;
+                });
+                if (type) blobs.push(await items[i].getType(type));
+              }
+              if (!blobs.length) {
+                setNotice('剪贴板里没有图片：先在相册或聊天里长按图片选「复制」，再点这里读取', false);
+                return;
+              }
+              await handleImagePaste(blobs, '', '');
+            } catch (err) {
+              // 拒绝授权 / 页面失焦 / iOS 不支持：给出可操作的提示，不静默。
+              setNotice('读取剪贴板失败：请允许粘贴权限，或改用「从相册选择」', true);
+            }
+          }
+        }
+      }
       // 尺寸浮条：鼠标悬停图片即出现（移开稍作停留后收起）；
       // 点击图片仍是全屏放大，触屏没有悬停，关闭灯箱后补出浮条。
       function openEditorSizeBar(img) {
@@ -5649,6 +5924,52 @@
         after.collapse(true);
         sel.removeAllRanges();
         sel.addRange(after);
+        const ir = host.querySelector('.vditor-ir .vditor-reset');
+        if (ir) ir.dispatchEvent(new Event('input', { bubbles: true }));
+      }, true);
+      // 列表标记前回车（光标在列表项内容最前，含复选框左侧）：Vditor 按
+      // 「offset=1 = 内容起点」判定（原设计 offset 1 是标记后空格之后），
+      // trimTaskMarkerSpace 摘掉空格后 offset=0 才是内容起点，原生不识别：
+      // 任务项走「光标处分裂」把空新项插到当前项之后且光标留在原行，普通
+      // 列表插了上方空项但光标同样留在原行，光标在复选框左侧（li 元素
+      // offset=0）时更是只挪光标不换行——用户看到「按 Enter 不换行」，
+      // 续敲字还会并进原项开头。捕获阶段接管：在当前项之前插入同型空项
+      // （Typora 行为），光标移到新项；空项回车退出列表仍走原生链路。
+      // 松散列表（li>p）光标在 p 内文本起点，同样属于「内容最前」：用
+      // 「li 起点到光标之间无实义文本」统一判定，紧凑/松散/加粗等前置
+      // 行内元素都覆盖；新项统一用紧凑形态（与下方松散回车清理同构）。
+      host.addEventListener('keydown', function (event) {
+        if (event.key !== 'Enter' || event.isComposing || event.shiftKey ||
+            event.ctrlKey || event.metaKey || event.altKey) return;
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount || !sel.isCollapsed) return;
+        const range = sel.getRangeAt(0);
+        const node = range.startContainer;
+        const startEl = node.nodeType === 1 ? node : node.parentElement;
+        const li = startEl && startEl.closest ? startEl.closest('li') : null;
+        if (!li || !host.contains(li)) return;
+        const parent = li.parentElement;
+        if (!parent || (parent.tagName !== 'UL' && parent.tagName !== 'OL')) return;
+        // 空项回车 = 退出列表，交给 Vditor 原生链路。
+        if (!li.textContent.replace(/[\s​﻿]/g, '')) return;
+        const before = document.createRange();
+        before.selectNodeContents(li);
+        before.setEnd(node, range.startOffset);
+        if (before.toString().replace(/[\s​﻿]/g, '')) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const task = li.classList.contains('vditor-task');
+        const marker = li.getAttribute('data-marker') ||
+          (parent.tagName === 'OL' ? '1.' : '-');
+        li.insertAdjacentHTML('beforebegin',
+          '<li' + (task ? ' class="vditor-task"' : '') + ' data-marker="' + marker + '">' +
+          (task ? '<input type="checkbox"> ' : '') + '</li>');
+        const fresh = li.previousElementSibling;
+        const caret = document.createRange();
+        caret.selectNodeContents(fresh);
+        caret.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(caret);
         const ir = host.querySelector('.vditor-ir .vditor-reset');
         if (ir) ir.dispatchEvent(new Event('input', { bubbles: true }));
       }, true);
@@ -12009,7 +12330,7 @@
       openCloudPanel();
     } else if (CLOUD.status === 'offline' || CLOUD.status === 'error') {
       CLOUD.status = 'idle';
-      pushCloud();
+      pushCloud(false, true);
     } else {
       openCloudPanel();
     }

@@ -7,7 +7,7 @@
  *   LifeGithubSync.normalize(cfg)            -> config
  *   LifeGithubSync.probe(cfg)                -> {ok, sha, size, exists, private, branch}
  *   LifeGithubSync.pull(cfg)                 -> {ok, text, sha, size}
- *   LifeGithubSync.push(cfg, text, sha)      -> {ok, sha} | {conflict, remote...}
+ *   LifeGithubSync.push(cfg, text, sha, opts) -> {ok, sha} | {conflict, remote...} | {empty}
  *   LifeGithubSync.digest(text)              -> 正文摘要（剔除导出时间戳）
  *   LifeGithubSync.describe(result)          -> 中文错误文案
  *   LifeGithubSync.fetchAsset(cfg, path)     -> {ok, exists, bytes:Uint8Array} 二进制读附件
@@ -154,6 +154,7 @@
         tx.objectStore(STORE).put({
           sha: meta.sha || null,
           digest: String(meta.digest || ''),
+          units: Number(meta.units) || 0,
           at: Date.now()
         }, META_KEY);
         tx.oncomplete = function () { resolve(); };
@@ -180,6 +181,7 @@
       return {
         sha: value.sha || null,
         digest: String(value.digest || ''),
+        units: Number(value.units) || 0,
         at: value.at || 0
       };
     } catch (err) {
@@ -507,9 +509,14 @@
     };
   }
 
-  async function push(input, text, sha) {
+  async function push(input, text, sha, options) {
     var cfg = normalize(input);
     if (!validConfig(cfg)) return { ok: false, error: '请先填写 token 和仓库' };
+    // 空文件防线（最后一道闸）：正文没有任何记录章节（## ）时拒绝推送，
+    // 只有调用方显式 allowEmpty（冲突弹窗里用户确认覆盖）才放行。
+    if (!(options && options.allowEmpty) && !/^## /m.test(String(text || ''))) {
+      return { ok: false, empty: true, error: '正文没有任何记录，已阻止上传空文件' };
+    }
 
     var res = await put(cfg, text, sha || null, true);
     if (res.ok) return res;

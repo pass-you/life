@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.util.Log
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -15,6 +16,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.ValueCallback
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -43,6 +45,12 @@ class MainActivity : AppCompatActivity() {
     /** 已下载待安装的安装包：用户去「安装未知应用」授权后返回，onResume 直接安装，不再重复下载。 */
     private var pendingInstallApk: File? = null
 
+    /** 网页 <input type=file> 的图片选择回调：手机插图按钮 → 系统相册/相机。 */
+    private var imagePickerCallback: ValueCallback<Array<Uri>>? = null
+
+    /** 「拍照」入口的相机输出 Uri（FileProvider）；非 null 表示本次选择走的是相机。 */
+    private var cameraOutputUri: Uri? = null
+
     private val VERSION: String by lazy {
         try {
             packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0.0"
@@ -56,6 +64,7 @@ class MainActivity : AppCompatActivity() {
         const val PICK_OPEN = 1002
         const val PICK_EXPORT = 1003
         const val PICK_ASSETS_TREE = 1004
+        const val PICK_IMAGE = 1005
         const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
         val ASSET_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(png|jpg|jpeg|gif|webp|bmp|svg|avif|ico)$")
         val MUSIC_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)$")
@@ -141,6 +150,61 @@ class MainActivity : AppCompatActivity() {
                     .setOnCancelListener { result?.cancel() }
                     .show()
                 return true
+            }
+
+            // 网页插图按钮走 <input type=file accept="image/*">：不实现该回调时
+            // WebView 里点文件选择完全没反应（手机端无法插图的根因之一）。
+            override fun onShowFileChooser(
+                view: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                imagePickerCallback?.onReceiveValue(null)
+                imagePickerCallback = filePathCallback
+                // 「拍照」入口（input capture）：必须走 ACTION_IMAGE_CAPTURE +
+                // FileProvider 输出；ACTION_GET_CONTENT 会忽略 capture 属性，
+                // 点拍照仍然弹相册。
+                if (fileChooserParams?.isCaptureEnabled == true) {
+                    return try {
+                        val photo = File(cacheDir, "camera-capture.jpg")
+                        val uri = androidx.core.content.FileProvider.getUriForFile(
+                            this@MainActivity, "$packageName.fileprovider", photo)
+                        cameraOutputUri = uri
+                        val capture = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                            putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                        }
+                        @Suppress("DEPRECATION")
+                        packageManager.queryIntentActivities(capture, 0).forEach { info ->
+                            grantUriPermission(info.activityInfo.packageName, uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                        }
+                        startActivityForResult(capture, PICK_IMAGE)
+                        true
+                    } catch (e: Exception) {
+                        Log.w(TAG, "无法打开相机: ${e.message}")
+                        cameraOutputUri = null
+                        imagePickerCallback = null
+                        filePathCallback?.onReceiveValue(null)
+                        false
+                    }
+                }
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "image/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+                return try {
+                    startActivityForResult(Intent.createChooser(intent, "选择图片"), PICK_IMAGE)
+                    true
+                } catch (e: Exception) {
+                    Log.w(TAG, "无法打开图片选择器: ${e.message}")
+                    imagePickerCallback = null
+                    filePathCallback?.onReceiveValue(null)
+                    false
+                }
             }
         }
 
@@ -373,6 +437,31 @@ class MainActivity : AppCompatActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        // 图片选择器与 SAF 桥调用不同通道：多选结果在 clipData，取消也要
+        // 回调 onReceiveValue(null)，否则 WebView 后续不再弹选择器。
+        if (requestCode == PICK_IMAGE) {
+            val callback = imagePickerCallback
+            val camera = cameraOutputUri
+            imagePickerCallback = null
+            cameraOutputUri = null
+            if (callback == null) return
+            val uris = mutableListOf<Uri>()
+            if (resultCode == Activity.RESULT_OK) {
+                if (camera != null) {
+                    // 相机走 EXTRA_OUTPUT：结果 data 为 null，照片在输出文件里。
+                    uris.add(camera)
+                } else if (data != null) {
+                    val clip = data.clipData
+                    if (clip != null) {
+                        for (i in 0 until clip.itemCount) uris.add(clip.getItemAt(i).uri)
+                    } else {
+                        data.data?.let { uris.add(it) }
+                    }
+                }
+            }
+            callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+            return
+        }
         val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
         if (uri == null) {
             // 取消系统文件选择器也要兑现桥调用，否则网页那头的 Promise 永远挂着。

@@ -1006,6 +1006,78 @@ textarea:focus {
   position: relative;
 }
 
+/* 手机插图按钮：悬浮在输入框右下角，仅触屏设备由 app.js 创建。 */
+.md-img-btn {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.md-img-btn svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.md-img-btn:active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 插图来源菜单：相册 / 拍照 / 读剪贴板，浮在插图按钮上方。 */
+.md-img-menu {
+  position: absolute;
+  right: 10px;
+  bottom: 52px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  min-width: 150px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+}
+
+.md-img-menu[hidden] {
+  display: none;
+}
+
+.md-img-menu button {
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.md-img-menu button:active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 /* ---------- 记录入口（年 / 月 / 日计划卡片）：内嵌编辑 + 全屏按钮 ---------- */
 .note-entry {
   display: flex;
@@ -5809,6 +5881,31 @@ body.modal-open {
   gap: 8px;
 }
 
+.settings-auto {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin-top: 10px;
+}
+
+.settings-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.settings-toggle input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 .settings-hint {
   margin: 10px 0 0;
   font-size: 12px;
@@ -6435,6 +6532,47 @@ body.modal-open {
 
 .world-source-btn:hover,
 .world-source-btn.is-on {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.world-tile-alert {
+  position: absolute;
+  left: 50%;
+  bottom: 52px;
+  transform: translateX(-50%);
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 32px);
+  padding: 8px 12px;
+  border: 1px solid rgba(190, 60, 60, 0.35);
+  border-radius: 12px;
+  background: rgba(255, 250, 248, 0.97);
+  box-shadow: 0 4px 16px rgba(20, 20, 30, 0.2);
+  color: #8c2f2f;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.world-tile-alert[hidden] { display: none; }
+
+.world-tile-alert button {
+  flex: none;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid rgba(190, 60, 60, 0.4);
+  border-radius: 8px;
+  background: #fff;
+  color: #8c2f2f;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.world-tile-alert button:hover {
   border-color: var(--accent);
   color: var(--accent-ink);
 }
