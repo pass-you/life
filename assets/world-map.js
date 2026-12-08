@@ -225,7 +225,10 @@
         var n = Math.abs(x + y) % 4;
         return 'https://mt' + n + '.google.com/vt/lyrs=' + (layer === 'sate' ? 's' : 'm') +
           '&hl=zh-CN&x=' + x + '&y=' + y + '&z=' + z;
-      }
+      },
+      // 失败自愈备用主机（同一 Google 瓦片服务，仅域名不同）：主域名被
+      // 网络屏蔽/污染时逐瓦片切换重试。
+      retryUrl: function (url) { return url.replace('://mt', '://mts'); }
     },
     esri: {
       id: 'esri', name: 'Esri 世界图', grid: 'wgs',
@@ -508,8 +511,20 @@
     Object.keys(params).forEach(function (k) {
       parts.push(k + '=' + encodeURIComponent(params[k]));
     });
-    return fetch('https://photon.komoot.io/api/?' + parts.join('&'), { signal: signal })
-      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    var url = 'https://photon.komoot.io/api/?' + parts.join('&');
+    // 公共实例偶发限流（429/503）：退避 800ms 重试一次，兜底链
+    // 串行多请求时尤其需要；其余错误直接抛出走搜索失败提示。
+    function attempt(retry) {
+      return fetch(url, { signal: signal }).then(function (r) {
+        if ((r.status === 429 || r.status === 503) && retry) {
+          return new Promise(function (res) { setTimeout(res, 800); })
+            .then(function () { return attempt(false); });
+        }
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      });
+    }
+    return attempt(true)
       .then(function (j) {
         var out = [];
         (j && j.features || []).forEach(function (f) {
@@ -535,26 +550,138 @@
       });
   }
 
-  function geoSearch(q, signal) {
-    return photonFetch({ q: q, limit: 6 }, signal).then(function (items) {
-      if (items.length || !/^[\u4e00-\u9fff]{5,}$/.test(q)) return items;
-      // 整词为空：按 2 字、3 字前缀试拆城市（北京/石家庄…），命中行政
-      // 区划且有范围时用 bbox 偏置重搜剩余词；拆不出就返回空。
-      function tryPrefix(len) {
-        if (q.length <= len + 1) return Promise.resolve([]);
-        var prefix = q.slice(0, len), rest = q.slice(len);
-        return photonFetch({ q: prefix, limit: 1 }, signal).then(function (hits) {
-          var c = hits[0];
-          if (!c || !c.extent || c.name.indexOf(prefix) !== 0 ||
-              !/^(city|state|county|district)$/.test(c.type)) {
-            return len === 2 ? tryPrefix(3) : [];
-          }
-          var b = c.extent; // [西, 北, 东, 南] → bbox=西,南,东,北
-          return photonFetch({ q: rest, limit: 6, bbox: [b[0], b[3], b[2], b[1]].join(',') }, signal);
+  /* 可选兜底：Photon 全链无结果时走高德地理编码（默认关闭，Key 由
+   * 用户在图源面板自行填写；未开启或未填 Key 时行为与原链完全一致）。
+   * 高德返回 GCJ02 坐标，须换算回 WGS84 再交给各图源统一投影，
+   * 保证切图源后图钉仍落在同一真实地点。 */
+  function amapFetch(q, key, signal) {
+    var url = 'https://restapi.amap.com/v3/geocode/geo?output=json&address=' +
+      encodeURIComponent(q) + '&key=' + encodeURIComponent(key);
+    return fetch(url, { signal: signal }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (j) {
+      if (!j || j.status !== '1' || !Array.isArray(j.geocodes)) return [];
+      function txt(v) { return typeof v === 'string' ? v : ''; } // 空字段可能返回 []
+      var out = [];
+      j.geocodes.forEach(function (g) {
+        var loc = String(g.location || '').split(',');
+        var lng = +loc[0], lat = +loc[1];
+        if (!isFinite(lng) || !isFinite(lat)) return;
+        var w = gcjToWgs(lng, lat);
+        var name = txt(g.formatted_address) || txt(g.district) || txt(g.city) || txt(g.province) || q;
+        var sub = [], seen = {};
+        seen[name] = 1;
+        [g.province, g.city, g.district].forEach(function (v) {
+          v = txt(v);
+          if (!v || seen[v] || v === name) return;
+          seen[v] = 1;
+          sub.push(v);
         });
-      }
-      return tryPrefix(2);
+        var level = txt(g.level);
+        var type = level === '省' ? 'state' : level === '市' ? 'city' :
+          level === '区县' ? 'district' : '';
+        out.push({
+          name: name, sub: sub.slice(0, 3).join(' · '),
+          lng: w[0], lat: w[1], type: type, extent: null
+        });
+      });
+      return out.slice(0, 6);
     });
+  }
+
+  function amapFallback(q, signal) {
+    if (prefGet('life.world.amap', '0') !== '1') return Promise.resolve([]);
+    var key = prefGet('life.world.amapKey', '').trim();
+    if (!key) return Promise.resolve([]);
+    // 高德失败（Key 无效/限流/网络）静默回到「无结果」，不新增报错路径
+    return amapFetch(q, key, signal).catch(function () { return []; });
+  }
+
+  function geoSearch(q, signal) {
+    // 剥「中国」前缀后按行政后缀切段，供下面两类兜底使用
+    var body = q.replace(/^(?:中华人民共和国|中国)/, '');
+    var re = /[一-鿿]{2,7}?(?:省|自治区|自治州|地区|市|县|区|盟|旗)/g;
+    var segs = [], end = 0, m;
+    while ((m = re.exec(body)) !== null && m.index === end) {
+      segs.push(m[0]);
+      end = re.lastIndex;
+    }
+    var last = segs.length ? segs[segs.length - 1] : '';
+    var rest = body.slice(end);
+    var ADMIN = /^(city|state|county|district)$/;
+    function bboxOf(c) { // [西, 北, 东, 南] → bbox=西,南,东,北
+      var b = c.extent;
+      return [b[0], b[3], b[2], b[1]].join(',');
+    }
+    function pickAdmin(r) {
+      for (var i = 0; i < r.length; i += 1) {
+        if (r[i].name === last && ADMIN.test(r[i].type)) return [r[i]];
+      }
+      return null;
+    }
+    // 纯行政链（如「北京市朝阳区」）：整词可能命中以其开头的无关
+    // POI（军训基地），优先用上一级 bbox 偏置解析出行政区本身，
+    // 防同名区抢位（长春朝阳区 vs 北京朝阳区）。
+    function adminLookup() {
+      var bias = segs.length > 1 ? segs[segs.length - 2] : '';
+      function plain() { return photonFetch({ q: last, limit: 6 }, signal).then(pickAdmin); }
+      if (!bias) return plain();
+      return photonFetch({ q: bias, limit: 1 }, signal).then(function (hits) {
+        var c = hits[0];
+        if (!c || !c.extent || c.name !== bias || !ADMIN.test(c.type)) return plain();
+        return photonFetch({ q: last, limit: 6, bbox: bboxOf(c) }, signal).then(function (r) {
+          return pickAdmin(r) || plain();
+        });
+      });
+    }
+    // Photon 全链无结果时再试高德兜底（未配置则原样返回空）
+    return photonChain().then(function (items) {
+      if (items.length) return items;
+      return amapFallback(q, signal);
+    });
+
+    function photonChain() {
+      return photonFetch({ q: q, limit: 6 }, signal).then(function (items) {
+        if (segs.length && !rest) {
+          return adminLookup().then(function (a) { return a || items; });
+        }
+        if (items.length) return items;
+        // 兜底 1：剥行政前缀。Photon 对「中国江西省九江市大洞乡」这类
+        // 长地址整词无召回，但末段「大洞乡」单独可命中。取末级行政
+        // 区的 bbox 偏置搜剩余地点词；偏置无果再撤 bbox。
+        if (last && rest.length >= 2) {
+          return photonFetch({ q: last, limit: 1 }, signal).then(function (hits) {
+            var c = hits[0];
+            // 偏置词必须真是同名行政区划才可信；否则「万科城市花园」这
+            // 类 POI 名会被误拆成「万科城市」+「花园」，返回无关结果。
+            if (!c || !c.extent || c.name !== last || !ADMIN.test(c.type)) return [];
+            return photonFetch({ q: rest, limit: 6, bbox: bboxOf(c) }, signal).then(function (r) {
+              // bbox 只是偏置不是过滤；偏置无果撤掉再试一次
+              return r.length ? r : photonFetch({ q: rest, limit: 6 }, signal);
+            });
+          });
+        }
+        // 兜底 2：无行政后缀的地址按 2 字、3 字前缀试拆城市（北京/
+        // 石家庄…），命中行政区划且有范围时用 bbox 偏置重搜剩余词。
+        function prefixSplit() {
+          if (!/^[一-鿿]{5,}$/.test(q)) return Promise.resolve([]);
+          function tryPrefix(len) {
+            if (q.length <= len + 1) return Promise.resolve([]);
+            var prefix = q.slice(0, len), rest2 = q.slice(len);
+            return photonFetch({ q: prefix, limit: 1 }, signal).then(function (hits) {
+              var c = hits[0];
+              if (!c || !c.extent || c.name.indexOf(prefix) !== 0 || !ADMIN.test(c.type)) {
+                return len === 2 ? tryPrefix(3) : [];
+              }
+              return photonFetch({ q: rest2, limit: 6, bbox: bboxOf(c) }, signal);
+            });
+          }
+          return tryPrefix(2);
+        }
+        return prefixSplit();
+      });
+    }
   }
 
   function geoCached(q) {
@@ -566,6 +693,11 @@
     var keys = Object.keys(geoCache);
     if (keys.length > 40) delete geoCache[keys[0]];
     geoCache[q] = { items: items, at: Date.now() };
+  }
+
+  // 高德配置指纹：开关/Key 变更后作废旧搜索缓存，避免命中未配置时的空结果
+  function amapKeySig() {
+    return prefGet('life.world.amap', '0') + '|' + prefGet('life.world.amapKey', '');
   }
 
   // 按地点行政级别选择落点缩放：POI/门牌 → 街区级，城市 → 全城可见
@@ -715,6 +847,7 @@
       '<button type="button" class="world-home-btn" data-home aria-label="回到世界视图" title="回到世界视图">⌂</button>' +
       '<div class="world-scale"><span class="world-scale-bar"></span><span class="world-scale-text"></span></div>' +
       '<div class="world-copy"></div>' +
+      '<div class="world-tile-alert" hidden><span></span><button type="button" data-tile-retry>重试</button></div>' +
       '</div>' +
       '<aside class="world-country" hidden></aside>' +
       '</div>';
@@ -734,6 +867,9 @@
     var layerBtns = overlay.querySelectorAll('[data-layer]');
     var searchInput = overlay.querySelector('.world-search-input');
     var searchList = overlay.querySelector('.world-search-list');
+    var tileAlert = overlay.querySelector('.world-tile-alert');
+    var tileAlertText = tileAlert.querySelector('span');
+    var tileWatchTimer = null;
 
     var countries = root.WorldData.map(function (c) {
       var p = source.fromWgs(c.lng, c.lat);
@@ -818,7 +954,8 @@
         img.draggable = false;
         img.decoding = 'async';
         img.crossOrigin = 'anonymous'; // 空白检测要读像素，各源均带 CORS 头
-        entry = { img: img, used: 0, level: level, failed: false, blank: false, done: false, cur: false };
+        entry = { img: img, used: 0, level: level, failed: false, blank: false, done: false, cur: false,
+                  tries: 0, url: url, retryTimer: null };
         img.addEventListener('load', function () {
           entry.done = true;
           if (isBlankTile(img)) {
@@ -827,6 +964,9 @@
             img.style.display = 'none';
           } else {
             img.classList.add('is-ready');
+            // 重试成功的瓦片可能仍带着失败时的 display:none，且视野静止
+            // 不再有渲染帧恢复它：加载成功即自行显形。
+            if (entry.cur) img.style.display = '';
           }
           maybeDropUnderlay();
         });
@@ -835,6 +975,7 @@
           entry.failed = true;
           img.style.display = 'none';
           maybeDropUnderlay();
+          retryTile(entry); // 失败自愈：换主机/延迟重试，网络恢复后自动补图
         });
         tileCache.set(key, entry);
         img.src = url;
@@ -857,6 +998,48 @@
       }
       el.style.zIndex = zIndex;
       return entry;
+    }
+
+    /* ----- 瓦片失败自愈 -----
+     * 某图源整体加载失败（如 Google 被网络屏蔽）时不再静默留白：
+     * 当前视野失败占比过半即弹提示条，可一键重试或切图源；
+     * 失败瓦片按 3s/8s 退避重试，第 2 次起换备用主机（若该源有）。 */
+    function retryTile(entry) {
+      if (closed || entry.tries >= 2) return;
+      var delay = entry.tries === 0 ? 3000 : 8000;
+      entry.tries += 1;
+      clearTimeout(entry.retryTimer);
+      entry.retryTimer = setTimeout(function () {
+        if (closed || !entry.cur || !entry.failed) return; // 已离开视野或已成功
+        entry.done = false;
+        entry.failed = false;
+        var url = entry.url;
+        if (entry.tries >= 2 && source.retryUrl) url = source.retryUrl(url);
+        entry.img.src = bustUrl(url);
+        scheduleTileWatch(); // 重试结束后重新评估失败占比，恢复即收起提示条
+      }, delay);
+    }
+
+    function clearTileRetry(entry) {
+      if (entry.retryTimer) { clearTimeout(entry.retryTimer); entry.retryTimer = null; }
+    }
+
+    // 视野静止后检查当前级瓦片失败占比；全部源都失败才提示网络问题。
+    function scheduleTileWatch() {
+      clearTimeout(tileWatchTimer);
+      tileWatchTimer = setTimeout(function () {
+        if (closed) return;
+        var cur = 0, failed = 0;
+        tileCache.forEach(function (e) {
+          if (e.cur) { cur += 1; if (e.failed) failed += 1; }
+        });
+        if (cur >= 4 && failed > cur / 2) {
+          tileAlertText.textContent = '「' + source.name + '」瓦片加载失败（' + failed + '/' + cur + '），可能被当前网络屏蔽';
+          tileAlert.hidden = false;
+        } else {
+          tileAlert.hidden = true;
+        }
+      }, 1500);
     }
 
     function pruneTiles(keep) {
@@ -918,6 +1101,7 @@
           }
           underlay.push(e);
         } else {
+          clearTileRetry(e);
           e.img.removeAttribute('src'); // 中止在途下载：旧网格瓦片已不需要，不占带宽
           e.img.remove();
         }
@@ -926,6 +1110,7 @@
       underlayDeadline = performance.now() + 4000;
       tileRangeKey = '';
       paneZi = null;
+      tileAlert.hidden = true;
     }
 
     var paneZi = null;
@@ -1018,6 +1203,7 @@
           return;
         }
         if (!entry.img.complete) {
+          clearTileRetry(entry);
           entry.img.src = '';
           entry.img.remove();
           tileCache.delete(key);
@@ -1027,6 +1213,7 @@
       });
       pruneTiles(keep);
       maybeDropUnderlay();
+      scheduleTileWatch();
     }
 
     /* ----- 国家标签层 ----- */
@@ -1436,7 +1623,15 @@
             '<strong>' + esc(s.name) + (id === sourceId ? ' ✓' : '') + '</strong>' +
             '<span>' + esc(s.brief) + '</span><em>' + esc(s.fresh) + '</em></button>';
         }).join('') +
-        '<button type="button" class="world-source-refresh" data-refresh>强制刷新地图（绕过缓存取最新）</button>';
+        '<button type="button" class="world-source-refresh" data-refresh>强制刷新地图（绕过缓存取最新）</button>' +
+        '<div class="world-amap-box">' +
+        '<label class="world-amap-toggle"><input type="checkbox" data-amap-on' +
+        (prefGet('life.world.amap', '0') === '1' ? ' checked' : '') +
+        '>Photon 无结果时用高德地理编码</label>' +
+        '<input type="password" class="world-amap-key" data-amap-key placeholder="高德 Web 服务 Key（自行申请填写）" aria-label="高德 Web 服务 Key" autocomplete="off" value="' +
+        esc(prefGet('life.world.amapKey', '')) + '">' +
+        '<p class="world-amap-note">默认关闭；未开启或未填 Key 时仍走 Photon 兜底，不影响现有搜索。</p>' +
+        '</div>';
     }
 
     function closeSourcePanel() {
@@ -1497,6 +1692,23 @@
       if (open) renderSourcePanel();
     });
 
+    var amapSig = amapKeySig();
+    function amapChanged() {
+      if (amapKeySig() === amapSig) return;
+      amapSig = amapKeySig();
+      geoCache = {}; // 配置变更后旧结果（含空结果）作废，重输即按新配置搜索
+    }
+    sourcePanel.addEventListener('change', function (ev) {
+      if (!ev.target.matches('[data-amap-on]')) return;
+      prefSet('life.world.amap', ev.target.checked ? '1' : '0');
+      amapChanged();
+    });
+    sourcePanel.addEventListener('input', function (ev) {
+      if (!ev.target.matches('[data-amap-key]')) return;
+      prefSet('life.world.amapKey', ev.target.value.trim());
+      amapChanged();
+    });
+
     sourcePanel.addEventListener('click', function (ev) {
       var item = ev.target.closest('[data-source]');
       if (item) { applySource(item.dataset.source); closeSourcePanel(); return; }
@@ -1505,7 +1717,15 @@
         stashUnderlay();
         closeSourcePanel();
         requestRender();
+        tileAlert.hidden = true;
       }
+    });
+
+    tileAlert.querySelector('[data-tile-retry]').addEventListener('click', function () {
+      tileAlert.hidden = true;
+      cacheBust = Date.now();
+      stashUnderlay(); // 失败瓦片全部作废重取，成功瓦片垫底不闪白
+      requestRender();
     });
 
     syncLayerBtns();
@@ -1923,6 +2143,7 @@
       clearTimeout(geoTimer);
       if (geoAbort) geoAbort.abort();
       if (idAbort) idAbort.abort();
+      clearTimeout(tileWatchTimer);
       dropUnderlay();
       window.removeEventListener('hashchange', close);
       document.removeEventListener('keydown', onKey);
@@ -1930,7 +2151,7 @@
       resizeObserver.disconnect();
       overlay.remove();
       document.body.classList.remove('modal-open');
-      tileCache.forEach(function (e) { e.img.removeAttribute('src'); }); // 中止在途瓦片下载，关闭后不占带宽
+      tileCache.forEach(function (e) { clearTileRetry(e); e.img.removeAttribute('src'); }); // 中止在途瓦片下载，关闭后不占带宽
       tileCache.clear();
       session = null;
     }

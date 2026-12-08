@@ -6656,6 +6656,45 @@ body.modal-open {
   color: var(--accent-ink);
 }
 
+.world-amap-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(60, 60, 67, 0.12);
+}
+
+.world-amap-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px;
+  color: #3a3a40;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.world-amap-key {
+  width: 100%;
+  margin-top: 8px;
+  padding: 7px 10px;
+  border: 1px solid rgba(60, 60, 67, 0.18);
+  border-radius: 10px;
+  background: none;
+  font: inherit;
+  font-size: 12px;
+}
+
+.world-amap-key:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.world-amap-note {
+  margin: 6px 4px 0;
+  color: #8a8a92;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
 .world-home-btn {
   position: absolute;
   top: 14px;
