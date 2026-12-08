@@ -141,10 +141,11 @@ class Handler(BaseHTTPRequestHandler):
         if not head_only:
             self.wfile.write(body)
 
-    def send_json(self, status: int, payload: object, head_only: bool = False) -> None:
+    def send_json(self, status: int, payload: object, head_only: bool = False,
+                  extra: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_bytes(status, body, "application/json; charset=utf-8", "no-store",
-                        head_only, compress=True)
+                        head_only, compress=True, extra=extra)
 
     # ---------- 路由 ----------
 
@@ -230,13 +231,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self.lan_only and remote in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
             origin = (self.headers.get("Origin") or "").strip()
             if origin and not LOCAL_ORIGIN.match(origin):
-                self.send_json(403, {"error": "只允许本机页面访问音乐库"}, head_only)
+                self.send_json(403, {"error": "只允许本机页面访问音乐库"}, head_only, extra=self.music_cors())
                 return False
             return True
         key = (self.headers.get("X-Music-Key") or "").strip()
         if key and secrets.compare_digest(key, music_key()):
             return True
-        self.send_json(403, {"error": "配对码不正确或缺失"}, head_only)
+        self.send_json(403, {"error": "配对码不正确或缺失"}, head_only, extra=self.music_cors())
         return False
 
     def music_target(self) -> tuple[Path | None, str]:
@@ -257,7 +258,7 @@ class Handler(BaseHTTPRequestHandler):
             if local:
                 origin = (self.headers.get("Origin") or "").strip()
                 if origin and not LOCAL_ORIGIN.match(origin):
-                    self.send_json(403, {"error": "只允许本机页面读取配对信息"}, head_only)
+                    self.send_json(403, {"error": "只允许本机页面读取配对信息"}, head_only, extra=self.music_cors())
                     return
             payload = {"ok": True, "serve": True}
             if local:
@@ -271,7 +272,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             folder, error = self.music_target()
             if error:
-                self.send_json(400, {"error": error}, head_only)
+                self.send_json(400, {"error": error}, head_only, extra=self.music_cors())
                 return
             files = []
             if folder.is_dir():
@@ -287,7 +288,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             target, error = self.music_target()
             if error or target is None or not target.name:
-                self.send_json(400, {"error": error or "缺少文件名"}, head_only)
+                self.send_json(400, {"error": error or "缺少文件名"}, head_only, extra=self.music_cors())
                 return
             self.serve_music_file(target, head_only)
             return
@@ -295,18 +296,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def serve_music_file(self, target: Path, head_only: bool) -> None:
         """流式读音频：支持 Range（拖动进度条秒响应），内容哈希命名可长缓存。"""
+        cors = self.music_cors()
         mime = MUSIC_MIME.get(target.suffix.lower())
         if not mime:
-            self.send_json(400, {"error": "不支持的文件类型"}, head_only)
+            self.send_json(400, {"error": "不支持的文件类型"}, head_only, extra=cors)
             return
         try:
             size = target.stat().st_size
             if not target.is_file():
                 raise OSError("missing")
         except OSError:
-            self.send_json(404, {"error": "找不到音频文件"}, head_only)
+            self.send_json(404, {"error": "找不到音频文件"}, head_only, extra=cors)
             return
-        cors = self.music_cors()
         range_header = (self.headers.get("Range") or "").strip()
         start, end = 0, size - 1
         status = 200

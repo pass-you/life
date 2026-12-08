@@ -175,6 +175,7 @@ class MusicLanHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         if cors:
             self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") or "*")
+            self.send_header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length")
         self.end_headers()
         self.wfile.write(body)
 
@@ -209,7 +210,7 @@ class MusicLanHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         if path not in ("/api/music/list", "/api/music/file", "/api/music/info"):
-            self._json(404, {"error": "not found"})
+            self._json(404, {"error": "not found"}, cors=True)
             return
         if path == "/api/music/info":
             self._json(200, {"ok": True, "serve": True}, cors=True)
