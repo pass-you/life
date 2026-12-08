@@ -6255,6 +6255,89 @@ body.modal-open {
   font-style: normal;
 }
 
+.world-search-item svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  fill: var(--accent);
+}
+
+.world-search-place span {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.world-search-place em {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.world-search-status {
+  margin: 0;
+  padding: 9px 12px;
+  color: #8a8a92;
+  font-size: 12px;
+  border-top: 1px solid rgba(60, 60, 67, 0.08);
+}
+
+.world-search-status:first-child {
+  border-top: 0;
+}
+
+/* 搜索选中的地点标记：图钉 + 名称气泡，钉尖对准坐标 */
+.world-place {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px 4px 6px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 2px 10px rgba(20, 20, 30, 0.24);
+  color: #26262b;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  max-width: 260px;
+  pointer-events: none;
+  z-index: 40;
+}
+
+.world-place::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: -5px;
+  width: 8px;
+  height: 8px;
+  transform: translateX(-50%) rotate(45deg);
+  background: rgba(255, 255, 255, 0.96);
+  border-right: 1px solid var(--accent);
+  border-bottom: 1px solid var(--accent);
+}
+
+.world-place svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: var(--accent);
+}
+
+.world-place span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* 右下控件组：± 缩放、地图/卫星双态、图源面板 */
 .world-tools {
   position: absolute;
@@ -6437,22 +6520,19 @@ body.modal-open {
 
 .world-home-btn {
   position: absolute;
+  top: 14px;
   right: 14px;
+  width: 36px;
+  height: 36px;
   border: 1px solid rgba(60, 60, 67, 0.18);
+  border-radius: 50%;
   background: rgba(255, 255, 255, 0.96);
   box-shadow: 0 2px 8px rgba(20, 20, 30, 0.18);
   color: #3a3a40;
-  cursor: pointer;
-  z-index: 30;
-}
-
-.world-home-btn {
-  top: 62px;
-  width: 36px;
-  height: 36px;
-  border-radius: 50%;
   font-size: 16px;
   line-height: 1;
+  cursor: pointer;
+  z-index: 30;
 }
 
 .world-home-btn:hover {

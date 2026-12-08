@@ -490,6 +490,95 @@
     return dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0') + '-' + String(dt.getDate()).padStart(2, '0');
   }
 
+  /* ---------- 地址搜索（Photon / OpenStreetMap 地理编码） ----------
+   * 免 Key、CORS 全开（Access-Control-Allow-Origin: *），GitHub Pages /
+   * 本机 / file:// 均可直连，国内外实测 ~1s。百度/高德/腾讯的网页搜索
+   * 接口有反爬或授权墙，Nominatim / Esri 地理编码国内网络不可达。
+   * 中文「城市+地点」整词召回为空时，拆出城市前缀取其行政范围做
+   * bbox 偏置再搜剩余词（如「北京小米汽车工厂」→ 北京 bbox + 小米汽车工厂）。 */
+
+  var geoCache = {};                 // query → { items, at }
+  var GEO_TTL = 10 * 60 * 1000;
+
+  function photonFetch(params, signal) {
+    // lang=default 返回本地语言名（中文地区为中文）；缺省会按请求方语言
+    // 返回英文名（如 Beijing），导致城市前缀匹配失败。
+    params.lang = 'default';
+    var parts = [];
+    Object.keys(params).forEach(function (k) {
+      parts.push(k + '=' + encodeURIComponent(params[k]));
+    });
+    return fetch('https://photon.komoot.io/api/?' + parts.join('&'), { signal: signal })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (j) {
+        var out = [];
+        (j && j.features || []).forEach(function (f) {
+          var p = f.properties || {};
+          var g = f.geometry && f.geometry.coordinates;
+          if (!g || !isFinite(g[0]) || !isFinite(g[1])) return;
+          var name = p.name || p.street || p.city || p.state || p.country || '';
+          if (!name) return;
+          var sub = [], seen = {};
+          seen[name] = 1;
+          [p.state, p.city, p.district, p.street, p.country].forEach(function (v) {
+            if (!v || seen[v] || v === name) return;
+            seen[v] = 1;
+            sub.push(v);
+          });
+          out.push({
+            name: name, sub: sub.slice(0, 3).join(' · '),
+            lng: g[0], lat: g[1],
+            type: p.type || '', extent: p.extent || null
+          });
+        });
+        return out;
+      });
+  }
+
+  function geoSearch(q, signal) {
+    return photonFetch({ q: q, limit: 6 }, signal).then(function (items) {
+      if (items.length || !/^[\u4e00-\u9fff]{5,}$/.test(q)) return items;
+      // 整词为空：按 2 字、3 字前缀试拆城市（北京/石家庄…），命中行政
+      // 区划且有范围时用 bbox 偏置重搜剩余词；拆不出就返回空。
+      function tryPrefix(len) {
+        if (q.length <= len + 1) return Promise.resolve([]);
+        var prefix = q.slice(0, len), rest = q.slice(len);
+        return photonFetch({ q: prefix, limit: 1 }, signal).then(function (hits) {
+          var c = hits[0];
+          if (!c || !c.extent || c.name.indexOf(prefix) !== 0 ||
+              !/^(city|state|county|district)$/.test(c.type)) {
+            return len === 2 ? tryPrefix(3) : [];
+          }
+          var b = c.extent; // [西, 北, 东, 南] → bbox=西,南,东,北
+          return photonFetch({ q: rest, limit: 6, bbox: [b[0], b[3], b[2], b[1]].join(',') }, signal);
+        });
+      }
+      return tryPrefix(2);
+    });
+  }
+
+  function geoCached(q) {
+    var c = geoCache[q];
+    return c && Date.now() - c.at < GEO_TTL ? c.items : null;
+  }
+
+  function geoStore(q, items) {
+    var keys = Object.keys(geoCache);
+    if (keys.length > 40) delete geoCache[keys[0]];
+    geoCache[q] = { items: items, at: Date.now() };
+  }
+
+  // 按地点行政级别选择落点缩放：POI/门牌 → 街区级，城市 → 全城可见
+  function placeZoom(item) {
+    if (item.type === 'country') return 5;
+    if (item.type === 'state') return 8;
+    if (item.type === 'city' || item.type === 'county') return 11;
+    if (item.type === 'district') return 13;
+    return 17;
+  }
+
+  var PLACE_PIN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a7 7 0 0 0-7 7c0 5.25 7 13 7 13s7-7.75 7-13a7 7 0 0 0-7-7zm0 9.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5z"/></svg>';
+
   /* ---------- 地图 ---------- */
 
   var session = null; // 当前打开的地图实例（单例）
@@ -524,7 +613,7 @@
       '<div class="world-topbar">' +
       '<button type="button" class="world-close" aria-label="关闭世界地图">×</button>' +
       '<div class="world-search">' +
-      '<input type="search" class="world-search-input" placeholder="搜索国家 / 地区…" aria-label="搜索国家或地区" autocomplete="off">' +
+      '<input type="search" class="world-search-input" placeholder="搜索国家 / 地点 / 地址…" aria-label="搜索国家、地点或地址" autocomplete="off">' +
       '<div class="world-search-list" hidden></div>' +
       '</div></div>' +
       '<div class="world-tools">' +
@@ -592,6 +681,12 @@
     var openCode = null;      // 当前打开详情的国家代码；再点同一国旗即关闭
     var flagTapHandled = false; // pointerup 已处理点按时抑制随后的 click，避免双触发
     var closed = false;
+    var placeMark = null;   // {lng,lat,name,sub,mx,my} 搜索选中的地点标记
+    var placeEl = null;
+    var geoAbort = null;    // 地址搜索请求（输入防抖后发起，新输入即中止旧请求）
+    var geoTimer = 0;
+    var geoItems = [];      // 当前下拉中的地址结果
+    var geoState = '';      // '' | 'loading' | 'empty' | 'error'
 
     function maxZ() { return source.maxZ(layer); }
     function scaleOf(z) { return source.scaleOf(z); }
@@ -908,6 +1003,40 @@
         el.style.zIndex = 10 + (3 - d.tier);
       }
       for (var k = used; k < labelPool.length; k += 1) labelPool[k].style.display = 'none';
+      renderPlace(s);
+    }
+
+    /* ----- 搜索地点标记 ----- */
+
+    function renderPlace(s) {
+      if (!placeMark) { if (placeEl) placeEl.style.display = 'none'; return; }
+      if (!placeEl) {
+        placeEl = document.createElement('div');
+        placeEl.className = 'world-place';
+        labelsEl.appendChild(placeEl);
+      }
+      if (placeEl.dataset.name !== placeMark.name) {
+        placeEl.dataset.name = placeMark.name;
+        placeEl.innerHTML = PLACE_PIN + '<span>' + esc(placeMark.name) + '</span>';
+        placeEl.title = placeMark.sub ? placeMark.name + ' · ' + placeMark.sub : placeMark.name;
+      }
+      var sx = (placeMark.mx - view.cx) * s + W / 2;
+      var sy = H / 2 - (placeMark.my - view.cy) * s;
+      if (sx < -140 || sx > W + 140 || sy < -60 || sy > H + 60) { placeEl.style.display = 'none'; return; }
+      placeEl.style.display = '';
+      placeEl.style.transform = 'translate(' + sx + 'px,' + sy + 'px) translate(-50%,-100%)';
+    }
+
+    function selectPlace(it) {
+      closeCountry();
+      var p = source.fromWgs(it.lng, it.lat);
+      placeMark = { lng: it.lng, lat: it.lat, name: it.name, sub: it.sub, mx: p.x, my: p.y };
+      flyTo(p.x, p.y, placeZoom(it), 0, -40);
+    }
+
+    function clearPlace() {
+      placeMark = null;
+      if (placeEl) placeEl.style.display = 'none';
     }
 
     /* ----- 比例尺与级别 ----- */
@@ -1123,6 +1252,7 @@
     });
     overlay.querySelector('[data-home]').addEventListener('click', function () {
       closeCountry();
+      clearPlace();
       flyTo(home.x, home.y, MIN_Z, 0);
     });
 
@@ -1234,6 +1364,10 @@
         var p = source.fromWgs(c.data.lng, c.data.lat);
         c.mx = p.x; c.my = p.y;
       });
+      if (placeMark) {
+        var pm = source.fromWgs(placeMark.lng, placeMark.lat);
+        placeMark.mx = pm.x; placeMark.my = pm.y;
+      }
       home = source.fromWgs(12, 28);
       var p = source.fromWgs(ll[0], ll[1]);
       view.cx = p.x; view.cy = p.y;
@@ -1318,21 +1452,84 @@
     }
 
     function renderSearch() {
-      var matches = searchMatches(searchInput.value);
-      if (!matches.length) { searchList.hidden = true; searchList.innerHTML = ''; return; }
-      searchList.innerHTML = matches.map(function (c) {
+      var q = searchInput.value.trim();
+      var matches = searchMatches(q);
+      var html = matches.map(function (c) {
         return '<button type="button" class="world-search-item" data-code="' + c.data.code + '">' +
           '<img src="assets/vendor/flags/' + c.data.code.toLowerCase() + '-40.png" alt="">' +
           '<span>' + esc(c.data.name) + '</span><em>' + esc(c.data.en) + '</em></button>';
       }).join('');
+      if (q.length >= 2) {
+        if (geoState === 'loading') html += '<p class="world-search-status">正在搜索地点…</p>';
+        else if (geoState === 'error') html += '<p class="world-search-status">地点搜索失败：请检查网络后重新输入</p>';
+        else if (geoItems.length) {
+          html += geoItems.map(function (it, i) {
+            return '<button type="button" class="world-search-item world-search-place" data-place="' + i + '">' +
+              PLACE_PIN + '<span>' + esc(it.name) + '</span><em>' + esc(it.sub) + '</em></button>';
+          }).join('');
+        } else if (!matches.length && geoState === 'empty') {
+          html += '<p class="world-search-status">没有找到相关国家或地点</p>';
+        }
+      }
+      if (!html) { searchList.hidden = true; searchList.innerHTML = ''; return; }
+      searchList.innerHTML = html;
       searchList.hidden = false;
     }
 
-    searchInput.addEventListener('input', renderSearch);
+    function runGeoSearch() {
+      var q = searchInput.value.trim();
+      if (q.length < 2) return;
+      var ctl = new AbortController();
+      geoAbort = ctl;
+      geoState = 'loading';
+      renderSearch();
+      var timer = setTimeout(function () { ctl.abort(); }, 10000);
+      geoSearch(q, ctl.signal).then(function (items) {
+        clearTimeout(timer);
+        if (closed || ctl !== geoAbort) return;
+        geoStore(q, items);
+        geoItems = items;
+        geoState = items.length ? '' : 'empty';
+        renderSearch();
+      }, function () {
+        clearTimeout(timer);
+        if (closed || ctl !== geoAbort) return;
+        geoItems = [];
+        geoState = 'error';
+        renderSearch();
+      });
+    }
+
+    searchInput.addEventListener('input', function () {
+      geoItems = [];
+      geoState = '';
+      renderSearch();
+      clearTimeout(geoTimer);
+      if (geoAbort) { geoAbort.abort(); geoAbort = null; }
+      var q = searchInput.value.trim();
+      if (q.length < 2) return;
+      var cached = geoCached(q);
+      if (cached) {
+        geoItems = cached;
+        geoState = cached.length ? '' : 'empty';
+        renderSearch();
+        return;
+      }
+      geoTimer = setTimeout(runGeoSearch, 350);
+    });
+
+    function pickSearchItem(item) {
+      if (item.dataset.code) openCountry(item.dataset.code);
+      else if (item.dataset.place != null && geoItems[+item.dataset.place]) selectPlace(geoItems[+item.dataset.place]);
+      else return;
+      searchList.hidden = true;
+      searchInput.blur();
+    }
+
     searchInput.addEventListener('keydown', function (ev) {
       if (ev.key === 'Enter') {
         var first = searchList.querySelector('.world-search-item');
-        if (first) { openCountry(first.dataset.code); searchList.hidden = true; searchInput.blur(); }
+        if (first) pickSearchItem(first);
       } else if (ev.key === 'Escape') {
         searchList.hidden = true;
         searchInput.blur();
@@ -1341,9 +1538,7 @@
     });
     searchList.addEventListener('click', function (ev) {
       var item = ev.target.closest('.world-search-item');
-      if (!item) return;
-      openCountry(item.dataset.code);
-      searchList.hidden = true;
+      if (item) pickSearchItem(item);
     });
     document.addEventListener('pointerdown', function (ev) {
       if (!overlay.contains(ev.target) || !ev.target.closest('.world-search')) searchList.hidden = true;
@@ -1632,6 +1827,8 @@
       closed = true;
       stopAnims();
       clearTimeout(idTimer);
+      clearTimeout(geoTimer);
+      if (geoAbort) geoAbort.abort();
       if (idAbort) idAbort.abort();
       dropUnderlay();
       window.removeEventListener('hashchange', close);
