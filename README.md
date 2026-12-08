@@ -211,7 +211,7 @@ assets/music-player.js 本地音乐 UI：Spotify 式播放页、迷你播放条�
 assets/film-identity.js 同一部片的认定、合并与唯一化（页面与测试共用）
 assets/film-record.js  收藏的 MD 行解析 / 生成（导入导出与测试共用）
 assets/favicon.svg     站点图标
-assets/vendor/         Vditor（IR 编辑器）、marked（回顾解析）与 DOMPurify（安全过滤）
+assets/vendor/         Vditor（IR 编辑器）、marked（回顾解析）与 DOMPurify（安全过滤）；KaTeX 字体只保留 woff2（三端内核均支持，ttf/woff 冗余已裁剪）
 ```
 
 ## 部署
