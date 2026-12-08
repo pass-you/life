@@ -3415,6 +3415,91 @@
     return lines.join('\n');
   }
 
+  /* ---- 不可见字符清理 ----
+   * 飞书/网页复制粘贴常混入水印级不可见字符（U+2060 词连接符、U+FEFF BOM、
+   * U+202A–202E 双向控制符）：它们不显示却随 md 落盘，还会让链接/任务正则
+   * 失配。只剥这三类；U+200B 是软换行护尾与光标辅助、U+200C/200D 是 emoji
+   * 组合序列（👨‍👩‍👧）的必需字符，绝不能动。DOM spin 输入不调用本函数。 */
+  function stripInvisibleNoise(text) {
+    return String(text || '').replace(/[⁠﻿‪-‮]/g, '');
+  }
+
+  /* ---- setext 标题陷阱治理 ----
+   * GFM 把「文字行 + 下一行纯 -/= 横线」解析成 setext 标题：任务行下敲一行
+   * 分隔横线，整项被吞成 h2、[x] 变字面文本（用户截图的「乱码」根因），
+   * 编辑器往返还会把结构写坏。两层治理：
+   * - 导入/渲染（convertHeadings=true）：列表项内容行、缩进横线、多行段落
+   *   后的横线一律转义成字面文本（\-）；干净的单行段落 setext 是合法标题，
+   *   转成本应用统一的 ATX 形态（# / ##），语义不变。
+   * - 导出（convertHeadings=false）：全部转义。导入已把合法 setext 转成
+   *   ATX，导出再出现的「文字+横线」只能是软换行敲横线的产物，保留字面。
+   * 围栏代码块与缩进代码块内不动；转义形态（\-）幂等，重复规范化稳定。 */
+  function normalizeSetextLines(source, convertHeadings) {
+    const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
+    const out = [];
+    let fenceChar = '';
+    const indentOf = function (l) {
+      return (l.match(/^[ \t]*/)[0] || '').replace(/\t/g, '    ').length;
+    };
+    const isListItem = function (l) { return /^\s*(?:[-*+]|\d+[.)])(?:\s|$)/.test(l); };
+    const isHr = function (l) { return /^\s{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(l); };
+    const isAtx = function (l) { return /^\s{0,3}#{1,6}(?:\s|$)/.test(l); };
+    const isBlockEdge = function (l) {
+      return /^\s*[>|]/.test(l) || /^\s*(?:`{3,}|~{3,})/.test(l);
+    };
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+      if (fenceMatch) {
+        const ch = fenceMatch[1].charAt(0);
+        if (!fenceChar) fenceChar = ch;
+        else if (ch === fenceChar) fenceChar = '';
+        out.push(line);
+        continue;
+      }
+      if (fenceChar) { out.push(line); continue; }
+      const u = /^([ \t]*)(-+|=+)[ \t]*$/.exec(line);
+      const prev = out.length ? out[out.length - 1] : '';
+      if (!u || !prev.trim()) { out.push(line); continue; }
+      const indent = indentOf(line);
+      if (indent >= 4) {
+        // 4+ 缩进默认是缩进代码块；仅当上一行是列表项且横线落在其内容
+        // 续行范围（内容缩进 +3 以内）时才按列表内 setext 陷阱处理。
+        const pm = /^([ \t]*)([-*+]|\d+[.)])([ \t]+)/.exec(prev);
+        const contentIndent = pm ? indentOf(prev) + (pm[2] + pm[3]).replace(/\t/g, '    ').length : -1;
+        if (contentIndent < 0 || indent >= contentIndent + 4) { out.push(line); continue; }
+      }
+      if (isHr(prev) || isAtx(prev) || isBlockEdge(prev)) { out.push(line); continue; }
+      const escapeLine = function () {
+        out.push(u[1] + '\\' + line.slice(u[1].length));
+      };
+      if (!convertHeadings || isListItem(prev) || indent >= 1 || indentOf(prev) !== 0) {
+        escapeLine();
+        continue;
+      }
+      // 导入态：0 缩进纯段落 + 0 缩进横线 = 合法 setext，转 ATX。
+      // 向上收集同段落文本行（软换行按空格连接，渲染语义一致）；
+      // 段落前若是列表项/缩进续行（lazy continuation），仍按陷阱转义。
+      let start = out.length - 1;
+      while (start > 0) {
+        const p = out[start - 1];
+        if (!p.trim() || isListItem(p) || isHr(p) || isAtx(p) || isBlockEdge(p) || indentOf(p) !== 0) break;
+        start -= 1;
+      }
+      const before = start > 0 ? out[start - 1] : '';
+      if (before.trim() && (isListItem(before) || indentOf(before) >= 1)) {
+        escapeLine();
+        continue;
+      }
+      const para = out.slice(start).join(' ').trim();
+      out.splice(start, out.length - start, (u[2].charAt(0) === '=' ? '# ' : '## ') + para);
+    }
+    return out.join('\n');
+  }
+  function escapeSetextUnderlines(source) {
+    return normalizeSetextLines(source, false);
+  }
+
   /* 定义列表（Markdown 扩展语法）：`术语` + `: 定义` 行渲染成 <dl>。
    * 只在渲染层转换，编辑器与 md 文件保持源码原文，往返无损。 */
   function normalizeDefLists(source) {
@@ -3643,6 +3728,54 @@
     return parts.join('');
   }
 
+  /* 软换行后敲横线/等号行（li 与 p 内文本 `\n---`）：Lute spin 的 HTML→md→解析
+   * 往返会把它认成 setext 下划线，整段文字被吞成标题（输入期「乱码」根因）。
+   * 与 protectTextRun 同机制：横线前顶 PUA 哨兵挡住块级解析，输出侧 stripPua
+   * 摘掉，用户看到的始终是字面横线；导出时 escapeSetextUnderlines 补 \- 转义。
+   * 光标 <wbr> 常夹在换行与横线之间（`文字\n<wbr>---`），须跨标签追踪
+   * 「上一行已换行」状态；单个 -/= 也是 setext 下划线，同样保护。
+   * 只保护软换行后的横线行：块首的 --- 仍走正常 hr/列表输入链路。 */
+  function protectSoftBreakUnderlines(html) {
+    const parts = String(html || '').match(HTML_PART_RE);
+    if (!parts) return String(html || '');
+    let depth = 0;
+    // 当前文本行是否由软换行开启（li/p 内）；遇到块级标签或行内换行重置。
+    let afterBreak = false;
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (part.charAt(0) === '<') {
+        const m = /^<\/?([a-zA-Z][a-zA-Z0-9-]*)/.exec(part);
+        if (m) {
+          const tag = m[1].toLowerCase();
+          const closing = part.charAt(1) === '/';
+          if (tag === 'li' || tag === 'p') {
+            depth += closing ? -1 : 1;
+            afterBreak = false;
+          } else if (tag === 'br' && !closing) {
+            afterBreak = depth > 0;
+          } else if (tag !== 'wbr' && tag !== 'input' && tag !== 'img' && tag !== 'span') {
+            // 其余元素（strong/em/code…）开新行内上下文，保守取消保护。
+            afterBreak = false;
+          }
+        }
+        continue;
+      }
+      if (depth <= 0) { afterBreak = false; continue; }
+      // 文本段可能含多行：逐行处理，段尾状态传给下一段（wbr 不重置）。
+      const segs = part.split('\n');
+      for (let s = 0; s < segs.length; s += 1) {
+        if (s > 0) afterBreak = true;
+        if (afterBreak && /^[ \t​]*[-=]+[ \t​]*$/.test(segs[s]) && segs[s].trim()) {
+          segs[s] = segs[s].replace(/([-=]+)/, PUA + '$1');
+        }
+        // 行内有其他实义字符则该行不再是纯横线行；空段保持状态。
+        if (segs[s].trim()) afterBreak = false;
+      }
+      parts[i] = segs.join('\n');
+    }
+    return parts.join('');
+  }
+
   /* md 源码侧的同类保护：列表行的内容以块级标记开头就顶哨兵；
    * 以 \- 转义形式开头的（导出产物）摘掉反斜杠还原成纯文本，
    * 用户在 md 里手写的 \- 与本工具导出的往返一致。围栏代码块内不动。 */
@@ -3743,8 +3876,9 @@
         lute[name] = function (text) {
           const isDom = DOM_SPIN_METHODS[name];
           let input = isDom ? normalizeTaskListHtml(healListTypingHtml(text)) : text;
-          input = normalizeTaskLists(input);
-          input = isDom ? mapLiLineStartText(input, protectTextRun)
+          input = normalizeTaskLists(isDom ? input : stripInvisibleNoise(input));
+          if (!isDom) input = normalizeSetextLines(input, true);
+          input = isDom ? protectSoftBreakUnderlines(mapLiLineStartText(input, protectTextRun))
                         : protectMdTaskContent(input);
           // 自愈必须在摘 PUA 之前：用户手写的字面 "\- " 受哨兵保护，
           // 正则匹配不上；竞态产生的重复标记没有哨兵，才会被剥掉。
@@ -3762,7 +3896,17 @@
     if (typeof origHtml2Md === 'function') {
       try {
         lute.HTML2Md = function (html) {
-          return escapeMdTaskContent(stripPua(origHtml2Md.call(lute, fixTaskListHtml(html))));
+          return escapeSetextUnderlines(escapeMdTaskContent(stripPua(origHtml2Md.call(lute, fixTaskListHtml(html)))));
+        };
+      } catch (err) { /* 只读方法跳过 */ }
+    }
+    // IR 编辑器的真实取值链路是 VditorIRDOM2Md（getValue），同样过 setext
+    // 出口转义与块级标记转义，软换行敲出的横线行写回 md 是字面文本。
+    const origIr2Md = lute.VditorIRDOM2Md;
+    if (typeof origIr2Md === 'function') {
+      try {
+        lute.VditorIRDOM2Md = function (html) {
+          return escapeSetextUnderlines(escapeMdTaskContent(stripPua(origIr2Md.call(lute, fixTaskListHtml(html)))));
         };
       } catch (err) { /* 只读方法跳过 */ }
     }
@@ -3798,7 +3942,8 @@
   })();
 
   async function renderMarkdown(source) {
-    const text = normalizeDefLists(await swapDataUrisForRenderFast(normalizeImageLinks(normalizeTaskLists(source))));
+    const text = normalizeDefLists(await swapDataUrisForRenderFast(normalizeImageLinks(
+      normalizeSetextLines(normalizeTaskLists(stripInvisibleNoise(source)), true))));
     // 首选 Vditor 自带的 Lute：高亮、公式、mermaid、任务列表、脚注与编辑器同一套解析。
     if (window.Lute && typeof window.Lute.New === 'function') {
       try {
@@ -4897,7 +5042,8 @@
       // 初始值也先折叠：Vditor 首次 spin 不必同步解析 MB 级 base64，
       // 且 img.src 一开始就是可加载的 blob，没有裂图闪烁。
       foldSource: function (text) {
-        return swapDataUrisForRenderFast(normalizeImageLinks(normalizeTaskLists(text)));
+        return swapDataUrisForRenderFast(normalizeImageLinks(normalizeSetextLines(
+          normalizeTaskLists(stripInvisibleNoise(text)), true)));
       },
       expandToken: function (value) {
         const text = String(value || '');
@@ -5189,6 +5335,7 @@
     let changed = false;
     vditorFields.forEach(function (entry) {
       if (!entry.isReady()) return;
+      if (entry.isComposing && entry.isComposing()) return;
       if (entry.sync) entry.sync();
       let value;
       try { value = entry.editor.getValue(); } catch (err) { return; }
@@ -5216,7 +5363,7 @@
       textarea.style.minHeight = height + 'px';
       host.appendChild(textarea);
       textarea.addEventListener('input', function () {
-        setValue(normalizeTaskLists(textarea.value));
+        setValue(escapeSetextUnderlines(normalizeTaskLists(textarea.value)));
         markDirty();
       });
     }
@@ -5229,8 +5376,16 @@
     let ready = false;
     // spin 渲染是异步的：input 后稍等再补图片显示，避免每次都全量扫。
     let upgradeTimer = 0;
+    /* IME 组合期（拼音未上屏）DOM 里是 xi'tong 这类中间态：此刻取值会把
+     * 拼音写进数据模型并随 450ms 自动落盘进 md 文件（用户实测「测试自动化
+     * xi'ton」）。compositionstart/end 记标记，所有取值通道组合期一律跳过，
+     * compositionend 后 Vditor 自己派发 input 补写回，不丢字。 */
+    let composing = false;
+    host.addEventListener('compositionstart', function () { composing = true; }, true);
+    host.addEventListener('compositionend', function () { composing = false; }, true);
     const folding = createImageFolding();
     function currentMarkdown() {
+      if (composing) return null;
       // 先把 checked 属性（IDL）同步到 HTML 特性，否则反推丢勾选状态。
       syncTaskCheckboxState(host);
       let value;
@@ -5238,17 +5393,17 @@
       if (typeof value !== 'string') return null;
       // 出口幂等规范化：IR 反推会产生 "[ ]  任务"（双空格）、"[X]"（大写）等
       // 脏形态，统一规整，保证写回 md 文件的文本干净、可移植。
-      return normalizeTaskLists(folding.expand(value));
+      return escapeSetextUnderlines(normalizeTaskLists(folding.expand(value)));
     }
     function scheduleImageUpgrade() {
       clearTimeout(upgradeTimer);
       upgradeTimer = setTimeout(function () {
         const pre = host.querySelector('.vditor-ir .vditor-reset');
-        if (!pre) return;
+        if (!pre || composing) return;
         // 图片内嵌改写源码后直接取值写回：不派发 input 事件，
         // 编辑器无焦点/无选区时 Vditor 的事件处理会 getRangeAt 抛错。
         upgradeEditorImages(pre, function () {
-          if (!ready) return;
+          if (!ready || composing) return;
           const value = currentMarkdown();
           if (value === null) return;
           setValue(value);
@@ -5258,7 +5413,8 @@
     }
     // 含 MB 级内嵌图时先建空编辑器，异步折叠后再填值：首次 spin 不同步解析大 base64。
     // 用 indexOf 判定而不是整串正则 test：MB 级无匹配文本会让回溯型量词栈溢出。
-    const normalizedInitial = normalizeImageLinks(normalizeTaskLists(initial));
+    const normalizedInitial = normalizeImageLinks(normalizeSetextLines(
+      normalizeTaskLists(stripInvisibleNoise(initial)), true));
     const seedAsync = normalizedInitial.indexOf('](data:image/') >= 0;
     let seeding = seedAsync;
     try {
@@ -5282,8 +5438,8 @@
           math: { engine: 'KaTeX' }
         },
         input: function (value) {
-          if (!ready || seeding) return;
-          setValue(normalizeTaskLists(folding.expand(value)));
+          if (!ready || seeding || composing) return;
+          setValue(escapeSetextUnderlines(normalizeTaskLists(folding.expand(value))));
           markDirty();
           scheduleImageUpgrade();
         },
@@ -5712,6 +5868,7 @@
         expand: folding.expand,
         sync: function () { syncTaskCheckboxState(host); },
         isReady: function () { return ready && !seeding; },
+        isComposing: function () { return composing; },
         // 全屏浮层关闭后把内嵌编辑器刷成最新模型值（走折叠链路，大图不进 DOM）。
         refresh: function (value) {
           field.lastValue = value || '';
@@ -10883,7 +11040,8 @@
   }
 
   function parseMarkdown(source) {
-    const text = String(source).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+    const text = normalizeSetextLines(stripInvisibleNoise(String(source)), true)
+      .replace(/^﻿/, '').replace(/\r\n?/g, '\n');
     const lines = text.split('\n');
     const years = {};
     const previousLibrary = state.library;

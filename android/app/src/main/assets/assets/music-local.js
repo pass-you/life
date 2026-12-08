@@ -143,7 +143,7 @@
     }
     if (await probeServe()) {
       try {
-        const resp = await fetch(fileUrl(name));
+        const resp = await fetch(fileUrl(name), { cache: 'no-store' });
         if (resp.ok) {
           present.add(name);
           return new Uint8Array(await resp.arrayBuffer());
@@ -191,10 +191,13 @@
         const resp = await fetch('/api/music/list?dir=' + encodeURIComponent(dirName()), { cache: 'no-store' });
         const data = await resp.json();
         if (data && data.ok && Array.isArray(data.files)) {
-          // 服务目录是权威清单：服务端删掉的文件不再算本机持有。
+          // 服务目录是权威清单：本机页面与 serve.py 同机同目录，
+          // 服务端没有的文件一律不算本机持有（防陈旧缓存把"缺失"标成"已有"）。
+          present.clear();
           data.files.forEach(function (entry) { if (entry && entry.name) present.add(entry.name); });
+          return present;
         }
-      } catch (err) { /* 忽略 */ }
+      } catch (err) { /* 忽略，走其余通道并集 */ }
     }
     const opfs = await opfsDir(false);
     if (opfs) {
@@ -254,7 +257,9 @@
     if (cached) return cached.url;
     if (await probeServe()) {
       try {
-        const head = await fetch(fileUrl(name), { method: 'HEAD' });
+        // 存在性探测必须绕过 HTTP 缓存：文件响应是 immutable 长缓存，
+        // 释放后若命中旧 200 会把"已释放"误判成"本机已有"，先拉后播永不触发。
+        const head = await fetch(fileUrl(name), { method: 'HEAD', cache: 'no-store' });
         if (head.ok) {
           const url = fileUrl(name);
           urlCache.set(name, { url: url, blob: false });
@@ -441,11 +446,15 @@
     return { pulled: pulled, bytes: bytes, failed: failed, total: wanted.length };
   }
 
-  /* 哪些哈希在其他设备有副本（释放安全闸用）。返回 Set(hash)。 */
+  /* 哪些哈希在其他设备有副本（释放安全闸用）。返回 Set(hash)。
+   * 与本机配对码相同的对端就是本机自己的服务（同库），不算副本。 */
   async function remoteCopies(items) {
     const copies = new Set();
+    const info = await localInfo();
+    const selfKey = info && info.key ? info.key : '';
     const list = peers();
     for (let index = 0; index < list.length; index += 1) {
+      if (selfKey && list[index].key === selfKey) continue;
       try {
         const files = await peerList(list[index].address, list[index].key);
         files.forEach(function (entry) {
@@ -596,12 +605,28 @@
     player.loading = true;
     player.error = '';
     emit();
-    const src = await audioSrc(item);
+    let src = await audioSrc(item);
     if (token !== playToken) return;
+    if (!src) {
+      // 已释放/缺失的歌：按方案「先拉后播」，向已配对设备自动拉取再播。
+      // 排除与本机配对码相同的对端（那是本机自己的服务，同库没有意义）。
+      const info = await localInfo();
+      const selfKey = info && info.key ? info.key : '';
+      const list = peers();
+      for (let index = 0; index < list.length && !src; index += 1) {
+        if (selfKey && list[index].key === selfKey) continue;
+        try {
+          await pullMissing([item], list[index].address, list[index].key, null);
+        } catch (err) { /* 该设备不在线，试下一台 */ }
+        if (token !== playToken) return;
+        src = await audioSrc(item);
+        if (token !== playToken) return;
+      }
+    }
     if (!src) {
       player.loading = false;
       player.playing = false;
-      player.error = '本机没有这首歌的音频文件，先在「同步」里从其他设备拉取';
+      player.error = '本机没有这首歌的音频文件，配对设备也没拉到；可在「同步」里检查连接';
       emit();
       return;
     }

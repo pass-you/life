@@ -214,6 +214,102 @@
     return '- ' + bits.join(' · ');
   }
 
+  /* ---- 本地音乐（用户导入的音频文件） ----
+   * 元数据全进 MD，音频本体存各设备 <MD名>.music/ 文件夹（永不进 git）。
+   * 行示例：
+   *   - 晴天 · 周杰伦 · 2003 · hash=0123456789abcdef · 格式=mp3 · 时长=4:29 · 2026-12-07 · 专辑=叶惠美 · 封面=0123456789abcdef.jpg · 大小=8388608
+   */
+  const LOCAL_HASH_RE = /^[0-9a-f]{16}$/;
+  const LOCAL_EXTS = ['mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'wav', 'webm'];
+
+  function normalizeLocalItem(item) {
+    const raw = item && typeof item === 'object' ? item : {};
+    const clean = function (value) {
+      return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+    };
+    const ext = String(raw.ext || '').toLowerCase();
+    const cover = String(raw.cover || '');
+    return {
+      hash: LOCAL_HASH_RE.test(raw.hash || '') ? raw.hash : '',
+      ext: LOCAL_EXTS.indexOf(ext) >= 0 ? ext : '',
+      title: clean(raw.title),
+      artist: clean(raw.artist),
+      album: clean(raw.album),
+      year: /^\d{4}$/.test(raw.year || '') ? String(raw.year) : '',
+      duration: Number.isFinite(raw.duration) && raw.duration > 0 ? Math.round(raw.duration) : 0,
+      size: Number.isFinite(raw.size) && raw.size > 0 ? Math.round(raw.size) : 0,
+      added: /^\d{4}-\d{2}-\d{2}$/.test(raw.added || '') ? raw.added : '',
+      cover: /^[0-9a-f]{16}\.(jpg|png|webp)$/.test(cover) ? cover : ''
+    };
+  }
+
+  function localTrackId(item) {
+    return item && item.hash ? 'local:' + item.hash : '';
+  }
+
+  function localFileName(item) {
+    return item && item.hash && item.ext ? item.hash + '.' + item.ext : '';
+  }
+
+  function parseLocalLine(line, fallbackDate) {
+    const text = String(line || '').replace(/^\s*-\s*/, '').replace(/\s+$/, '');
+    if (!text) return null;
+    const parts = text.split(/\s+·\s+/).map(function (part) { return part.trim(); });
+    const item = {
+      hash: '', ext: '', title: '', artist: '', album: '', year: '',
+      duration: 0, size: 0, cover: '', added: fallbackDate || ''
+    };
+    for (let index = parts.length - 1; index >= 0; index -= 1) {
+      const tagged = /^(hash|格式|时长|专辑|封面|大小)=(.+)$/.exec(parts[index]);
+      if (!tagged) continue;
+      const value = tagged[2].trim();
+      if (tagged[1] === 'hash') item.hash = value.toLowerCase();
+      else if (tagged[1] === '格式') item.ext = value.toLowerCase();
+      else if (tagged[1] === '时长') item.duration = parseDuration(value);
+      else if (tagged[1] === '专辑') item.album = value;
+      else if (tagged[1] === '封面') item.cover = value;
+      else if (tagged[1] === '大小') item.size = Number(value) || 0;
+      parts.splice(index, 1);
+    }
+    if (parts.length > 1 && /^\d{4}-\d{2}-\d{2}$/.test(parts[parts.length - 1])) item.added = parts.pop();
+    if (parts.length > 1 && /^\d{4}$/.test(parts[parts.length - 1])) item.year = parts.pop();
+    if (parts.length > 1) item.artist = parts.pop();
+    item.title = parts.join(' · ').trim();
+    const clean = normalizeLocalItem(item);
+    if (!clean.title || !clean.hash || !clean.ext) return null;
+    return clean;
+  }
+
+  function parseLocalLines(value) {
+    const items = [];
+    const seen = {};
+    String(value || '').split('\n').forEach(function (line) {
+      if (!/^\s*-/.test(line)) return;
+      const item = parseLocalLine(line, '');
+      if (!item || seen[item.hash]) return;
+      seen[item.hash] = true;
+      items.push(item);
+    });
+    return items;
+  }
+
+  function localRecordLine(item) {
+    const clean = function (value) {
+      return String(value || '').replace(/\s*·\s*/g, ' ').replace(/\s+/g, ' ').trim();
+    };
+    const bits = [clean(item.title)];
+    if (item.artist) bits.push(clean(item.artist));
+    if (item.year) bits.push(item.year);
+    bits.push('hash=' + item.hash);
+    bits.push('格式=' + item.ext);
+    if (item.duration) bits.push('时长=' + durationText(item.duration));
+    if (item.added) bits.push(item.added);
+    if (item.album) bits.push('专辑=' + clean(item.album));
+    if (item.cover) bits.push('封面=' + item.cover);
+    if (item.size) bits.push('大小=' + item.size);
+    return '- ' + bits.join(' · ');
+  }
+
   return {
     trackIdOf: trackIdOf,
     trackKeyOf: trackKeyOf,
@@ -225,6 +321,12 @@
     parseMusicLine: parseMusicLine,
     parseMusicLines: parseMusicLines,
     musicRecordLine: musicRecordLine,
-    durationText: durationText
+    durationText: durationText,
+    normalizeLocalItem: normalizeLocalItem,
+    localTrackId: localTrackId,
+    localFileName: localFileName,
+    parseLocalLine: parseLocalLine,
+    parseLocalLines: parseLocalLines,
+    localRecordLine: localRecordLine
   };
 });

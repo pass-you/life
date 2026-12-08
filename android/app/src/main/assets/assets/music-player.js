@@ -22,6 +22,7 @@
   }
 
   function fmtSize(bytes) {
+    if (!bytes) return '0 KB';
     if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(1) + ' GB';
     if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MB';
     return Math.max(1, Math.round(bytes / 1024)) + ' KB';
@@ -300,8 +301,9 @@
         status.textContent = '连不上：' + (err && err.message ? err.message : '检查地址 / 配对码 / 是否同一 Wi-Fi');
         return;
       }
-      ML.savePeers([{ address: address, key: key }].concat(
-        ML.peers().filter(function (p) { return p.address !== address; })));
+      // 只保留最近配对的一台设备：旧配对（尤其是本机自配对）会把
+      // 本机文件误算成"其他设备副本"，让释放安全闸失效。
+      ML.savePeers([{ address: address, key: key }]);
       const items = opts.items || [];
       status.textContent = '已连接，正在对比缺失文件…';
       const result = await ML.pullMissing(items, address, key, function (done, total) {
@@ -576,7 +578,8 @@
     if (!miniBar) return;
     const p = ML.player;
     const item = ML.currentItem();
-    const show = !!item && !playerOverlay;
+    // 音乐页开着时让位给头部「♪ 播放中」入口，避免两条播放控制同屏。
+    const show = !!item && !playerOverlay && !document.querySelector('.music-modal');
     miniBar.hidden = !show;
     if (!show) return;
     miniBar.querySelector('[data-mini-title]').textContent = item.title;
