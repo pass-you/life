@@ -88,6 +88,8 @@
   function parseMealLine(line, fallbackDate) {
     const text = String(line || '').replace(/^\s*-\s*/, '').replace(/\s+$/, '');
     if (!text) return null;
+    // 计划章节的结构行（- 开始：… / - 阶段：…）不是食谱：污染文件导入时从源头拒收。
+    if (/^(开始|结束|状态|阶段)：/.test(text)) return null;
     let parts = text.split(/\s+·\s+/).map(function (part) { return part.trim(); });
     const item = { title: '', id: '', area: '', category: '', cover: '', added: fallbackDate || '' };
     for (let index = parts.length - 1; index >= 0; index -= 1) {

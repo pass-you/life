@@ -586,6 +586,8 @@
     musicLibrary: { wish: [], listened: [] },
     // 本地音乐库：元数据随 MD 走，音频本体存各设备 <MD名>.music/ 文件夹（永不进 git）。
     localMusic: [],
+    // 食谱收藏：想做 / 做过，随 MD 一起保存（TheMealDB，免 Key）。
+    mealLibrary: { wish: [], cooked: [] },
     // 计划：全局列表（时间段可跨月/跨年），每项 { text, start, end, progress, children }
     plans: [],
     // 未识别的二级章节（未来功能 / 新版数据）：原样保留并写回，绝不能在导入时丢弃。
@@ -1076,7 +1078,9 @@
   function hasLibraryContent() {
     const counts = libraryCounts();
     const music = musicCounts();
-    return counts.wish > 0 || counts.watched > 0 || music.wish > 0 || music.listened > 0;
+    const meals = mealCounts();
+    return counts.wish > 0 || counts.watched > 0 || music.wish > 0 || music.listened > 0 ||
+      meals.wish > 0 || meals.cooked > 0;
   }
 
   // 旧版豆瓣片源存下来的海报（doubanio）现在会被对方站点按外链 403，
@@ -1709,6 +1713,7 @@
         render();
         refreshMovieEntry();
         refreshMusicEntry();
+        refreshRecipeEntry();
         setNotice('页面为空 · 已从文件恢复完整记录，未写入空内容', false);
         return;
       }
@@ -1758,8 +1763,9 @@
     const stats = countData();
     const counts = libraryCounts();
     const music = musicCounts();
+    const meals = mealCounts();
     return stats.entries + counts.wish + counts.watched + music.wish + music.listened +
-      localMusicList().length +
+      meals.wish + meals.cooked + localMusicList().length +
       (state.plans ? state.plans.length : 0) + (state.passthrough ? state.passthrough.length : 0);
   }
 
@@ -2129,6 +2135,7 @@
     render();
     refreshMovieEntry();
     refreshMusicEntry();
+    refreshRecipeEntry();
     if (fileHandle) syncToFile();
     refreshCloudStatus();
     // 云端正文引用到的附件本地缺失时补下载（无手势流程），补完刷新当前页显示。
@@ -2838,6 +2845,8 @@
     state.library = parsed.library || { wish: [], watched: [] };
     // 音乐清单同理：想听 / 听过随文件恢复，下一次写入不会覆盖文件里的收藏。
     state.musicLibrary = parsed.musicLibrary || { wish: [], listened: [] };
+    // 食谱清单同理：想做 / 做过随文件恢复，下一次写入不会覆盖文件里的收藏。
+    state.mealLibrary = parsed.mealLibrary || { wish: [], cooked: [] };
     // 本地音乐库同理随文件恢复；播放队列里已被移除的歌同步剔除。
     state.localMusic = parsed.localMusic || [];
     if (window.MusicLocal) {
@@ -3256,6 +3265,7 @@
       render();
       refreshMovieEntry();
       refreshMusicEntry();
+      refreshRecipeEntry();
       bridgeLibraryIds(4);
       const stats = countData();
       setNotice('已打开 ' + res.name + ' · ' + stats.years + ' 年 · ' + stats.days + ' 天记录', false);
@@ -6535,6 +6545,7 @@
       '<a class="btn" href="#/years">全部年份</a>' +
       watchedEntryMarkup('year', year) +
       musicEntryMarkup('year', year) +
+      recipeEntryMarkup('year', year) +
       '<button type="button" class="expense-entry' +
       (yearIncome > 0 || yearExpense > 0 ? ' has-expenses' : '') +
       '" data-year-finance aria-haspopup="dialog" title="年度收支 · 净收入 ' + formatCents(yearNet) +
@@ -6569,6 +6580,7 @@
     wireWorldEntry();
     wireMovieEntry(year);
     wireMusicEntry(year);
+    wireRecipeEntry(year);
     wireReview('year', year);
   }
 
@@ -6828,6 +6840,7 @@
       '<a class="btn" href="#/' + year + '">本年</a>' +
       watchedEntryMarkup('month', year, month) +
       musicEntryMarkup('month', year, month) +
+      recipeEntryMarkup('month', year, month) +
       '<button type="button" class="expense-entry' +
       (monthIncome > 0 || monthExpense > 0 ? ' has-expenses' : '') +
       '" data-month-finance aria-haspopup="dialog" title="本月收支 · 净收入 ' + formatCents(monthNet) +
@@ -6864,6 +6877,7 @@
     wireWorldEntry();
     wireMovieEntry(year, month);
     wireMusicEntry(year, month);
+    wireRecipeEntry(year, month);
     wireReview('month', year, month);
   }
 
@@ -6886,6 +6900,7 @@
     const expenseTotal = node ? dayExpenseCents(node) : 0;
     const movies = libraryCounts();
     const music = musicCounts();
+    const meals = mealCounts();
     const lunarInfo = lunarDayInfo(year, month, day);
 
     const moodButtons = MOODS.map(function (item) {
@@ -6924,6 +6939,12 @@
       ' 首 · 听过 ' + music.listened + ' 首' +
       '" aria-label="音乐，想听 ' + music.wish + ' 首，听过 ' + music.listened + ' 首">' +
       MUSIC_ICON + '</button>' +
+      '<button type="button" class="expense-entry film-entry meal-entry' +
+      (meals.wish || meals.cooked ? ' has-movies' : '') +
+      '" data-meals-open aria-haspopup="dialog" title="食谱 · 想做 ' + meals.wish +
+      ' 道 · 做过 ' + meals.cooked + ' 道' +
+      '" aria-label="食谱，想做 ' + meals.wish + ' 道，做过 ' + meals.cooked + ' 道">' +
+      MEAL_ICON + '</button>' +
       '<button type="button" class="expense-entry' + (hasExpenseItems(node) ? ' has-expenses' : '') +
       '" data-expense-open aria-haspopup="dialog" title="记账 · 净支出 ' + formatCents(expenseTotal) +
       '" aria-label="记账，今日净支出 ' + formatCents(expenseTotal) + '">¥</button>' +
@@ -7019,6 +7040,7 @@
     wireWorldEntry();
     wireMovieEntry(year, month, day);
     wireMusicEntry(year, month, day);
+    wireRecipeEntry(year, month, day);
   }
 
   function wireExpenseEntry(year, month, day) {
@@ -11398,6 +11420,1339 @@
     }
   }
 
+  /* ---------------- 食谱 ---------------- */
+
+  // 食谱库只有一个（TheMealDB，免 Key），所以没有片源切换和 Key 面板；
+  // 其余整套交互与「找电影」同构：随机字母页推荐、换一批、国家 / 分类筛选、
+  // 想做 / 做过、月 / 年「做过」归档、随 MD 保存恢复。
+  const MEAL_ICON =
+    '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<path d="M4 11h16v2.6a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/>' +
+    '<path d="M2.5 11h19"/>' +
+    '<path d="M9.2 8c0-1.3 1-1.5 1-2.8M13.8 8c0-1.3 1-1.5 1-2.8"/>' +
+    '</svg>';
+
+  const MEAL_COLLECTIONS = ['wish', 'cooked'];
+  const MEAL_REGIONS = window.MealSource.REGIONS;
+  const MEAL_GENRES = window.MealSource.GENRES;
+  // 食谱库接口没有排序参数：「综合排序」保持接口顺序，菜名排序对已加载结果本地排。
+  const MEAL_FEED_SORTS = [
+    { value: 'default', label: '综合排序' },
+    { value: 'title', label: '菜名' }
+  ];
+  const MEAL_LIBRARY_SORTS = [
+    { value: 'added', label: '收藏时间' },
+    { value: 'title', label: '菜名' }
+  ];
+
+  const {
+    sameMeal, mergeMeal, uniqueMeals, mealKeyOf, normalizeMealItem,
+    parseMealLine, mealRecordLine
+  } = window.MealRecord;
+
+  function mealList(kind) {
+    if (!state.mealLibrary || typeof state.mealLibrary !== 'object') {
+      state.mealLibrary = { wish: [], cooked: [] };
+    }
+    if (!Array.isArray(state.mealLibrary[kind])) state.mealLibrary[kind] = [];
+    return state.mealLibrary[kind];
+  }
+
+  function findSameMeal(item) {
+    const lists = MEAL_COLLECTIONS.map(mealList);
+    for (let index = 0; index < lists.length; index += 1) {
+      const found = lists[index].filter(function (entry) { return sameMeal(entry, item); })[0];
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function removeMealEverywhere(item) {
+    MEAL_COLLECTIONS.forEach(function (kind) {
+      const list = mealList(kind);
+      for (let index = list.length - 1; index >= 0; index -= 1) {
+        if (sameMeal(list[index], item)) list.splice(index, 1);
+      }
+    });
+  }
+
+  function findMeal(kind, id) {
+    if (!id) return null;
+    return mealList(kind).filter(function (item) { return item.id === id; })[0] || null;
+  }
+
+  function removeMeal(kind, id) {
+    const list = mealList(kind);
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      if (list[index].id === id) list.splice(index, 1);
+    }
+  }
+
+  function addMeal(kind, item) {
+    const next = normalizeMealItem(item);
+    if (!next.title) return false;
+    const previous = findSameMeal(next);
+    if (previous) mergeMeal(next, previous);
+    removeMealEverywhere(next);
+    if (!next.added) next.added = dayStamp();
+    mealList(kind).push(next);
+    return true;
+  }
+
+  // 合并「想做」与「做过」里的同一道菜：做过优先。打开食谱页、导入 MD 后都会跑一次。
+  function dedupeMeals() {
+    let total = 0;
+    let removed;
+    do {
+      removed = 0;
+      const cooked = mealList('cooked');
+      const wish = mealList('wish');
+      for (let index = wish.length - 1; index >= 0; index -= 1) {
+        const hit = cooked.filter(function (entry) { return sameMeal(entry, wish[index]); })[0];
+        if (!hit) continue;
+        mergeMeal(hit, wish[index]);
+        wish.splice(index, 1);
+        removed += 1;
+      }
+      MEAL_COLLECTIONS.forEach(function (kind) {
+        const list = mealList(kind);
+        for (let index = list.length - 1; index >= 0; index -= 1) {
+          const first = list.findIndex(function (entry) { return sameMeal(entry, list[index]); });
+          if (first < 0 || first === index) continue;
+          mergeMeal(list[first], list[index]);
+          list.splice(index, 1);
+          removed += 1;
+        }
+      });
+      total += removed;
+    } while (removed > 0);
+    return total;
+  }
+
+  function mealCounts() {
+    const cooked = uniqueMeals(mealList('cooked'));
+    const wish = uniqueMeals(mealList('wish')).filter(function (item) {
+      return !cooked.some(function (kept) { return sameMeal(kept, item); });
+    });
+    return { wish: wish.length, cooked: cooked.length };
+  }
+
+  function mealIsIn(kind, meal) {
+    if (!meal || (!meal.id && !meal.title)) return false;
+    return mealList(kind).some(function (entry) { return sameMeal(entry, meal); });
+  }
+
+  function toggleMeal(kind, meal) {
+    if (!meal || (!meal.id && !meal.title)) return false;
+    if (mealIsIn(kind, meal)) {
+      removeMealEverywhere(meal);
+      return false;
+    }
+    addMeal(kind, {
+      id: meal.id,
+      title: meal.title || '',
+      area: meal.area || '',
+      category: meal.category || '',
+      cover: meal.cover || '',
+      added: dayStamp()
+    });
+    return true;
+  }
+
+  function mealMarkButton(kind, meal, label) {
+    const on = mealIsIn(kind, meal);
+    return '<button type="button" class="movie-mark' + (on ? ' is-on' : '') +
+      '" data-mark="' + kind + '" data-id="' + esc(meal && meal.id || '') +
+      '" data-title="' + esc(meal && meal.title || '') +
+      '" aria-pressed="' + on + '">' +
+      (on ? '✓' : '＋') + ' ' + label + '</button>';
+  }
+
+  function mealMarkLabel(kind) {
+    return kind === 'wish' ? '想做' : '做过';
+  }
+
+  // 日页面「食谱」入口的计数：导入 MD 后也要立刻反映去重后的唯一道数。
+  let mealLibraryRefresh = null;
+
+  function refreshRecipeEntry() {
+    const entry = app.querySelector('[data-meals-open]');
+    if (!entry) return;
+    const scope = entry.dataset.mealScope || '';
+    if (scope) {
+      const route = parseRoute();
+      const count = route.y
+        ? mealArchive(route.y, scope === 'month' ? route.m : 0).length : 0;
+      const label = scope === 'month' ? '本月做过的食谱' : '本年做过的食谱';
+      entry.classList.toggle('has-movies', count > 0);
+      entry.title = label + ' · ' + count + ' 道 · 查看';
+      entry.setAttribute('aria-label', label + '，' + count + ' 道，查看');
+      return;
+    }
+    const counts = mealCounts();
+    entry.classList.toggle('has-movies', counts.wish + counts.cooked > 0);
+    entry.title = '食谱 · 想做 ' + counts.wish + ' 道 · 做过 ' + counts.cooked + ' 道';
+    entry.setAttribute('aria-label', '食谱，想做 ' + counts.wish + ' 道，做过 ' +
+      counts.cooked + ' 道');
+  }
+
+  /* ---------------- 首屏预热与「已展示」记录 ---------------- */
+
+  const MEAL_START_KEY = 'life.meal.startPage';
+  const MEAL_SEEN_KEY = 'life.meal.seen';
+  const MEAL_SEEN_LIMIT = 4000;
+  let seenMeals = null;
+  let seenMealsTimer = 0;
+  let mealWarmPage = 0;
+
+  function loadSeenMeals() {
+    if (seenMeals) return seenMeals;
+    seenMeals = new Set();
+    try {
+      const raw = JSON.parse(localStorage.getItem(MEAL_SEEN_KEY) || '[]');
+      if (Array.isArray(raw)) {
+        raw.forEach(function (key) {
+          if (typeof key === 'string' && key) seenMeals.add(key);
+        });
+      }
+    } catch (error) {
+      /* 隐私模式或脏数据：从空集合开始 */
+    }
+    return seenMeals;
+  }
+
+  function saveSeenMeals() {
+    if (!seenMeals) return;
+    clearTimeout(seenMealsTimer);
+    seenMealsTimer = setTimeout(function () {
+      try {
+        let list = Array.from(seenMeals);
+        if (list.length > MEAL_SEEN_LIMIT) list = list.slice(list.length - MEAL_SEEN_LIMIT);
+        localStorage.setItem(MEAL_SEEN_KEY, JSON.stringify(list));
+      } catch (error) {
+        /* 存储满或隐私模式：本次会话内仍然有效 */
+      }
+    }, 120);
+  }
+
+  function mealSeen(item) {
+    return !!item && loadSeenMeals().has(mealKeyOf(item));
+  }
+
+  function rememberMeal(item) {
+    const key = mealKeyOf(item);
+    if (!key) return false;
+    const set = loadSeenMeals();
+    if (set.has(key)) return false;
+    set.add(key);
+    saveSeenMeals();
+    return true;
+  }
+
+  function lastMealStartPage() {
+    try { return Number(localStorage.getItem(MEAL_START_KEY)) || 0; } catch (error) { return 0; }
+  }
+
+  // 「全部」推荐流共 26 个字母页，每页内容等价（没有热门池），随机跳页即可。
+  function randomMealStartPage() {
+    const span = MealSource.maxPage();
+    let page = 1 + Math.floor(Math.random() * span);
+    if (page === lastMealStartPage()) page = page >= span ? 1 : page + 1;
+    try { localStorage.setItem(MEAL_START_KEY, String(page)); } catch (error) { /* 隐私模式 */ }
+    return page;
+  }
+
+  function takeMealStart() {
+    if (mealWarmPage > 0) {
+      const page = mealWarmPage;
+      mealWarmPage = 0;
+      return page;
+    }
+    return randomMealStartPage();
+  }
+
+  let mealWarmed = false;
+  function warmMealLibrary() {
+    if (mealWarmed) return;
+    mealWarmed = true;
+    const start = function () {
+      MealSource.online().then(function (ok) {
+        if (!ok) {
+          mealWarmed = false;
+          return;
+        }
+        mealWarmPage = randomMealStartPage();
+        MealSource.discover({ page: mealWarmPage }).catch(function () {
+          mealWarmed = false;
+          mealWarmPage = 0;
+        });
+      });
+    };
+    if ('requestIdleCallback' in window) requestIdleCallback(start, { timeout: 2500 });
+    else setTimeout(start, 800);
+  }
+
+  /* ---------------- 月 / 年页面的食谱入口 ---------------- */
+
+  function mealArchive(year, month) {
+    const prefix = month ? year + '-' + pad2(month) : year + '-';
+    return uniqueMeals(mealList('cooked')).filter(function (item) {
+      return typeof item.added === 'string' && item.added.indexOf(prefix) === 0;
+    }).sort(function (a, b) {
+      return String(b.added || '').localeCompare(String(a.added || '')) ||
+        String(a.title || '').localeCompare(String(b.title || ''), 'zh-Hans-CN');
+    });
+  }
+
+  function recipeEntryMarkup(scope, year, month) {
+    const count = mealArchive(year, month).length;
+    const label = scope === 'month' ? '本月做过的食谱' : '本年做过的食谱';
+    return '<button type="button" class="expense-entry film-entry meal-entry' +
+      (count ? ' has-movies' : '') + '" data-meals-open data-meal-scope="' + scope +
+      '" aria-haspopup="dialog" title="' + label + ' · ' + count + ' 道 · 查看' +
+      '" aria-label="' + label + '，' + count + ' 道，查看">' + MEAL_ICON + '</button>';
+  }
+
+  function wireRecipeEntry(year, month, day) {
+    const button = app.querySelector('[data-meals-open]');
+    if (!button) return;
+    button.addEventListener('click', function () {
+      openRecipeModal(year, month, day, button.dataset.mealScope || '');
+    });
+    warmMealLibrary();
+  }
+
+  /* ---------------- 食谱详情 ---------------- */
+
+  const MEAL_DETAIL_SHELL =
+    '<div class="movie-detail meal-detail" id="meal-detail" hidden>' +
+    '<div class="detail-bar"><button type="button" class="detail-back" data-detail-close>← 返回</button>' +
+    '<a class="detail-source" href="https://www.themealdb.com/" target="_blank" rel="noopener noreferrer" ' +
+    'aria-label="在 TheMealDB 打开这个条目">TheMealDB</a></div>' +
+    '<div class="detail-body" id="meal-detail-body"></div>' +
+    '</div>';
+
+  function renderMealBadge(detailEl, id, title) {
+    const link = detailEl.querySelector('.detail-source');
+    if (!link) return;
+    link.href = MealSource.pageUrl(id);
+    link.setAttribute('aria-label', '在 TheMealDB 打开《' + (title || id) + '》的条目页');
+  }
+
+  function openMealFiche(ui, id, title) {
+    if (!id) return;
+    const detail = ui.detail;
+    const detailBody = ui.detailBody;
+    detail.hidden = false;
+    detailBody.innerHTML = '<div class="detail-loading">' +
+      '<span class="detail-spinner"></span><span>正在读取食谱…</span></div>';
+    const back = ui.overlay.querySelector('.detail-back');
+    if (back) back.focus();
+    renderMealBadge(detail, id, title);
+    MealSource.detail(id).then(function (meal) {
+      if (!meal || detail.hidden) return;
+      renderMealBadge(detail, meal.id, meal.title);
+      if (ui.remember) ui.remember(meal);
+      const fact = function (label, valueHtml) {
+        return valueHtml
+          ? '<div class="fact-row"><dt>' + esc(label) + '</dt><dd>' + valueHtml + '</dd></div>'
+          : '';
+      };
+      const facts =
+        fact('国家', esc(meal.area)) +
+        fact('分类', esc(meal.category)) +
+        fact('食材', meal.ingredients.length ? meal.ingredients.length + ' 种' : '') +
+        fact('标签', esc(meal.tags.join(' / ')));
+      const ingRows = meal.ingredients.map(function (row) {
+        return '<li class="meal-ing-row">' +
+          '<span class="meal-ing-name">' + esc(row.name) + '</span>' +
+          '<span class="meal-ing-measure">' + esc(row.measure) + '</span></li>';
+      }).join('');
+      const stepRows = meal.steps.map(function (step) {
+        return '<li>' + esc(step) + '</li>';
+      }).join('');
+      detailBody.innerHTML =
+        '<article class="movie-fiche meal-fiche">' +
+        '<header class="fiche-hero' + (meal.cover ? '' : ' is-plain') + '">' +
+        (meal.cover
+          ? '<div class="fiche-shot-wrap" aria-hidden="true"><div class="fiche-shot-fill" style="background-image:url(' +
+            esc(meal.cover) + ')"></div><div class="fiche-shot" style="background-image:url(' +
+            esc(meal.cover) + ')"></div></div>'
+          : '') +
+        '<div class="fiche-veil" aria-hidden="true"></div>' +
+        '<div class="fiche-hero-inner">' +
+        '<div class="fiche-posterbox">' +
+        (meal.cover
+          ? '<img class="fiche-poster" src="' + esc(meal.cover) + '" alt="《' +
+            esc(meal.title) + '》成品图" decoding="async">'
+          : '<div class="fiche-poster is-plain">' + esc(meal.title.slice(0, 4)) + '</div>') +
+        '</div>' +
+        '<div class="fiche-info">' +
+        '<p class="fiche-kicker">TheMealDB 食谱库</p>' +
+        '<h2 class="fiche-title">' + esc(meal.title) + '</h2>' +
+        '<p class="fiche-meta">' +
+        esc([meal.area, meal.category].filter(Boolean).join(' · ')) + '</p>' +
+        (meal.tags.length
+          ? '<div class="fiche-tags">' + meal.tags.map(function (name) {
+            return '<span class="fiche-tag">' + esc(name) + '</span>';
+          }).join('') + '</div>'
+          : '') +
+        '<div class="fiche-foot">' +
+        '<div class="movie-marks fiche-marks">' + mealMarkButton('wish', meal, '想做') +
+        mealMarkButton('cooked', meal, '做过') + '</div>' +
+        '</div></div></div></header>' +
+        '<div class="fiche-body">' +
+        '<div class="fiche-main">' +
+        (ingRows
+          ? '<section class="fiche-section">' +
+            '<h3 class="fiche-label">食材清单</h3>' +
+            '<ul class="meal-ing-list">' + ingRows + '</ul></section>'
+          : '') +
+        '<section class="fiche-section">' +
+        '<h3 class="fiche-label">做法步骤</h3>' +
+        (stepRows
+          ? '<ol class="meal-steps">' + stepRows + '</ol>'
+          : '<p class="fiche-overview">这道菜暂时没有做法步骤。</p>') +
+        '</section>' +
+        '</div>' +
+        '<aside class="fiche-side">' +
+        (facts
+          ? '<section class="fact-card"><h3 class="fact-title">食谱资料</h3>' +
+            '<dl class="fact-list">' + facts + '</dl></section>'
+          : '') +
+        '<div class="fiche-links">' +
+        '<a class="btn btn-primary fiche-link" href="' + esc(MealSource.pageUrl(meal.id)) +
+        '" target="_blank" rel="noopener noreferrer">在 TheMealDB 查看 ↗</a>' +
+        (meal.youtube
+          ? '<a class="btn fiche-link" href="' + esc(meal.youtube) +
+            '" target="_blank" rel="noopener noreferrer">观看视频做法 ↗</a>' : '') +
+        (meal.source
+          ? '<a class="btn fiche-link" href="' + esc(meal.source) +
+            '" target="_blank" rel="noopener noreferrer">原始菜谱 ↗</a>' : '') +
+        '</div></aside></div></article>';
+    }).catch(function (error) {
+      if (detail.hidden) return;
+      detailBody.innerHTML = '<div class="detail-loading"><span>' +
+        esc(error && error.message ? error.message : '食谱读取失败') +
+        '</span></div>';
+    });
+  }
+
+  /* ---------------- 月 / 年「做过」归档 ---------------- */
+
+  function openRecipeArchive(year, month, scope) {
+    if (document.querySelector('.expense-modal')) return;
+    if (dedupeMeals()) markDirty();
+    const title = scope === 'month' ? '本月做过的食谱' : '本年做过的食谱';
+    const empty = scope === 'month'
+      ? '这个月还没有标记做过的食谱。' : '这一年还没有标记做过的食谱。';
+    const known = {};
+
+    const overlay = document.createElement('div');
+    overlay.className = 'expense-modal movie-modal meal-modal movie-archive';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'meal-title');
+    overlay.innerHTML =
+      '<div class="expense-sheet movie-sheet">' +
+      '<div class="movie-head"><div class="movie-head-title">' +
+      '<h2 id="meal-title">' + title +
+      '<span class="movie-count" data-meal-count>0 道</span></h2>' +
+      '</div><div class="movie-head-actions">' +
+      '<button type="button" class="expense-close movie-close" aria-label="关闭">×</button>' +
+      '</div></div>' +
+      '<div class="movie-scroll" id="meal-scroll">' +
+      '<div class="movie-grid" id="meal-archive-grid"></div></div>' +
+      MEAL_DETAIL_SHELL +
+      '</div>';
+    document.body.appendChild(overlay);
+    document.body.classList.add('modal-open');
+
+    const grid = overlay.querySelector('#meal-archive-grid');
+    const closeButton = overlay.querySelector('.movie-close');
+    const detail = overlay.querySelector('#meal-detail');
+    const detailBody = overlay.querySelector('#meal-detail-body');
+    const ui = {
+      overlay: overlay,
+      detail: detail,
+      detailBody: detailBody,
+      remember: function (meal) { known[meal.id] = meal; }
+    };
+
+    function archiveCard(item) {
+      const cover = item.cover ? MealSource.poster(item.cover) : '';
+      const name = item.title || '';
+      const open = ' data-open="' + esc(item.id) + '" data-title="' + esc(name) + '"';
+      return '<article class="movie-card">' +
+        '<button type="button" class="movie-poster' + (cover ? '' : ' is-plain') + '"' + open +
+        ' aria-label="查看《' + esc(name) + '》的详情">' +
+        (cover
+          ? '<img class="movie-poster-img" src="' + esc(cover) + '" alt="" loading="lazy" decoding="async">'
+          : '') +
+        '<span class="movie-poster-fallback">' + esc(name.slice(0, 4)) + '</span>' +
+        '</button>' +
+        '<div class="movie-body"><h3 class="movie-name">' +
+        '<button type="button" class="movie-name-btn"' + open + '>' + esc(name) + '</button>' +
+        '</h3>' +
+        (item.area ? '<p class="movie-meta">' + esc(item.area) + '</p>' : '') +
+        '</div></article>';
+    }
+
+    function render() {
+      const list = mealArchive(year, month);
+      grid.innerHTML = list.length
+        ? list.map(archiveCard).join('')
+        : '<p class="movie-empty">' + empty + '</p>';
+      const count = overlay.querySelector('[data-meal-count]');
+      if (count) count.textContent = list.length + ' 道';
+    }
+
+    function closeDetailView() {
+      detail.hidden = true;
+      detailBody.innerHTML = '';
+    }
+
+    function close() {
+      if (!overlay.isConnected) return;
+      overlay.remove();
+      document.body.classList.remove('modal-open');
+      document.removeEventListener('keydown', onKey);
+      if (mealLibraryRefresh === render) mealLibraryRefresh = null;
+      refreshRecipeEntry();
+      const entry = app.querySelector('[data-meals-open]');
+      if (entry) entry.focus();
+    }
+
+    function onKey(event) {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      if (!detail.hidden) closeDetailView();
+      else close();
+    }
+
+    function syncMarks(meal) {
+      Array.prototype.forEach.call(detailBody.querySelectorAll('[data-mark]'), function (button) {
+        const on = mealIsIn(button.dataset.mark, meal);
+        button.classList.toggle('is-on', on);
+        button.setAttribute('aria-pressed', String(on));
+        button.textContent = (on ? '✓' : '＋') + ' ' + mealMarkLabel(button.dataset.mark);
+      });
+    }
+
+    overlay.addEventListener('click', function (event) {
+      if (event.target === overlay) {
+        close();
+        return;
+      }
+      if (event.target.closest('.movie-close')) {
+        close();
+        return;
+      }
+      if (event.target.closest('[data-detail-close]')) {
+        closeDetailView();
+        return;
+      }
+      const mark = event.target.closest('[data-mark]');
+      if (mark) {
+        const id = mark.dataset.id;
+        const meal = known[id] || findMeal('cooked', id) || findMeal('wish', id) || {
+          id: id,
+          title: mark.dataset.title || ''
+        };
+        if (!meal) return;
+        toggleMeal(mark.dataset.mark, meal);
+        dedupeMeals();
+        markDirty();
+        syncMarks(meal);
+        render();
+        refreshRecipeEntry();
+        return;
+      }
+      const open = event.target.closest('[data-open]');
+      if (open) openMealFiche(ui, open.dataset.open, open.dataset.title);
+    });
+
+    overlay.addEventListener('error', function (event) {
+      const img = event.target;
+      if (!img || img.tagName !== 'IMG') return;
+      img.classList.add('is-broken');
+      const poster = img.closest('.movie-poster');
+      if (poster) poster.classList.add('is-plain');
+    }, true);
+
+    document.addEventListener('keydown', onKey);
+    mealLibraryRefresh = render;
+    render();
+    closeButton.focus();
+  }
+
+  /* ---------------- 食谱主弹层 ---------------- */
+
+  function openRecipeModal(year, month, day, scope) {
+    if (document.querySelector('.expense-modal')) return;
+    if (scope === 'month' || scope === 'year') {
+      openRecipeArchive(year, month, scope);
+      return;
+    }
+    if (dedupeMeals()) markDirty();
+    const filters = { region: '全部', category: '全部', sort: 'default', query: '' };
+    const feed = {
+      online: null,
+      items: [],
+      known: {},
+      shown: {},
+      page: 1,
+      totalPages: 0,
+      hasMore: true,
+      loading: false,
+      token: 0,
+      error: '',
+      note: ''
+    };
+
+    // 想做 / 做过都算「已收藏」，推荐流不再推它们，但搜索和收藏列表不受影响。
+    function isSaved(meal) {
+      if (!meal) return false;
+      return mealList('wish').concat(mealList('cooked'))
+        .some(function (entry) { return sameMeal(entry, meal); });
+    }
+
+    function chipRow(attr, values, active) {
+      return values.map(function (value) {
+        const on = value === active;
+        return '<button type="button" class="filter-chip' + (on ? ' is-active' : '') +
+          '" data-' + attr + '="' + esc(value) + '" aria-pressed="' + on + '">' + esc(value) + '</button>';
+      }).join('');
+    }
+
+    function requestPage() {
+      if (feed.online !== true) {
+        return Promise.resolve({ items: [], hasMore: false, offline: true });
+      }
+      const keyword = filters.query.trim();
+      if (!keyword && feed.page <= 1 && !filtersActive()) {
+        feed.page = pickFreshPage(feed.totalPages);
+      }
+      const payload = {
+        q: keyword,
+        area: filters.region === '全部' ? '' : filters.region,
+        category: filters.category === '全部' ? '' : filters.category,
+        page: feed.page
+      };
+      return MealSource.discover(payload);
+    }
+
+    function cardMarkup(meal, priority) {
+      const id = meal.id;
+      const posterSrc = meal.cover ? MealSource.poster(meal.cover) : '';
+      const line = [meal.area, meal.category].filter(Boolean).join(' · ');
+      return '<article class="movie-card">' +
+        '<button type="button" class="movie-poster' + (posterSrc ? '' : ' is-plain') +
+        '" data-open="' + esc(id) + '" data-title="' + esc(meal.title) + '" aria-label="查看《' + esc(meal.title) + '》的详情">' +
+        (posterSrc
+          ? '<img class="movie-poster-img" src="' + esc(posterSrc) +
+            '" width="300" height="300" alt="" loading="' + (priority ? 'eager' : 'lazy') + '"' +
+            (priority ? ' fetchpriority="high"' : '') + ' decoding="async">'
+          : '') +
+        '<span class="movie-poster-fallback">' + esc(meal.title.slice(0, 4)) + '</span>' +
+        '</button>' +
+        '<div class="movie-body"><h3 class="movie-name">' +
+        '<button type="button" class="movie-name-btn" data-open="' + esc(id) + '" data-title="' + esc(meal.title) + '">' +
+        esc(meal.title) + '</button></h3>' +
+        (line ? '<p class="movie-meta">' + esc(line) + '</p>' : '') +
+        '<div class="movie-marks">' + mealMarkButton('wish', meal, '想做') +
+        mealMarkButton('cooked', meal, '做过') + '</div></div></article>';
+    }
+
+    const overlay = document.createElement('div');
+    overlay.className = 'expense-modal movie-modal meal-modal';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'meal-title');
+    overlay.innerHTML =
+      '<div class="expense-sheet movie-sheet">' +
+      '<div class="movie-head"><div class="movie-head-title">' +
+      '<p class="eyebrow">食谱</p>' +
+      '<h2 id="meal-title">今天想做点什么菜？</h2>' +
+      '<p class="sub">' + year + ' 年 ' + month + ' 月 ' + day + ' 日 · ' +
+      '<span id="meal-source-note">正在连接食谱库…</span></p>' +
+      '</div><div class="movie-head-actions">' +
+      '<button type="button" class="collection-entry" data-lib="wish" aria-pressed="false" ' +
+      'aria-label="想做的食谱"><span class="collection-text">想做的食谱</span>' +
+      '<span class="collection-short">想做</span> <b data-lib-count="wish">0</b></button>' +
+      '<button type="button" class="collection-entry" data-lib="cooked" aria-pressed="false" ' +
+      'aria-label="做过的食谱"><span class="collection-text">做过的食谱</span>' +
+      '<span class="collection-short">做过</span> <b data-lib-count="cooked">0</b></button>' +
+      '<button type="button" class="expense-close movie-close" aria-label="关闭食谱">×</button>' +
+      '</div></div>' +
+      '<div class="movie-scroll" id="meal-scroll">' +
+      '<div class="movie-controls">' +
+      '<div class="movie-toolbar">' +
+      '<label class="movie-search"><svg viewBox="0 0 24 24" aria-hidden="true">' +
+      '<circle cx="11" cy="11" r="6.4"/><path d="m16 16 4 4"/></svg>' +
+      '<input id="meal-search" type="search" placeholder="搜索菜名（英文）" autocomplete="off" aria-label="搜索食谱">' +
+      '</label>' +
+      '<label class="movie-sort"><span>排序</span><select id="meal-sort" aria-label="排序方式">' +
+      MEAL_FEED_SORTS.map(function (item) {
+        return '<option value="' + esc(item.value) + '">' + esc(item.label) + '</option>';
+      }).join('') +
+      '</select></label>' +
+      '<button type="button" class="movie-shuffle" id="meal-shuffle" title="换一批食谱">' +
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.6"/>' +
+      '<path d="M20 5v6h-6"/></svg>换一批</button></div>' +
+      '<div class="movie-filters">' +
+      '<div class="filter-row"><span class="filter-label">国家</span><div class="filter-chips">' +
+      chipRow('region', MEAL_REGIONS, '全部') + '</div></div>' +
+      '<div class="filter-row"><span class="filter-label">分类</span><div class="filter-chips">' +
+      chipRow('category', MEAL_GENRES, '全部') + '</div></div></div></div>' +
+      '<p class="movie-count" id="meal-count" role="status" aria-live="polite"></p>' +
+      '<div class="movie-find" id="meal-find">' +
+      '<div class="movie-grid" id="meal-grid"></div>' +
+      '<div class="movie-foot"><button type="button" class="movie-more" id="meal-more" hidden>加载更多</button></div>' +
+      '</div>' +
+      '<div class="movie-library" id="meal-library" hidden></div>' +
+      '</div>' +
+      MEAL_DETAIL_SHELL +
+      '</div>';
+    document.body.appendChild(overlay);
+    document.body.classList.add('modal-open');
+
+    const scrollEl = overlay.querySelector('#meal-scroll');
+    const grid = overlay.querySelector('#meal-grid');
+    const countEl = overlay.querySelector('#meal-count');
+    const moreButton = overlay.querySelector('#meal-more');
+    const findEl = overlay.querySelector('#meal-find');
+    const libraryEl = overlay.querySelector('#meal-library');
+    const sourceNote = overlay.querySelector('#meal-source-note');
+    const searchInput = overlay.querySelector('#meal-search');
+    const sortSelect = overlay.querySelector('#meal-sort');
+    const shuffleButton = overlay.querySelector('#meal-shuffle');
+    const closeButton = overlay.querySelector('.movie-close');
+    const detail = overlay.querySelector('#meal-detail');
+    const detailBody = overlay.querySelector('#meal-detail-body');
+    let libraryKind = null;
+    const detailUi = {
+      overlay: overlay,
+      detail: detail,
+      detailBody: detailBody,
+      remember: function (meal) {
+        feed.known[meal.id] = {
+          id: meal.id, title: meal.title, area: meal.area,
+          category: meal.category, cover: meal.cover
+        };
+      }
+    };
+    renderLibraryButtons();
+
+    function renderLibraryButtons() {
+      const counts = mealCounts();
+      Array.prototype.forEach.call(overlay.querySelectorAll('[data-lib]'), function (button) {
+        const kind = button.dataset.lib;
+        const count = counts[kind] || 0;
+        const on = libraryKind === kind;
+        button.classList.toggle('is-active', on);
+        button.setAttribute('aria-pressed', String(on));
+        const badge = button.querySelector('[data-lib-count]');
+        if (badge) badge.textContent = String(count);
+      });
+    }
+
+    function updateSourceNote() {
+      const state = MealSource.state();
+      if (sourceNote) {
+        sourceNote.textContent = 'TheMealDB 食谱库（免 Key）' +
+          (state.error ? ' · ' + state.error : '');
+      }
+    }
+
+    function libraryCard(item, priority) {
+      const posterSrc = item.cover ? MealSource.poster(item.cover) : '';
+      return '<article class="movie-card">' +
+        '<button type="button" class="movie-poster' + (posterSrc ? '' : ' is-plain') +
+        '" data-open="' + esc(item.id) + '" data-title="' + esc(item.title) + '" aria-label="查看《' + esc(item.title) + '》的详情">' +
+        (posterSrc
+          ? '<img class="movie-poster-img" src="' + esc(posterSrc) +
+            '" width="300" height="300" alt="" loading="' + (priority ? 'eager' : 'lazy') + '"' +
+            (priority ? ' fetchpriority="high"' : '') + ' decoding="async">'
+          : '') +
+        '<span class="movie-poster-fallback">' + esc(item.title.slice(0, 4)) + '</span>' +
+        '</button>' +
+        '<div class="movie-body"><h3 class="movie-name">' +
+        '<button type="button" class="movie-name-btn" data-open="' + esc(item.id) + '" data-title="' + esc(item.title) + '">' +
+        esc(item.title) + '</button></h3>' +
+        '<p class="movie-meta">' + esc([item.area, item.category, item.added ? item.added + ' 收藏' : '']
+          .filter(Boolean).join(' · ')) + '</p>' +
+        '<div class="movie-marks">' + mealMarkButton('wish', item, '想做') +
+        mealMarkButton('cooked', item, '做过') + '</div>' +
+        '<button type="button" class="movie-remove" data-remove="' + esc(item.id) +
+        '" aria-label="从' + (libraryKind === 'wish' ? '想做的食谱' : '做过的食谱') +
+        '移除《' + esc(item.title) + '》">移除</button></div></article>';
+    }
+
+    function filtersActive() {
+      return filters.region !== '全部' || filters.category !== '全部' || !!filters.query.trim();
+    }
+
+    function localKeywordHit(item, needle) {
+      const hay = [item.title, item.area, item.category, item.id].join(' ').toLowerCase();
+      return hay.indexOf(needle) >= 0;
+    }
+
+    function libraryFiltered() {
+      const needle = filters.query.trim().toLowerCase();
+      return mealList(libraryKind).filter(function (item) {
+        if (filters.region !== '全部' && item.area !== filters.region) return false;
+        if (filters.category !== '全部' && item.category !== filters.category) return false;
+        if (needle && !localKeywordHit(item, needle)) return false;
+        return true;
+      });
+    }
+
+    function sortLibrary(list) {
+      if (filters.sort === 'title') {
+        return list.sort(function (a, b) {
+          return String(a.title || '').localeCompare(String(b.title || ''), 'zh-Hans-CN');
+        });
+      }
+      return list.sort(function (a, b) {
+        return String(b.added || '').localeCompare(String(a.added || ''));
+      });
+    }
+
+    function renderLibraryView() {
+      if (!libraryKind) return;
+      if (dedupeMeals()) {
+        markDirty();
+        renderLibraryButtons();
+        refreshRecipeEntry();
+      }
+      const all = mealList(libraryKind).slice();
+      const isWish = libraryKind === 'wish';
+      if (!all.length) {
+        libraryEl.innerHTML = '<p class="movie-empty">' + (isWish
+          ? '还没有想做的食谱 · 在上方点「＋ 想做」把菜谱存进来。'
+          : '还没有做过的食谱 · 在上方点「＋ 做过」记录一下。') + '</p>';
+        return;
+      }
+      const list = sortLibrary(libraryFiltered());
+      libraryEl.innerHTML = list.length
+        ? '<div class="movie-grid">' + list.map(function (item, index) {
+          return libraryCard(item, index < 4);
+        }).join('') + '</div>'
+        : '<p class="movie-empty">没有符合条件的食谱，换个关键词或筛选条件试试。</p>';
+    }
+
+    // 清单与推荐流共用搜索框和筛选条，切换视图时换成对应的排序选项。
+    function applySortOptions() {
+      const list = libraryKind ? MEAL_LIBRARY_SORTS : MEAL_FEED_SORTS;
+      const values = list.map(function (item) { return item.value; });
+      if (values.indexOf(filters.sort) < 0) filters.sort = list[0].value;
+      sortSelect.innerHTML = list.map(function (item) {
+        return '<option value="' + esc(item.value) + '">' + esc(item.label) + '</option>';
+      }).join('');
+      sortSelect.value = filters.sort;
+      shuffleButton.hidden = !!libraryKind;
+    }
+
+    function openLibrary(kind) {
+      libraryKind = kind;
+      findEl.hidden = true;
+      libraryEl.hidden = false;
+      countEl.hidden = true;
+      renderLibraryButtons();
+      applySortOptions();
+      renderLibraryView();
+      scrollEl.scrollTop = 0;
+    }
+
+    function closeLibrary() {
+      libraryKind = null;
+      libraryEl.hidden = true;
+      findEl.hidden = false;
+      renderLibraryButtons();
+      applySortOptions();
+      countEl.hidden = false;
+      if (!feed.items.length && !feed.loading) resetFeed(takeMealStart());
+      scrollEl.scrollTop = 0;
+      renderStatus();
+    }
+
+    function syncMarks() {
+      Array.prototype.forEach.call(overlay.querySelectorAll('[data-mark]'), function (button) {
+        const meal = { id: button.dataset.id, title: button.dataset.title };
+        const on = mealIsIn(button.dataset.mark, meal);
+        button.classList.toggle('is-on', on);
+        button.setAttribute('aria-pressed', String(on));
+        button.textContent = (on ? '✓ ' : '＋ ') + mealMarkLabel(button.dataset.mark);
+      });
+    }
+
+    function renderStatus() {
+      if (libraryKind) {
+        countEl.hidden = true;
+        countEl.innerHTML = '';
+        moreButton.hidden = true;
+        return;
+      }
+      countEl.hidden = false;
+      if (feed.error) {
+        countEl.innerHTML = '<span class="movie-error">' + esc(feed.error) +
+          '</span><button type="button" class="movie-retry" data-retry>重试</button>';
+      } else if (feed.loading && !feed.items.length) {
+        countEl.textContent = '正在加载食谱库…';
+      } else if (feed.online === null) {
+        countEl.textContent = '正在连接食谱库…';
+      } else if (feed.online !== true) {
+        countEl.innerHTML = '<span class="movie-offline">食谱库没连上：' +
+          esc(MealSource.state().error || '网络异常') + '。</span>' +
+          '<button type="button" class="movie-retry" data-start>重新检测</button>';
+      } else if (!feed.items.length) {
+        countEl.textContent = feed.note || '没有符合条件的食谱，换个筛选条件或关键词试试。';
+      } else if (feed.note) {
+        countEl.innerHTML = '<span class="movie-note">' + esc(feed.note) + '</span>';
+      } else {
+        countEl.hidden = true;
+        countEl.innerHTML = '';
+      }
+      moreButton.hidden = !feed.hasMore || !!feed.error;
+      moreButton.disabled = feed.loading;
+      moreButton.textContent = feed.loading ? '加载中…' : '加载更多';
+    }
+
+    function skeleton() {
+      grid.innerHTML = new Array(9).join('<div class="movie-skeleton" aria-hidden="true"></div>');
+    }
+
+    function clearSkeleton() {
+      Array.prototype.forEach.call(grid.querySelectorAll('.movie-skeleton'), function (node) {
+        node.remove();
+      });
+    }
+
+    // 推荐流里跳过「想做/做过」的菜，也跳过已经展示过的条目；
+    // 已展示记录跨会话持久保存，整页都被过滤掉时继续取下一页。
+    function fetchChunk(token, remaining, seen) {
+      const used = seen || {};
+      if (!seen) {
+        feed.items.forEach(function (item) { used[item.id] = true; });
+        grid.querySelectorAll('[data-open]').forEach(function (node) {
+          used[node.getAttribute('data-open')] = true;
+        });
+      }
+      return requestPage().then(function (page) {
+        if (token !== feed.token) return { items: [], hasMore: false };
+        const items = Array.isArray(page.items) ? page.items : [];
+        items.forEach(function (item) {
+          if (item && item.id) feed.known[item.id] = item;
+        });
+        // 「已展示」记录只服务「全部」推荐流：国家 / 分类池只有几十道甚至几道，
+        // 跨会话排除会把小池子清空（中国+牛肉只有 4 道）。筛选时只排除已收藏。
+        const hideSaved = !filters.query.trim();
+        const hideSeen = hideSaved && filters.region === '全部' && filters.category === '全部';
+        const visible = items.filter(function (item) {
+          if (!item || !item.id || used[item.id]) return false;
+          if (hideSaved && isSaved(item)) return false;
+          if (hideSeen && mealSeen(item)) return false;
+          used[item.id] = true;
+          return true;
+        });
+        visible.forEach(function (item) {
+          feed.shown[item.id] = true;
+          if (hideSeen) rememberMeal(item);
+        });
+        feed.page = (page.page || feed.page) + 1;
+        feed.totalPages = page.totalPages || 0;
+        feed.hasMore = !!page.hasMore && items.length > 0;
+        feed.note = page.note || '';
+        if (!visible.length && remaining > 0) {
+          if (feed.hasMore) return fetchChunk(token, remaining - 1, used);
+          // 翻到末尾还是全被过滤：回绕到另一个随机页补找。
+          if (!feed.wrapped) {
+            feed.wrapped = true;
+            feed.page = pickFreshPage(feed.totalPages);
+            feed.hasMore = true;
+            return fetchChunk(token, remaining - 1, used);
+          }
+        }
+        return { items: visible, hasMore: feed.hasMore };
+      });
+    }
+
+    function sortFeedItems() {
+      if (filters.sort === 'title') {
+        feed.items.sort(function (a, b) {
+          return String(a.title || '').localeCompare(String(b.title || ''), 'zh-Hans-CN');
+        });
+      }
+    }
+
+    function renderFeedGrid() {
+      grid.innerHTML = feed.items.map(function (item, index) {
+        return cardMarkup(item, index < 6);
+      }).join('');
+    }
+
+    function loadMore() {
+      if (feed.loading || !feed.hasMore || feed.error) return;
+      const token = feed.token;
+      const isFirst = !feed.items.length;
+      feed.loading = true;
+      renderStatus();
+      fetchChunk(token, isFirst ? 8 : 4).then(function (result) {
+        if (token !== feed.token) return;
+        feed.loading = false;
+        feed.items = feed.items.concat(result.items);
+        clearSkeleton();
+        if (result.items.length) {
+          if (filters.sort === 'title') {
+            sortFeedItems();
+            renderFeedGrid();
+          } else {
+            grid.insertAdjacentHTML('beforeend', result.items.map(function (item, index) {
+              return cardMarkup(item, isFirst && index < 6);
+            }).join(''));
+          }
+          // 预先抓取最可能被点开的前两道，点开时接近瞬开。
+          result.items.slice(0, 2).forEach(function (item) {
+            setTimeout(function () { MealSource.preload(item.id); }, 600);
+          });
+        }
+        renderStatus();
+      }).catch(function (error) {
+        if (token !== feed.token) return;
+        feed.loading = false;
+        feed.error = '加载失败：' + (error && error.message ? error.message : '网络异常');
+        renderStatus();
+      });
+    }
+
+    // 换一批就在当前筛选的页范围里随机跳页；每个字母页 / 筛选池内容等价，
+    // 没有「热门第 1 页」问题，任何页都可参与随机。
+    const usedPages = {};
+    function pickFreshPage(limit) {
+      const cap = Math.max(1, Math.min(MealSource.maxPage(),
+        Number(limit) > 0 ? Number(limit) : MealSource.maxPage()));
+      const candidates = [];
+      for (let page = 1; page <= cap; page += 1) {
+        if (!usedPages[page]) candidates.push(page);
+      }
+      if (!candidates.length) {
+        Object.keys(usedPages).forEach(function (key) { delete usedPages[key]; });
+        for (let page = 1; page <= cap; page += 1) candidates.push(page);
+      }
+      const picked = candidates[Math.floor(Math.random() * candidates.length)];
+      usedPages[picked] = true;
+      return picked;
+    }
+
+    function shuffleFeed() {
+      if (feed.loading || feed.online !== true) return;
+      feed.token += 1;
+      const token = feed.token;
+      feed.items = [];
+      feed.error = '';
+      feed.note = '';
+      feed.loading = true;
+      grid.innerHTML = '';
+      skeleton();
+      renderStatus();
+      scrollEl.scrollTop = 0;
+
+      const batch = [];
+      let pages = 0;
+      let limit = 0;
+
+      function pull() {
+        if (pages >= 10 || batch.length >= 8) return Promise.resolve();
+        pages += 1;
+        feed.page = pickFreshPage(limit);
+        return requestPage().then(function (page) {
+          if (token !== feed.token) return null;
+          const items = (page && Array.isArray(page.items) ? page.items : [])
+            .filter(function (item) { return item && item.id; });
+          items.forEach(function (item) { feed.known[item.id] = item; });
+          if (!limit) {
+            limit = Math.max(1, Number(page && page.totalPages) || 1);
+          }
+          feed.totalPages = page.totalPages || feed.totalPages;
+          feed.hasMore = !!page.hasMore && items.length > 0;
+          feed.note = page.note || '';
+          const hideSeen = !filters.query.trim() &&
+            filters.region === '全部' && filters.category === '全部';
+          const fresh = items.filter(function (item) {
+            return !feed.shown[item.id] && !isSaved(item) &&
+              !(hideSeen && mealSeen(item));
+          });
+          fresh.forEach(function (item) {
+            feed.shown[item.id] = true;
+            if (hideSeen) rememberMeal(item);
+            batch.push(item);
+          });
+          if (fresh.length < 6 && items.length && pages < 8) return pull();
+          return null;
+        }).catch(function (error) {
+          if (pages < 12) return pull();
+          throw error;
+        });
+      }
+
+      pull().then(function () {
+        if (token !== feed.token) return;
+        feed.loading = false;
+        feed.items = batch;
+        clearSkeleton();
+        if (batch.length) {
+          sortFeedItems();
+          renderFeedGrid();
+          batch.slice(0, 2).forEach(function (item) {
+            setTimeout(function () { MealSource.preload(item.id); }, 400);
+          });
+        } else {
+          feed.note = '当前筛选条件里能推荐的食谱都看过了，换个筛选条件试试。';
+        }
+        renderStatus();
+      }).catch(function (error) {
+        if (token !== feed.token) return;
+        feed.loading = false;
+        clearSkeleton();
+        feed.error = '加载失败：' + (error && error.message ? error.message : '网络异常');
+        renderStatus();
+      });
+    }
+
+    function resetFeed(page) {
+      feed.token += 1;
+      feed.items = [];
+      const keyword = filters.query.trim();
+      // 搜索从第 1 页开始（最相关优先）；推荐流随机跳页。
+      const explicit = Number(page) > 0;
+      feed.page = keyword ? 1
+        : explicit ? Number(page)
+        : pickFreshPage(feed.totalPages);
+      feed.hasMore = true;
+      feed.wrapped = false;
+      feed.loading = false;
+      feed.error = '';
+      feed.note = '';
+      grid.innerHTML = '';
+      skeleton();
+      renderStatus();
+      scrollEl.scrollTop = 0;
+      loadMore();
+    }
+
+    mealLibraryRefresh = function () {
+      renderLibraryButtons();
+      if (libraryKind) renderLibraryView();
+      refreshRecipeEntry();
+    };
+
+    let observer = null;
+
+    function closeDetail() {
+      detail.hidden = true;
+      detailBody.innerHTML = '';
+    }
+
+    function close() {
+      if (!overlay.isConnected) return;
+      if (observer) observer.disconnect();
+      overlay.remove();
+      document.body.classList.remove('modal-open');
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('hashchange', close);
+      mealLibraryRefresh = null;
+      refreshRecipeEntry();
+      const entry = app.querySelector('[data-meals-open]');
+      if (entry) entry.focus();
+    }
+
+    function onKey(event) {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      if (!detail.hidden) {
+        closeDetail();
+        return;
+      }
+      close();
+    }
+
+    overlay.addEventListener('click', function (event) {
+      if (event.target === overlay) close();
+    });
+    closeButton.addEventListener('click', close);
+    moreButton.addEventListener('click', loadMore);
+
+    // 悬停/聚焦就预取条目页，点击时直接命中缓存。
+    let preloadTimer = 0;
+    function schedulePreload(target) {
+      const open = target && target.closest ? target.closest('[data-open]') : null;
+      if (!open) return;
+      const id = open.dataset.open;
+      clearTimeout(preloadTimer);
+      preloadTimer = setTimeout(function () { MealSource.preload(id); }, 120);
+    }
+    overlay.addEventListener('pointerover', function (event) { schedulePreload(event.target); });
+    overlay.addEventListener('focusin', function (event) { schedulePreload(event.target); });
+
+    overlay.addEventListener('click', function (event) {
+      const chip = event.target.closest('.filter-chip');
+      if (chip) {
+        const type = chip.dataset.region ? 'region' : 'category';
+        filters[type] = chip.textContent;
+        const row = chip.parentNode;
+        Array.prototype.forEach.call(row.children, function (item) {
+          const on = item === chip;
+          item.classList.toggle('is-active', on);
+          item.setAttribute('aria-pressed', String(on));
+        });
+        if (libraryKind) renderLibraryView();
+        else resetFeed();
+        return;
+      }
+
+      const retry = event.target.closest('[data-retry]');
+      if (retry) {
+        feed.error = '';
+        loadMore();
+        return;
+      }
+
+      const start = event.target.closest('[data-start]');
+      if (start) {
+        start.disabled = true;
+        start.textContent = '正在检测…';
+        MealSource.retry().then(function (available) {
+          if (!overlay.isConnected) return;
+          feed.online = available;
+          if (available) {
+            resetFeed();
+          } else {
+            start.disabled = false;
+            start.textContent = '仍然连不上，再试一次';
+            renderStatus();
+          }
+        });
+        return;
+      }
+
+      const lib = event.target.closest('[data-lib]');
+      if (lib) {
+        if (libraryKind === lib.dataset.lib && !libraryEl.hidden) closeLibrary();
+        else openLibrary(lib.dataset.lib);
+        return;
+      }
+
+      const mark = event.target.closest('[data-mark]');
+      if (mark) {
+        const id = mark.dataset.id;
+        const meal = feed.known[id] || findMeal('wish', id) || findMeal('cooked', id) || {
+          id: id,
+          title: mark.dataset.title || ''
+        };
+        if (!meal) return;
+        const added = toggleMeal(mark.dataset.mark, meal);
+        dedupeMeals();
+        markDirty();
+        syncMarks();
+        renderLibraryButtons();
+        if (libraryKind) renderLibraryView();
+        refreshRecipeEntry();
+        if (added && !libraryKind && !filters.query.trim()) {
+          // 刚标记「想做」/「做过」的菜不再留在推荐流里。
+          const card = mark.closest('.movie-card');
+          if (card) card.remove();
+          feed.items = feed.items.filter(function (item) { return item.id !== id; });
+          renderStatus();
+        }
+        return;
+      }
+
+      const remove = event.target.closest('[data-remove]');
+      if (remove) {
+        const id = remove.dataset.remove;
+        if (libraryKind) removeMeal(libraryKind, id);
+        markDirty();
+        renderLibraryButtons();
+        renderLibraryView();
+        syncMarks();
+        refreshRecipeEntry();
+        return;
+      }
+
+      const open = event.target.closest('[data-open]');
+      if (open) {
+        openMealFiche(detailUi, open.dataset.open, open.dataset.title);
+        return;
+      }
+
+      const back = event.target.closest('[data-detail-close]');
+      if (back) closeDetail();
+    });
+
+    let searchTimer = 0;
+    searchInput.addEventListener('input', function () {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(function () {
+        filters.query = searchInput.value;
+        if (libraryKind) renderLibraryView();
+        else resetFeed();
+      }, 200);
+    });
+
+    sortSelect.addEventListener('change', function () {
+      filters.sort = sortSelect.value;
+      if (libraryKind) {
+        renderLibraryView();
+      } else if (feed.items.length) {
+        sortFeedItems();
+        renderFeedGrid();
+      }
+    });
+
+    shuffleButton.addEventListener('click', function () {
+      if (libraryKind) return;
+      shuffleFeed();
+    });
+
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('hashchange', close);
+
+    overlay.addEventListener('error', function (event) {
+      const img = event.target;
+      if (!img || img.tagName !== 'IMG') return;
+      img.classList.add('is-broken');
+      const poster = img.closest('.movie-poster');
+      if (poster) poster.classList.add('is-broken');
+    }, true);
+
+    if ('IntersectionObserver' in window) {
+      observer = new IntersectionObserver(function (entries) {
+        if (entries.some(function (entry) { return entry.isIntersecting; })) {
+          if (feed.hasMore && !feed.error) loadMore();
+        }
+      }, { root: scrollEl, rootMargin: '320px 0px' });
+      observer.observe(moreButton);
+    }
+
+    applySortOptions();
+    updateSourceNote();
+    MealSource.online().then(function (available) {
+      if (!overlay.isConnected) return;
+      feed.online = available;
+      updateSourceNote();
+      if (available) {
+        if (!libraryKind) resetFeed(takeMealStart());
+      } else {
+        renderStatus();
+      }
+    });
+    // 桌面打开就聚焦搜索框；手机不自动聚焦，避免一进页面就弹出键盘挡住列表。
+    if (!window.matchMedia || window.matchMedia('(pointer: fine)').matches) {
+      searchInput.focus();
+    }
+  }
+
   /* ---------------- Markdown 导入 / 导出 ---------------- */
 
   // 图片外置后 MD 本体只有纯文本；上限放宽到 20 MB，兜底容纳未外置的内嵌图。
@@ -11526,6 +12881,19 @@
       parts.push('');
     });
 
+    [
+      { kind: 'wish', heading: '想做的食谱' },
+      { kind: 'cooked', heading: '做过的食谱' }
+    ].forEach(function (entry) {
+      const list = mealList(entry.kind);
+      if (!list.length) return;
+      parts.push('## ' + entry.heading, '');
+      list.forEach(function (item) {
+        parts.push(mealRecordLine(item));
+      });
+      parts.push('');
+    });
+
     // 本地音乐：元数据全进 MD（每首一行），音频本体永不进 git。
     if (localMusicList().length) {
       parts.push('## 本地音乐', '');
@@ -11614,6 +12982,8 @@
     state.library = { wish: [], watched: [] };
     const previousMusic = state.musicLibrary;
     state.musicLibrary = { wish: [], listened: [] };
+    const previousMeals = state.mealLibrary;
+    state.mealLibrary = { wish: [], cooked: [] };
     const previousLocalMusic = state.localMusic;
     state.localMusic = [];
     let color = null;
@@ -11631,6 +13001,7 @@
     let inHeader = true;
     let movieSection = null;
     let musicSection = null;
+    let mealSection = null;
     let localSection = false;
     let planLines = null; // 「## 计划」章节的原始行，章节结束后统一解析
     let parsedPlans = [];
@@ -11763,6 +13134,11 @@
             if (item) addMusic(musicSection, item);
             return;
           }
+          if (mealSection && /^\s*-/.test(line)) {
+            const item = parseMealLine(line, '');
+            if (item) addMeal(mealSection, item);
+            return;
+          }
           if (localSection && /^\s*-/.test(line)) {
             const item = parseLocalLine(line, '');
             if (item && !state.localMusic.some(function (kept) { return kept.hash === item.hash; })) {
@@ -11844,12 +13220,13 @@
         day = null;
         movieSection = null;
         musicSection = null;
+        mealSection = null;
         planLines = [];
         return;
       }
 
       // 其他未识别的二级标题：进入原样保留模式（含子标题与正文）。
-      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|想听的音乐|听过的音乐|本地音乐|年度\s*[·・])/.test(line)) {
+      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|想听的音乐|听过的音乐|想做的食谱|做过的食谱|本地音乐|年度\s*[·・])/.test(line)) {
         flush();
         endOther();
         recognized = true;
@@ -11858,6 +13235,7 @@
         day = null;
         movieSection = null;
         musicSection = null;
+        mealSection = null;
         otherHeading = line;
         otherLines = [];
         return;
@@ -11873,6 +13251,7 @@
         day = null;
         movieSection = match[1] === '想看的电影' ? 'wish' : 'watched';
         musicSection = null;
+        mealSection = null;
         return;
       }
 
@@ -11886,6 +13265,21 @@
         day = null;
         movieSection = null;
         musicSection = match[1] === '想听的音乐' ? 'wish' : 'listened';
+        mealSection = null;
+        return;
+      }
+
+      match = /^##\s*(想做的食谱|做过的食谱)\s*$/.exec(line);
+      if (match) {
+        flush();
+        endOther();
+        recognized = true;
+        year = null;
+        month = null;
+        day = null;
+        movieSection = null;
+        musicSection = null;
+        mealSection = match[1] === '想做的食谱' ? 'wish' : 'cooked';
         return;
       }
 
@@ -11898,6 +13292,7 @@
         day = null;
         movieSection = null;
         musicSection = null;
+        mealSection = null;
         localSection = true;
         return;
       }
@@ -11908,6 +13303,7 @@
         recognized = true;
         movieSection = null;
         musicSection = null;
+        mealSection = null;
         const y = Number(match[1]);
         // 解析不按当前生日范围过滤：改生日后旧记录必须原样读回。
         if (y < 1900 || y > 2200) {
@@ -12070,6 +13466,14 @@
         return;
       }
 
+      if (mealSection) {
+        if (/^\s*-/.test(line)) {
+          const item = parseMealLine(line, '');
+          if (item) addMeal(mealSection, item);
+        }
+        return;
+      }
+
       // 未识别的标题行不结束当前字段：旧文件或手写文件里正文的 # 标题
       // 若被当作结构丢弃，会导致整段记录在导入时静默丢失。
       if (target) target.lines.push(line);
@@ -12090,6 +13494,9 @@
     dedupeMusic();
     const musicLibrary = state.musicLibrary;
     state.musicLibrary = previousMusic;
+    dedupeMeals();
+    const mealLibrary = state.mealLibrary;
+    state.mealLibrary = previousMeals;
     const localMusic = state.localMusic;
     state.localMusic = previousLocalMusic;
 
@@ -12108,6 +13515,7 @@
       warnings: warnings,
       library: library,
       musicLibrary: musicLibrary,
+      mealLibrary: mealLibrary,
       localMusic: localMusic,
       plans: parsedPlans,
       passthrough: passthrough
@@ -12140,6 +13548,7 @@
       // 补完会自动合并并再次刷新，不必等用户打开找电影。
       refreshMovieEntry();
       refreshMusicEntry();
+      refreshRecipeEntry();
       bridgeLibraryIds(4);
       const stats = countData();
       const inlineInfo = inlineImageStats();
