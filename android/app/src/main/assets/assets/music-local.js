@@ -85,7 +85,7 @@
           res = await cfg.call('save_music', { dir: dirName(), name: name, dataUrl: dataUrl });
         }
       }
-      if (res && res.ok) { present.add(name); return 'bridge'; }
+      if (res && res.ok) { markPresent(name); return 'bridge'; }
       throw new Error((res && res.error) || '保存音频失败');
     }
     const fs = await fsMusicDir(true);
@@ -95,7 +95,7 @@
         const writable = await handle.createWritable();
         await writable.write(bytes);
         await writable.close();
-        present.add(name);
+        markPresent(name);
         return 'fs';
       } catch (err) { /* 落到其余通道 */ }
     }
@@ -107,7 +107,7 @@
         body: bytes
       });
       const data = await resp.json().catch(function () { return null; });
-      if (data && data.ok) { present.add(name); return 'serve'; }
+      if (data && data.ok) { markPresent(name); return 'serve'; }
       throw new Error((data && data.error) || '保存音频失败（磁盘空间不足？）');
     }
     const opfs = await opfsDir(true);
@@ -116,7 +116,7 @@
       const writable = await handle.createWritable();
       await writable.write(bytes);
       await writable.close();
-      present.add(name);
+      markPresent(name);
       return 'opfs';
     }
     throw new Error('当前环境没有可用的音频存储通道');
@@ -128,7 +128,7 @@
     if (bridgeOn()) {
       const res = await cfg.call('read_music', { dir: dirName(), name: name });
       if (res && res.ok && res.dataUrl) {
-        present.add(name);
+        markPresent(name);
         return await dataUrlToBytes(res.dataUrl);
       }
     }
@@ -137,7 +137,7 @@
       try {
         const handle = await fs.getFileHandle(name);
         const file = await handle.getFile();
-        present.add(name);
+        markPresent(name);
         return new Uint8Array(await file.arrayBuffer());
       } catch (err) { /* 下一通道 */ }
     }
@@ -145,7 +145,7 @@
       try {
         const resp = await fetch(fileUrl(name), { cache: 'no-store' });
         if (resp.ok) {
-          present.add(name);
+          markPresent(name);
           return new Uint8Array(await resp.arrayBuffer());
         }
       } catch (err) { /* 下一通道 */ }
@@ -155,7 +155,7 @@
       try {
         const handle = await opfs.getFileHandle(name);
         const file = await handle.getFile();
-        present.add(name);
+        markPresent(name);
         return new Uint8Array(await file.arrayBuffer());
       } catch (err) { /* 缺失 */ }
     }
@@ -166,36 +166,57 @@
     return '/api/music/file?dir=' + encodeURIComponent(dirName()) + '&name=' + encodeURIComponent(name);
   }
 
-  /* 本机已有文件清单（并集）：用于存在性判断与释放统计。 */
+  /* 本机已有文件清单：所有可用通道的并集。
+   * 各通道可能指向不同目录（浏览器 FSA 指 MD 所在文件夹、serve.py 指项目目录、
+   * 桌面桥指 MD 目录），任何一个通道都不能当"权威"清掉其他通道的结果，
+   * 否则文件明明在本机却被误报"本机没有音频文件"。
+   * 每次扫描重建并集（外部删除能反映出来）；扫描期间刚写入的文件单独保留。 */
   const present = new Set();
+  const savedAt = new Map(); // name -> 最近一次本机写入/读取确认时间
+  function markPresent(name) {
+    present.add(name);
+    savedAt.set(name, Date.now());
+  }
   let listedAt = 0;
+  let listedDir = '';
+  let scanTask = null;
+  let scanDir = '';
+  let scanSeq = 0;
   async function listPresent(force) {
-    if (!force && Date.now() - listedAt < 4000) return present;
-    listedAt = Date.now();
+    const dir = dirName();
+    if (!force && dir === listedDir && Date.now() - listedAt < 4000) return present;
+    // 单飞：同目录的并发扫描共用一次；换目录（导入新 MD）则发起新扫描并作废旧扫描。
+    if (scanTask && scanDir === dir) return scanTask;
+    const seq = ++scanSeq;
+    const scanStart = Date.now();
+    scanDir = dir;
+    const task = scanPresent(dir, seq, scanStart);
+    scanTask = task;
+    try { return await task; } finally { if (scanTask === task) scanTask = null; }
+  }
+
+  async function scanPresent(dir, seq, scanStart) {
+    const seen = new Set();
     if (bridgeOn()) {
-      const res = await cfg.call('list_music', { dir: dirName() });
+      const res = await cfg.call('list_music', { dir: dir });
       if (res && res.ok && Array.isArray(res.files)) {
-        res.files.forEach(function (entry) { if (entry && entry.name) present.add(entry.name); });
+        res.files.forEach(function (entry) { if (entry && entry.name) seen.add(entry.name); });
       }
     }
     const fs = await fsMusicDir(false);
     if (fs) {
       try {
         for await (const entry of fs.values()) {
-          if (entry.kind === 'file' && NAME_RE.test(entry.name)) present.add(entry.name);
+          if (entry.kind === 'file' && NAME_RE.test(entry.name)) seen.add(entry.name);
         }
       } catch (err) { /* 忽略 */ }
     }
     if (await probeServe()) {
       try {
-        const resp = await fetch('/api/music/list?dir=' + encodeURIComponent(dirName()), { cache: 'no-store' });
+        const resp = await fetch('/api/music/list?dir=' + encodeURIComponent(dir), { cache: 'no-store' });
         const data = await resp.json();
         if (data && data.ok && Array.isArray(data.files)) {
-          // 服务目录是权威清单：本机页面与 serve.py 同机同目录，
-          // 服务端没有的文件一律不算本机持有（防陈旧缓存把"缺失"标成"已有"）。
-          present.clear();
-          data.files.forEach(function (entry) { if (entry && entry.name) present.add(entry.name); });
-          return present;
+          data.files.forEach(function (entry) { if (entry && entry.name) seen.add(entry.name); });
         }
       } catch (err) { /* 忽略，走其余通道并集 */ }
     }
@@ -203,10 +224,21 @@
     if (opfs) {
       try {
         for await (const entry of opfs.values()) {
-          if (entry.kind === 'file' && NAME_RE.test(entry.name)) present.add(entry.name);
+          if (entry.kind === 'file' && NAME_RE.test(entry.name)) seen.add(entry.name);
         }
       } catch (err) { /* 忽略 */ }
     }
+    // 换目录或更新的扫描已发起：本轮结果作废，绝不能拿旧目录清单清空当前状态。
+    if (seq !== scanSeq || dir !== dirName()) return present;
+    listedAt = Date.now();
+    listedDir = dir;
+    present.clear();
+    seen.forEach(function (name) { present.add(name); });
+    // 扫描开始后写入/确认过的文件可能没被本轮枚举到：保留，防竞态误报缺失。
+    savedAt.forEach(function (at, name) {
+      if (at >= scanStart) present.add(name);
+      else if (scanStart - at > 60000) savedAt.delete(name);
+    });
     return present;
   }
 
@@ -239,6 +271,7 @@
     const opfs = await opfsDir(false);
     if (opfs) { try { await opfs.removeEntry(name); done = true; } catch (err) { /* 不存在 */ } }
     present.delete(name);
+    savedAt.delete(name);
     dropUrl(name);
     return done;
   }
@@ -275,17 +308,100 @@
     return url;
   }
 
+  /* 封面地址：内嵌封面（本机文件）优先；没有或读不到时用 Apple 曲库匹配的在线封面兜底。 */
   async function coverSrc(item) {
-    if (!item.cover) return null;
-    const cached = urlCache.get(item.cover);
-    if (cached) return cached.url;
-    const bytes = await readFile(item.cover);
-    if (!bytes) return null;
-    const ext = item.cover.split('.').pop();
-    const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
-    const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
-    urlCache.set(item.cover, { url: url, blob: true });
-    return url;
+    if (item.cover) {
+      const cached = urlCache.get(item.cover);
+      if (cached) return cached.url;
+      const bytes = await readFile(item.cover);
+      if (bytes) {
+        const ext = item.cover.split('.').pop();
+        const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+        const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+        urlCache.set(item.cover, { url: url, blob: true });
+        return url;
+      }
+    }
+    return item.coverUrl || null;
+  }
+
+  /* ---------------- Apple 曲库匹配 ----------------
+   * 本地导入的歌按「歌名 + 歌手」回查 iTunes（免 Key），命中后补 itunes id /
+   * 在线封面 / 专辑 / 年份 / 流派 / 地区，详情页与封面兜底共用这份资料。
+   * 结果（含未命中）记 localStorage，避免每次打开库都重复打接口。 */
+
+  const MATCH_KEY = 'life.music.match';
+  let matchMemo = null;
+  function matchCache() {
+    if (matchMemo) return matchMemo;
+    try { matchMemo = JSON.parse(localStorage.getItem(MATCH_KEY) || '{}') || {}; }
+    catch (err) { matchMemo = {}; }
+    return matchMemo;
+  }
+  function saveMatchCache() {
+    try {
+      const keys = Object.keys(matchMemo);
+      if (keys.length > 2000) {
+        keys.slice(0, keys.length - 2000).forEach(function (key) { delete matchMemo[key]; });
+      }
+      localStorage.setItem(MATCH_KEY, JSON.stringify(matchMemo));
+    } catch (err) { /* 隐私模式：会话内缓存仍有效 */ }
+  }
+
+  /* 把曲库条目合并进本地条目：只补空缺字段，用户标签里已有的信息不覆盖。
+   * 返回是否有改动（调用方据此 markDirty 写回 MD）。 */
+  function applyMatch(item, track) {
+    if (!item || !track) return false;
+    let changed = false;
+    const set = function (field, value) {
+      if (value && !item[field]) { item[field] = value; changed = true; }
+    };
+    set('itunes', track.id);
+    set('coverUrl', track.cover);
+    set('album', track.album);
+    set('year', track.year);
+    if (!(item.genres || []).length && (track.genres || []).length) {
+      item.genres = track.genres.slice(0, 2); changed = true;
+    }
+    if (!(item.regions || []).length && (track.regions || []).length) {
+      item.regions = track.regions.slice(0, 2); changed = true;
+    }
+    return changed;
+  }
+
+  async function matchItem(item, force) {
+    if (!item || !item.title || !window.MusicSource) return false;
+    const cache = matchCache();
+    const key = item.hash;
+    if (!force) {
+      if (item.itunes) return false; // 已匹配过（MD 里带 id）
+      const hit = cache[key];
+      if (hit && Date.now() - hit.at < 7 * 24 * 3600 * 1000) {
+        if (!hit.track) return false;
+        return applyMatch(item, hit.track);
+      }
+    }
+    let track = null;
+    try {
+      track = await MusicSource.lookup(item.title, item.artist, item.year);
+    } catch (err) { return false; } // 网络失败不缓存，下次再试
+    cache[key] = { at: Date.now(), track: track || null };
+    saveMatchCache();
+    return track ? applyMatch(item, track) : false;
+  }
+
+  /* 批量补齐（打开本地库时后台跑）：串行小并发，避免打爆接口。 */
+  async function matchAll(items, onChange) {
+    if (!window.MusicSource) return 0;
+    let changed = 0;
+    for (const item of items || []) {
+      if (item.itunes) continue;
+      if (await matchItem(item, false)) {
+        changed += 1;
+        if (onChange) onChange(item);
+      }
+    }
+    return changed;
   }
 
   /* ---------------- 导入入库 ---------------- */
@@ -352,7 +468,7 @@
         }
         const duration = await probeDuration(bytes, mime);
         knownHashes.add(hash);
-        added.push({
+        const entry = {
           hash: hash, ext: ext,
           title: tags.title || fallback.title,
           artist: tags.artist || fallback.artist || '未知歌手',
@@ -361,8 +477,12 @@
           duration: duration,
           size: bytes.length,
           cover: cover,
-          added: ''
-        });
+          added: '',
+          itunes: '', coverUrl: '', genres: [], regions: []
+        };
+        // 导入即匹配 Apple 曲库：补封面 / 专辑 / 年份 / 流派，失败不拦入库。
+        try { await matchItem(entry, false); } catch (err) { /* 离线照常入库 */ }
+        added.push(entry);
       } catch (err) {
         failed.push({ name: label, error: err && err.message ? err.message : '导入失败' });
       }
@@ -866,6 +986,9 @@
     hasFile: hasFile,
     audioSrc: audioSrc,
     coverSrc: coverSrc,
+    matchItem: matchItem,
+    matchAll: matchAll,
+    applyMatch: applyMatch,
     probeServe: probeServe,
     localInfo: localInfo,
     peers: peers,

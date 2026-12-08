@@ -85,15 +85,18 @@
     const cards = list.map(function (item, index) {
       const playing = ML.currentItem() && ML.currentItem().hash === item.hash;
       return '<article class="movie-card local-card' + (playing ? ' is-playing' : '') + '" data-hash="' + esc(item.hash) + '">' +
-        '<button type="button" class="movie-poster is-plain local-cover" data-local-play="' + esc(item.hash) +
-        '" aria-label="播放《' + esc(item.title) + '》">' +
-        '<img class="movie-poster-img" data-cover="' + esc(item.cover || '') + '" alt="" loading="lazy" decoding="async" hidden>' +
+        '<div class="local-cover-wrap">' +
+        '<button type="button" class="movie-poster is-plain local-cover" data-local-open="' + esc(item.hash) +
+        '" aria-label="查看《' + esc(item.title) + '》的详情">' +
+        '<img class="movie-poster-img" data-cover-img="' + esc(item.hash) + '" alt="" loading="lazy" decoding="async" hidden>' +
         '<span class="movie-poster-fallback">' + esc((item.title || '♪').slice(0, 4)) + '</span>' +
-        '<span class="local-play-badge">' + ICONS.play + '</span>' +
         (item.duration ? '<span class="movie-score">' + esc(fmtTime(item.duration)) + '</span>' : '') +
         '</button>' +
+        '<button type="button" class="local-play-badge" data-local-play="' + esc(item.hash) +
+        '" aria-label="播放《' + esc(item.title) + '》">' + ICONS.play + '</button>' +
+        '</div>' +
         '<div class="movie-body"><h3 class="movie-name">' +
-        '<button type="button" class="movie-name-btn" data-local-play="' + esc(item.hash) + '">' + esc(item.title) + '</button></h3>' +
+        '<button type="button" class="movie-name-btn" data-local-open="' + esc(item.hash) + '">' + esc(item.title) + '</button></h3>' +
         '<p class="movie-meta">' + esc([item.artist, item.album, item.year].filter(Boolean).join(' · ')) + '</p>' +
         '<p class="local-file-state" data-file-state="' + esc(item.hash) + '"></p>' +
         '<button type="button" class="movie-remove" data-local-remove="' + esc(item.hash) +
@@ -116,6 +119,17 @@
           const hash = play.dataset.localPlay;
           const index = (ctx.list || []).findIndex(function (item) { return item.hash === hash; });
           if (index >= 0) openPlayer(ctx.list, index);
+          return;
+        }
+        const open = event.target.closest('[data-local-open]');
+        if (open) {
+          const item = (ctx.items || []).find(function (entry) { return entry.hash === open.dataset.localOpen; });
+          if (!item) return;
+          if (ctx.onOpenDetail) ctx.onOpenDetail(item);
+          else {
+            const index = (ctx.list || []).findIndex(function (entry) { return entry.hash === item.hash; });
+            if (index >= 0) openPlayer(ctx.list, index);
+          }
           return;
         }
         const remove = event.target.closest('[data-local-remove]');
@@ -142,8 +156,7 @@
 
   async function fillLocalCovers(el, list) {
     for (const item of list) {
-      if (!item.cover) continue;
-      const img = el.querySelector('[data-cover="' + item.cover + '"]');
+      const img = el.querySelector('[data-cover-img="' + item.hash + '"]');
       if (!img) continue;
       const src = await ML.coverSrc(item);
       if (src && img.isConnected) {
@@ -151,6 +164,8 @@
         img.hidden = false;
         const fallback = img.parentNode.querySelector('.movie-poster-fallback');
         if (fallback) fallback.hidden = true;
+        const poster = img.closest('.movie-poster');
+        if (poster) poster.classList.remove('is-plain');
       }
     }
   }
@@ -158,9 +173,12 @@
   async function markLocalPresence(el, list) {
     await ML.listPresent(false);
     for (const item of list) {
+      // 视图已重渲染（换库 / 换 MD / 匹配回填）：本轮结果作废，不写新卡片。
+      if (!localViewCtx || localViewCtx.el !== el || localViewCtx.list !== list) return;
       const node = el.querySelector('[data-file-state="' + item.hash + '"]');
       if (!node || !node.isConnected) continue;
       const has = await ML.hasFile(item.hash + '.' + item.ext);
+      if (!localViewCtx || localViewCtx.list !== list) return;
       node.textContent = has ? '' : '本机没有音频文件 · 可在「同步」里从其他设备拉取';
       node.classList.toggle('is-missing', !has);
       const card = node.closest('.local-card');
@@ -532,7 +550,7 @@
       img.hidden = true;
       fallback.hidden = false;
       bg.style.backgroundImage = '';
-      if (item.cover) {
+      if (item.cover || item.coverUrl) {
         ML.coverSrc(item).then(function (src) {
           if (!src || !playerOverlay || coverFor !== item.hash) return;
           img.src = src;
@@ -591,7 +609,7 @@
     if (cover.dataset.hash !== item.hash) {
       cover.dataset.hash = item.hash;
       cover.innerHTML = ICONS.note;
-      if (item.cover) {
+      if (item.cover || item.coverUrl) {
         ML.coverSrc(item).then(function (src) {
           if (src && cover.dataset.hash === item.hash) {
             cover.innerHTML = '<img src="' + src + '" alt="">';

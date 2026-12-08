@@ -10068,6 +10068,164 @@
     });
   }
 
+  /* ---------------- 本地音乐详情页 ----------------
+   * 与在线曲库同一套 fiche 版式：大封面 + 资料卡 + 专辑曲目。
+   * 已匹配 Apple 曲库（itunes id）时补齐发行日期 / 流派 / 曲目表 / 30 秒试听；
+   * 未匹配时展示本地标签资料，并提供「重新匹配曲库」。整曲播放走本地引擎。 */
+
+  function localSizeText(bytes) {
+    const value = Number(bytes) || 0;
+    if (!value) return '';
+    if (value >= 1073741824) return (value / 1073741824).toFixed(1) + ' GB';
+    if (value >= 1048576) return (value / 1048576).toFixed(1) + ' MB';
+    return Math.max(1, Math.round(value / 1024)) + ' KB';
+  }
+
+  function openLocalMusicFiche(ui, item) {
+    if (!item || !item.hash) return;
+    stopMusicAudio();
+    const detail = ui.detail;
+    const detailBody = ui.detailBody;
+    detail.hidden = false;
+    detailBody.innerHTML = '<div class="detail-loading">' +
+      '<span class="detail-spinner"></span><span>正在读取歌曲资料…</span></div>';
+    const back = ui.overlay.querySelector('.detail-back');
+    if (back) back.focus();
+    const badge = detail.querySelector('.detail-source');
+    if (badge) badge.hidden = !item.itunes;
+    if (item.itunes) renderMusicBadge(detail, item.itunes, item.title);
+
+    const appleTask = item.itunes
+      ? MusicSource.detail(item.itunes).catch(function () { return null; })
+      : Promise.resolve(null);
+    const coverTask = window.MusicLocal
+      ? MusicLocal.coverSrc(item).catch(function () { return null; })
+      : Promise.resolve(item.coverUrl || null);
+
+    Promise.all([appleTask, coverTask]).then(function (results) {
+      if (detail.hidden) return;
+      const track = results[0];
+      const cover = results[1] || (track ? track.cover : '') || item.coverUrl || '';
+      if (track) {
+        if (badge) badge.hidden = false;
+        renderMusicBadge(detail, track.id, track.title);
+        if (ui.remember) ui.remember(track);
+      }
+      const duration = durationText(item.duration || (track && track.duration) || 0);
+      const album = (track && track.album) || item.album || '';
+      const year = (track && track.year) || item.year || '';
+      const genres = (item.genres || []).length ? item.genres : (track ? track.genres || [] : []);
+      const release = track ? String(track.releaseDate || '').slice(0, 10) : '';
+      const releaseLabel = /^\d{4}-\d{2}-\d{2}$/.test(release)
+        ? (function () {
+          const parts = release.split('-');
+          return Number(parts[0]) + ' 年 ' + Number(parts[1]) + ' 月 ' + Number(parts[2]) + ' 日';
+        })()
+        : '';
+      const fact = function (label, valueHtml) {
+        return valueHtml
+          ? '<div class="fact-row"><dt>' + esc(label) + '</dt><dd>' + valueHtml + '</dd></div>'
+          : '';
+      };
+      const markTrack = track || {
+        id: item.itunes || '', title: item.title, artist: item.artist,
+        album: album, year: year, duration: item.duration,
+        cover: item.coverUrl || '', genres: genres, regions: item.regions || []
+      };
+      const facts =
+        fact('专辑', esc(album)) +
+        fact('发行日期', esc(releaseLabel || year)) +
+        fact('时长', esc(duration)) +
+        fact('流派', esc(genres.join(' / '))) +
+        fact('曲库地区', esc((item.regions || []).join(' / '))) +
+        fact('音频格式', esc(String(item.ext || '').toUpperCase())) +
+        fact('文件大小', esc(localSizeText(item.size))) +
+        fact('加入日期', esc(item.added || '')) +
+        fact('存储位置', esc('本机「' + (window.MusicLocal ? MusicLocal.dirName() : '') + '」'));
+      const tracks = track ? (track.tracks || []).slice(0, 60) : [];
+      const trackRows = tracks.map(function (row) {
+        const current = track && row.id === track.id;
+        return '<li class="track-row' + (current ? ' is-current' : '') + '">' +
+          '<span class="track-no">' + (row.number || '') + '</span>' +
+          '<button type="button" class="track-name" data-open="' + esc(row.id) +
+          '" data-title="' + esc(row.title) + '">' + esc(row.title) + '</button>' +
+          '<span class="track-time">' + esc(durationText(row.duration)) + '</span>' +
+          (row.preview
+            ? '<button type="button" class="track-play" data-preview="' + esc(row.preview) +
+              '" data-pid="' + esc(row.id) + '" data-preview-label="▶" aria-pressed="false" ' +
+              'aria-label="试听《' + esc(row.title) + '》30 秒片段">▶</button>'
+            : '<span class="track-play is-empty"></span>') +
+          '</li>';
+      }).join('');
+      const mainSection = trackRows
+        ? '<section class="fiche-section">' +
+          '<h3 class="fiche-label">专辑曲目' + (album ? ' · ' + esc(album) : '') + '</h3>' +
+          '<ul class="track-list">' + trackRows + '</ul></section>'
+        : '<section class="fiche-section"><p class="fiche-overview">' +
+          (item.itunes
+            ? '这张专辑暂时没有曲目资料。'
+            : '还没有匹配到 Apple 曲库条目，匹配后可补齐封面、发行资料与专辑曲目。') +
+          '</p>' +
+          (item.itunes ? '' :
+            '<button type="button" class="btn btn-sm" data-local-rematch="' + esc(item.hash) +
+            '">重新匹配曲库</button>') +
+          '</section>';
+      detailBody.innerHTML =
+        '<article class="movie-fiche music-fiche local-fiche">' +
+        '<header class="fiche-hero' + (cover ? '' : ' is-plain') + '">' +
+        (cover
+          ? '<div class="fiche-shot-wrap" aria-hidden="true"><div class="fiche-shot-fill" style="background-image:url(' +
+            esc(cover) + ')"></div><div class="fiche-shot" style="background-image:url(' +
+            esc(cover) + ')"></div></div>'
+          : '') +
+        '<div class="fiche-veil" aria-hidden="true"></div>' +
+        '<div class="fiche-hero-inner">' +
+        '<div class="fiche-posterbox">' +
+        (cover
+          ? '<img class="fiche-poster" src="' + esc(cover) + '" alt="《' +
+            esc(item.title) + '》封面" decoding="async">'
+          : '<div class="fiche-poster is-plain">' + esc(item.title.slice(0, 4)) + '</div>') +
+        '</div>' +
+        '<div class="fiche-info">' +
+        '<p class="fiche-kicker">本地音乐库' + (year ? ' · ' + esc(year) : '') + '</p>' +
+        '<h2 class="fiche-title">' + esc(item.title) + '</h2>' +
+        (item.artist ? '<p class="fiche-original">' + esc(item.artist) + '</p>' : '') +
+        '<p class="fiche-meta">' +
+        esc([album, duration, item.added ? item.added + ' 导入' : ''].filter(Boolean).join(' · ')) + '</p>' +
+        (genres.length
+          ? '<div class="fiche-tags">' + genres.map(function (name) {
+            return '<span class="fiche-tag">' + esc(name) + '</span>';
+          }).join('') + '</div>'
+          : '') +
+        '<div class="fiche-foot">' +
+        '<button type="button" class="preview-btn is-primary" data-local-play-full="' + esc(item.hash) +
+        '" aria-label="整曲播放《' + esc(item.title) + '》">▶ 播放整曲</button>' +
+        (track && track.preview
+          ? '<button type="button" class="preview-btn" data-preview="' + esc(track.preview) +
+            '" data-pid="' + esc(track.id) + '" data-preview-label="▶ 试听 30 秒" ' +
+            'aria-pressed="false">▶ 试听 30 秒</button>'
+          : '') +
+        '<div class="movie-marks fiche-marks">' + musicMarkButton('wish', markTrack, '想听') +
+        musicMarkButton('listened', markTrack, '听过') + '</div>' +
+        '</div></div></div></header>' +
+        '<div class="fiche-body">' +
+        '<div class="fiche-main">' + mainSection + '</div>' +
+        '<aside class="fiche-side">' +
+        '<section class="fact-card"><h3 class="fact-title">歌曲资料</h3>' +
+        '<dl class="fact-list">' + facts + '</dl></section>' +
+        (item.itunes
+          ? '<div class="fiche-links">' +
+            '<a class="btn btn-primary fiche-link" href="' +
+            esc((track && track.external) || MusicSource.pageUrl(item.itunes)) +
+            '" target="_blank" rel="noopener noreferrer">在 Apple Music 查看 ↗</a></div>'
+          : '') +
+        '</aside></div></article>';
+    }).catch(function () {
+      if (detail.hidden) return;
+      detailBody.innerHTML = '<div class="detail-loading"><span>歌曲资料读取失败</span></div>';
+    });
+  }
+
   /* ---------------- 月 / 年「听过」归档 ---------------- */
 
   function openMusicArchive(year, month, scope) {
@@ -10543,6 +10701,9 @@
           renderLibraryButtons();
           refreshMusicEntry();
           if (libraryKind === 'local') renderLibraryView();
+        },
+        onOpenDetail: function (item) {
+          openLocalMusicFiche(detailUi, item);
         }
       };
     }
@@ -10595,6 +10756,14 @@
       const filtersBox = overlay.querySelector('.movie-filters');
       if (filtersBox) filtersBox.hidden = kind === 'local';
       renderLibraryView();
+      // 本地库：后台补齐 Apple 曲库匹配（封面 / 专辑 / 流派），有增量才写回 MD。
+      if (kind === 'local' && window.MusicLocal && MusicLocal.matchAll) {
+        MusicLocal.matchAll(localMusicList(), null).then(function (changed) {
+          if (!changed || !overlay.isConnected) return;
+          markDirty();
+          if (libraryKind === 'local') renderLibraryView();
+        });
+      }
       scrollEl.scrollTop = 0;
     }
 
@@ -11091,6 +11260,42 @@
         return;
       }
 
+      const playFull = event.target.closest('[data-local-play-full]');
+      if (playFull) {
+        const item = localMusicList().find(function (entry) {
+          return entry.hash === playFull.dataset.localPlayFull;
+        });
+        if (item && window.MusicPlayerUI) {
+          stopMusicAudio();
+          const list = localMusicList().slice();
+          const index = list.findIndex(function (entry) { return entry.hash === item.hash; });
+          MusicPlayerUI.openPlayer(list, Math.max(0, index));
+        }
+        return;
+      }
+
+      const rematch = event.target.closest('[data-local-rematch]');
+      if (rematch) {
+        const item = localMusicList().find(function (entry) {
+          return entry.hash === rematch.dataset.localRematch;
+        });
+        if (!item || !window.MusicLocal) return;
+        rematch.disabled = true;
+        rematch.textContent = '正在匹配…';
+        MusicLocal.matchItem(item, true).then(function (changed) {
+          if (!overlay.isConnected) return;
+          if (changed) {
+            markDirty();
+            if (libraryKind === 'local') renderLibraryView();
+            openLocalMusicFiche(detailUi, item);
+          } else {
+            rematch.disabled = false;
+            rematch.textContent = '曲库没有匹配到这首歌';
+          }
+        });
+        return;
+      }
+
       const open = event.target.closest('[data-open]');
       if (open) {
         openMusicFiche(detailUi, open.dataset.open, open.dataset.title);
@@ -11224,7 +11429,7 @@
       '',
       '> 此文件由「人生日历」生成，可直接导入网站恢复记录。',
       '',
-      '- 格式版本：17',
+      '- 格式版本：18',
       '- 导出时间：' + nowStamp(),
       '- 主题色：' + state.color
     ];

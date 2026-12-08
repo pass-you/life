@@ -65,6 +65,28 @@ MUSIC_DIR_RE = re.compile(r"^[^\\/]{1,80}\.music$")
 LAN_PORT_DEFAULT = 8766
 MUSIC_KEY_FILE = BASE_DIR / ".run" / "music-key"
 
+# 桌面客户端把用户选择的 MD 路径记在自己的配置里；serve.py 复用这份信息，
+# 让音乐目录跟着 MD 实际位置走（否则只扫项目目录，MD 在别处时误报"本机没有音频"）。
+DESKTOP_CONFIG = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) \
+    / "LifeCalendar" / "config.json"
+
+
+def music_base_dirs() -> list[Path]:
+    """音乐文件夹的候选父目录：MD 所在目录（若已知）优先，其次服务目录。"""
+    bases = []
+    try:
+        cfg = json.loads(DESKTOP_CONFIG.read_text(encoding="utf-8"))
+        md = cfg.get("file") or ""
+        if isinstance(md, str) and md:
+            parent = Path(md).parent
+            if parent.is_dir():
+                bases.append(parent)
+    except (OSError, ValueError):
+        pass
+    if BASE_DIR not in bases:
+        bases.append(BASE_DIR)
+    return bases
+
 
 def music_key() -> str:
     """局域网互取配对码：生成一次持久保存，三端凭它互相拉取音频。"""
@@ -248,7 +270,8 @@ class Handler(BaseHTTPRequestHandler):
             return None, "音乐目录名不合法"
         if name and not MUSIC_NAME_RE.match(name):
             return None, "音乐文件名不合法"
-        return BASE_DIR / directory / name if name else BASE_DIR / directory, ""
+        base = music_base_dirs()[0]
+        return base / directory / name if name else base / directory, ""
 
     def handle_music_get(self, path: str, head_only: bool) -> None:
         if path == "/api/music/info":
@@ -274,11 +297,16 @@ class Handler(BaseHTTPRequestHandler):
             if error:
                 self.send_json(400, {"error": error}, head_only, extra=self.music_cors())
                 return
-            files = []
-            if folder.is_dir():
-                for entry in sorted(folder.iterdir()):
+            files = {}
+            dir_name = folder.name
+            for base in music_base_dirs():
+                folder = base / dir_name
+                if not folder.is_dir():
+                    continue
+                for entry in folder.iterdir():
                     if entry.is_file() and MUSIC_NAME_RE.match(entry.name):
-                        files.append({"name": entry.name, "size": entry.stat().st_size})
+                        files.setdefault(entry.name, entry.stat().st_size)
+            files = [{"name": name, "size": size} for name, size in sorted(files.items())]
             body = json.dumps({"ok": True, "files": files}, ensure_ascii=False).encode("utf-8")
             self.send_bytes(200, body, "application/json; charset=utf-8", "no-store",
                             head_only, compress=True, extra=self.music_cors())
@@ -290,6 +318,12 @@ class Handler(BaseHTTPRequestHandler):
             if error or target is None or not target.name:
                 self.send_json(400, {"error": error or "缺少文件名"}, head_only, extra=self.music_cors())
                 return
+            if not target.is_file():
+                for base in music_base_dirs()[1:]:
+                    candidate = base / target.parent.name / target.name
+                    if candidate.is_file():
+                        target = candidate
+                        break
             self.serve_music_file(target, head_only)
             return
         self.send_json(404, {"error": "not found"}, head_only)
@@ -424,12 +458,15 @@ class Handler(BaseHTTPRequestHandler):
         for name in names:
             if not isinstance(name, str) or not MUSIC_NAME_RE.match(name):
                 continue
-            target = BASE_DIR / directory / name
-            try:
-                target.unlink()
-                removed += 1
-            except OSError:
-                pass
+            removed_here = 0
+            for base in music_base_dirs():
+                target = base / directory / name
+                try:
+                    target.unlink()
+                    removed_here += 1
+                except OSError:
+                    pass
+            removed += removed_here
         self.send_json(200, {"ok": True, "removed": removed})
 
     def local_only(self, what: str) -> bool:

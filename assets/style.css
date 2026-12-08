@@ -6039,6 +6039,14 @@ body.modal-open {
   outline-offset: 2px;
 }
 
+/* 本地详情页：整曲播放是主操作，30 秒试听退为描边次按钮。 */
+.local-fiche .preview-btn:not(.is-primary) {
+  background: transparent;
+  color: var(--accent-ink);
+  border: 1px solid var(--accent-line);
+  box-shadow: none;
+}
+
 .track-list {
   margin: 0;
   padding: 0;
@@ -7316,6 +7324,10 @@ body.modal-open {
   color: #a04545;
 }
 
+.local-cover-wrap {
+  position: relative;
+}
+
 .local-cover {
   position: relative;
 }
@@ -7329,9 +7341,12 @@ body.modal-open {
   display: flex;
   align-items: center;
   justify-content: center;
+  border: 0;
+  padding: 0;
   border-radius: 50%;
   background: var(--accent);
   color: #fff;
+  cursor: pointer;
   opacity: 0;
   transform: translateY(6px);
   transition: opacity 0.18s ease, transform 0.18s ease;
@@ -7345,7 +7360,8 @@ body.modal-open {
 
 .local-card:hover .local-play-badge,
 .local-card.is-playing .local-play-badge,
-.local-cover:focus-visible .local-play-badge {
+.local-cover:focus-visible ~ .local-play-badge,
+.local-play-badge:focus-visible {
   opacity: 1;
   transform: translateY(0);
 }

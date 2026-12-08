@@ -216,8 +216,8 @@
 
   /* ---- 本地音乐（用户导入的音频文件） ----
    * 元数据全进 MD，音频本体存各设备 <MD名>.music/ 文件夹（永不进 git）。
-   * 行示例：
-   *   - 晴天 · 周杰伦 · 2003 · hash=0123456789abcdef · 格式=mp3 · 时长=4:29 · 2026-12-07 · 专辑=叶惠美 · 封面=0123456789abcdef.jpg · 大小=8388608
+   * 行示例（v18 起可带 Apple 曲库匹配字段，旧文件无这些字段照常读取）：
+   *   - 晴天 · 周杰伦 · 2003 · hash=0123456789abcdef · 格式=mp3 · itunes=TW:1445928299 · 时长=4:29 · 2026-12-07 · 专辑=叶惠美 · 封面=0123456789abcdef.jpg · 封面url=https://… · 类型=华语流行 · 地区=华语 · 大小=8388608
    */
   const LOCAL_HASH_RE = /^[0-9a-f]{16}$/;
   const LOCAL_EXTS = ['mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'wav', 'webm'];
@@ -239,7 +239,12 @@
       duration: Number.isFinite(raw.duration) && raw.duration > 0 ? Math.round(raw.duration) : 0,
       size: Number.isFinite(raw.size) && raw.size > 0 ? Math.round(raw.size) : 0,
       added: /^\d{4}-\d{2}-\d{2}$/.test(raw.added || '') ? raw.added : '',
-      cover: /^[0-9a-f]{16}\.(jpg|png|webp)$/.test(cover) ? cover : ''
+      cover: /^[0-9a-f]{16}\.(jpg|png|webp)$/.test(cover) ? cover : '',
+      // Apple 曲库匹配：itunes id + 在线封面 + 流派/地区（详情页与封面兜底用）。
+      itunes: trackIdOf({ id: raw.itunes || raw.id }),
+      coverUrl: typeof raw.coverUrl === 'string' && /^https:\/\//.test(raw.coverUrl) ? raw.coverUrl : '',
+      genres: normalizeTagList(raw.genres, 2),
+      regions: normalizeTagList(raw.regions, 2)
     };
   }
 
@@ -257,10 +262,11 @@
     const parts = text.split(/\s+·\s+/).map(function (part) { return part.trim(); });
     const item = {
       hash: '', ext: '', title: '', artist: '', album: '', year: '',
-      duration: 0, size: 0, cover: '', added: fallbackDate || ''
+      duration: 0, size: 0, cover: '', added: fallbackDate || '',
+      itunes: '', coverUrl: '', genres: [], regions: []
     };
     for (let index = parts.length - 1; index >= 0; index -= 1) {
-      const tagged = /^(hash|格式|时长|专辑|封面|大小)=(.+)$/.exec(parts[index]);
+      const tagged = /^(hash|格式|时长|专辑|封面|大小|itunes|封面url|类型|地区)=(.+)$/.exec(parts[index]);
       if (!tagged) continue;
       const value = tagged[2].trim();
       if (tagged[1] === 'hash') item.hash = value.toLowerCase();
@@ -269,6 +275,10 @@
       else if (tagged[1] === '专辑') item.album = value;
       else if (tagged[1] === '封面') item.cover = value;
       else if (tagged[1] === '大小') item.size = Number(value) || 0;
+      else if (tagged[1] === 'itunes') item.itunes = value;
+      else if (tagged[1] === '封面url') item.coverUrl = value;
+      else if (tagged[1] === '类型') item.genres = normalizeTagList(value, 2);
+      else if (tagged[1] === '地区') item.regions = normalizeTagList(value, 2);
       parts.splice(index, 1);
     }
     if (parts.length > 1 && /^\d{4}-\d{2}-\d{2}$/.test(parts[parts.length - 1])) item.added = parts.pop();
@@ -302,10 +312,14 @@
     if (item.year) bits.push(item.year);
     bits.push('hash=' + item.hash);
     bits.push('格式=' + item.ext);
+    if (item.itunes) bits.push('itunes=' + trackIdOf({ id: item.itunes }));
     if (item.duration) bits.push('时长=' + durationText(item.duration));
     if (item.added) bits.push(item.added);
     if (item.album) bits.push('专辑=' + clean(item.album));
     if (item.cover) bits.push('封面=' + item.cover);
+    if (item.coverUrl) bits.push('封面url=' + item.coverUrl);
+    if (item.genres && item.genres.length) bits.push('类型=' + item.genres.join('/'));
+    if (item.regions && item.regions.length) bits.push('地区=' + item.regions.join('/'));
     if (item.size) bits.push('大小=' + item.size);
     return '- ' + bits.join(' · ');
   }
