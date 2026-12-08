@@ -17,6 +17,8 @@
   <link rel="dns-prefetch" href="https://itunes.apple.com">
   <link rel="dns-prefetch" href="https://audio-ssl.itunes.apple.com">
   <link rel="dns-prefetch" href="https://v3-cinemeta.strem.io">
+  <!-- 食谱成品图 CDN 提前建连：打开「食谱」时首屏图片不用再等 DNS + TLS。 -->
+  <link rel="preconnect" href="https://www.themealdb.com" crossorigin>
   <link rel="stylesheet" href="assets/vendor/vditor/dist/index.css">
   <link rel="stylesheet" href="assets/style.css">
 </head>
@@ -101,6 +103,8 @@
   <script src="assets/music-source.js"></script>
   <script src="assets/music-record.js"></script>
   <script src="assets/music-tags.js"></script>
+  <script src="assets/meal-source.js"></script>
+  <script src="assets/meal-record.js"></script>
   <script src="assets/music-local.js"></script>
   <script src="assets/music-player.js"></script>
   <!-- 世界数据（world-data / world-study，约 740KB）按需加载：首次点击世界入口时由 world-map.js 注入，不随启动解析 -->

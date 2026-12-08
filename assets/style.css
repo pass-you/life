@@ -8180,3 +8180,109 @@ body.modal-open {
     border-radius: 0;
   }
 }
+
+/* ---------------- 食谱 ----------------
+   与「找电影」同一套弹层 / 卡片 / 详情骨架（movie-*、fiche-*），
+   这里只覆盖食谱特有的差异：方形成品图、食材清单、做法步骤。 */
+
+.meal-entry svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* 成品图是正方形：卡片、骨架屏、详情大图都改成 1:1。 */
+.meal-modal .movie-poster {
+  aspect-ratio: 1 / 1;
+}
+
+.meal-modal .movie-skeleton {
+  aspect-ratio: 1 / 1;
+}
+
+.meal-modal .fiche-posterbox {
+  flex: 0 0 224px;
+}
+
+.meal-modal .fiche-poster {
+  aspect-ratio: 1 / 1;
+}
+
+@media (max-width: 600px) {
+  .meal-modal .fiche-posterbox {
+    flex-basis: 148px;
+  }
+}
+
+/* 食材清单：名称 + 用量两列，与曲目表同一套呼吸间距。 */
+.meal-ing-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.meal-ing-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 11px 16px;
+  font-size: 14px;
+}
+
+.meal-ing-row + .meal-ing-row {
+  border-top: 1px solid rgba(236, 228, 225, 0.7);
+}
+
+.meal-ing-name {
+  min-width: 0;
+  font-weight: 600;
+}
+
+.meal-ing-measure {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: right;
+}
+
+/* 做法步骤：有序列表，段距放宽便于边看边做。 */
+.meal-steps {
+  margin: 0;
+  padding-left: 22px;
+  max-width: 76ch;
+}
+
+.meal-steps li {
+  font-size: 15px;
+  line-height: 1.9;
+}
+
+.meal-steps li + li {
+  margin-top: 14px;
+}
+
+.meal-steps li::marker {
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+
+@media (max-width: 600px) {
+  .meal-ing-row {
+    padding: 10px 13px;
+    font-size: 13px;
+  }
+
+  .meal-steps li {
+    font-size: 14px;
+    line-height: 1.85;
+  }
+}
