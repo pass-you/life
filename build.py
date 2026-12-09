@@ -223,8 +223,7 @@ def sync_android_assets() -> None:
     shutil.copy2(src / "index.html", dst / "index.html")
     if (dst / "assets").exists():
         shutil.rmtree(dst / "assets")
-    shutil.copytree(src / "assets", dst / "assets",
-                    ignore=shutil.ignore_patterns())
+    shutil.copytree(src / "assets", dst / "assets")
 
 
 def main() -> int:

@@ -855,7 +855,7 @@
       '<div class="world-topbar">' +
       '<button type="button" class="world-close" aria-label="关闭世界地图">×</button>' +
       '<div class="world-search">' +
-      '<input type="search" class="world-search-input" placeholder="搜索国家 / 地点 / 地址…" aria-label="搜索国家、地点或地址" autocomplete="off">' +
+      '<input type="search" class="world-search-input" placeholder="搜索国家 / 地点 / 地址…" aria-label="搜索国家、地点或地址" autocomplete="off" enterkeyhint="search">' +
       '<div class="world-search-list" hidden></div>' +
       '</div></div>' +
       '<div class="world-tools">' +
@@ -1884,6 +1884,8 @@
 
     searchInput.addEventListener('keydown', function (ev) {
       if (ev.key === 'Enter') {
+        // IME 确认候选的 Enter 不算提交（英文联想输入法同样走组合态）。
+        if (ev.isComposing || ev.keyCode === 229) return;
         var first = searchList.querySelector('.world-search-item');
         if (first) pickSearchItem(first);
       } else if (ev.key === 'Escape') {

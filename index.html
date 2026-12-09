@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" autocorrect="off" autocapitalize="off">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -17,6 +17,7 @@
   <link rel="dns-prefetch" href="https://itunes.apple.com">
   <link rel="dns-prefetch" href="https://audio-ssl.itunes.apple.com">
   <link rel="dns-prefetch" href="https://v3-cinemeta.strem.io">
+  <link rel="dns-prefetch" href="https://translate.googleapis.com">
   <!-- 食谱成品图 CDN 提前建连：打开「食谱」时首屏图片不用再等 DNS + TLS。 -->
   <link rel="preconnect" href="https://www.themealdb.com" crossorigin>
   <link rel="stylesheet" href="assets/vendor/vditor/dist/index.css">
@@ -37,6 +38,10 @@
         <div class="theme">
           <span class="theme-label">主题</span>
           <div id="swatches" class="swatches" role="group" aria-label="选择主题色"></div>
+          <div id="colorWheel" class="color-wheel">
+            <button type="button" id="colorWheelBtn" class="swatch wheel-btn" aria-haspopup="true" aria-expanded="false" aria-pressed="false" aria-label="自定义颜色圈" title="自定义颜色圈"></button>
+            <div id="colorPanel" class="color-panel" hidden></div>
+          </div>
           <label class="custom-color" title="自定义主题色">
             <input id="colorInput" type="color" aria-label="自定义主题色">
             <span aria-hidden="true">+</span>
@@ -109,6 +114,8 @@
   <script src="assets/music-player.js"></script>
   <!-- 世界数据（world-data / world-study，约 740KB）按需加载：首次点击世界入口时由 world-map.js 注入，不随启动解析 -->
   <script src="assets/world-map.js"></script>
+  <script src="assets/translate.js"></script>
+  <script src="assets/md-quick.js"></script>
   <script src="assets/app.js"></script>
 </body>
 </html>

@@ -95,15 +95,19 @@
 
   function shellHint() {
     /* pywebview 会先注入 window.pywebview 占位对象（api 稍后 ready）；
-     * 安卓壳加载时同步注入 window.LifeBridge。出现任一迹象就值得等。 */
-    return typeof window.pywebview !== 'undefined' || typeof window.LifeBridge !== 'undefined';
+     * 安卓壳加载时同步注入 window.LifeBridge。出现任一迹象就值得等。
+     * pywebview 6.x 的 window.pywebview 在 NavigationCompleted 才注入（晚于
+     * 页面脚本），但 WebView2 的 window.chrome.webview 宿主对象在文档脚本前
+     * 就存在——普通 Chrome 只有 window.chrome 没有 .webview，不会误判。 */
+    return typeof window.pywebview !== 'undefined' || typeof window.LifeBridge !== 'undefined' ||
+      !!(window.chrome && window.chrome.webview);
   }
 
   function detect() {
     if (detectPromise) return detectPromise;
     detectPromise = new Promise(function (resolve) {
       var tries = 0;
-      var maxTries = 20; /* 普通浏览器最多 2 秒放弃，不让文件恢复白等 */
+      var maxTries = 20; /* 有壳迹象但对象未就绪时最多等 2 秒，不让文件恢复白等 */
       (function poll() {
         if (isDesktopShell()) {
           requestDesktop('info', {}).then(function (res) {
@@ -119,9 +123,11 @@
           });
           return;
         }
-        /* 有壳迹象但对象尚未就绪：延长等待（api 注入在 dom ready 之后）。 */
-        if (shellHint() && tries >= maxTries) maxTries += 20;
-        if (tries++ >= maxTries) { resolve(null); return; }
+        /* 没有任何壳迹象 = 普通浏览器：立即返回，文件恢复不等 2 秒探测。
+         * 壳内注入晚于脚本执行的场景由 shellHint()（UA / 注入痕迹）兜住。 */
+        if (!shellHint()) { resolve(null); return; }
+        if (tries >= maxTries) { resolve(null); return; }
+        tries += 1;
         setTimeout(poll, 100);
       })();
     });

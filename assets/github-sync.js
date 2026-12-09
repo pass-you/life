@@ -426,7 +426,24 @@
   /* ---------------- 拉取 ---------------- */
 
   // 让出主线程：MB 级正文的编解码若一口气跑完，手机端每次同步都掉帧甚至假死。
+  // 不用 setTimeout(0)：嵌套超过 5 层被钳到 ≥4ms，几十块就是几百毫秒纯等待；
+  // MessageChannel 的 macrotask 无钳制，渲染与输入照常插队。
+  var yieldChannel = typeof MessageChannel === 'function' ? new MessageChannel() : null;
+  var yieldQueue = [];
+  if (yieldChannel) {
+    yieldChannel.port1.onmessage = function () {
+      var resolve = yieldQueue.shift();
+      if (resolve) resolve();
+    };
+  }
   function yieldToMain() {
+    if (typeof scheduler !== 'undefined' && scheduler.yield) return scheduler.yield();
+    if (yieldChannel) {
+      return new Promise(function (resolve) {
+        yieldQueue.push(resolve);
+        yieldChannel.port2.postMessage(0);
+      });
+    }
     return new Promise(function (resolve) { setTimeout(resolve, 0); });
   }
 

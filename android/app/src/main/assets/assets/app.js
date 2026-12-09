@@ -6,6 +6,76 @@
   const DEFAULT_MIN_YEAR = 2006;
   const YEAR_SPAN = 100;
   const DEFAULT_COLOR = '#e26a8d';
+
+  // 界面字体预设（设置 →「界面字体」）：全部是系统自带字体栈，零下载、离线可用；
+  // id 随 MD 头部「界面字体」行导出 / 导入恢复，默认不写行（与旧版文件逐字节一致）。
+  // sans 覆盖正文，serif 覆盖标题 / 数字等装饰字体，设备缺字体时按栈逐级回退。
+  const FONT_FALLBACK = 'system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+  const FONT_PRESETS = [
+    { id: 'default', name: '默认', sans: '', serif: '' },
+    { id: 'hei', name: '黑体',
+      sans: '"PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif',
+      serif: '"PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif' },
+    { id: 'round', name: '圆润',
+      sans: '"Yuanti SC", YouYuan, "Hiragino Maru Gothic ProN", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", sans-serif',
+      serif: '"Yuanti SC", YouYuan, "Hiragino Maru Gothic ProN", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", sans-serif' },
+    { id: 'serif', name: '衬线',
+      sans: '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif',
+      serif: '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif' },
+    { id: 'hand', name: '手写',
+      sans: '"Kaiti SC", STKaiti, KaiTi, "Segoe Print", "Bradley Hand", "PingFang SC", "Microsoft YaHei", cursive',
+      serif: '"Kaiti SC", STKaiti, KaiTi, "Segoe Print", "Bradley Hand", "PingFang SC", "Microsoft YaHei", cursive' }
+  ];
+
+  // 旧版预设 id（song/kai/fangsong/yuan）导入时映射到风格最接近的新预设，
+  // 应用后随下次落盘写成新 id；旧文件不会因预设改名丢掉字体选择。
+  const FONT_ALIASES = { song: 'serif', kai: 'hand', fangsong: 'serif', yuan: 'round', modern: 'hei' };
+  function fontPreset(id) {
+    const target = FONT_ALIASES[id] || id;
+    for (let i = 0; i < FONT_PRESETS.length; i += 1) {
+      if (FONT_PRESETS[i].id === target) return FONT_PRESETS[i];
+    }
+    return FONT_PRESETS[0];
+  }
+
+  // 自定义导入字体：二进制只存本机 IndexedDB（不进 MD，避免文件臃肿），
+  // 元数据（id + 显示名）存 localStorage；id / 名称随 MD 头部导出，
+  // 换设备导入字体文件后自动接回文件里的选择。id 只用小写字母，兼容头部行格式。
+  const CUSTOM_FONT_KEY = 'life.font.custom';
+  const CUSTOM_FONT_ID_RE = /^u[a-z]{8}$/;
+  const FONT_FILE_MAX = 50 * 1024 * 1024;
+  let customFonts = []; // [{ id, name }]
+  const registeredFonts = new Map(); // id -> FontFace
+  const loadingFonts = new Set();
+  let fontGroupRefresh = null; // 设置面板打开时指向字体选项刷新函数
+
+  function loadCustomFontMeta() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(CUSTOM_FONT_KEY) || '[]');
+      if (Array.isArray(raw)) {
+        customFonts = raw.filter(function (rec) {
+          return rec && CUSTOM_FONT_ID_RE.test(rec.id) && typeof rec.name === 'string' && rec.name;
+        }).map(function (rec) { return { id: rec.id, name: rec.name.slice(0, 40) }; });
+      }
+    } catch (err) { customFonts = []; }
+  }
+  function saveCustomFontMeta() {
+    try { localStorage.setItem(CUSTOM_FONT_KEY, JSON.stringify(customFonts)); } catch (err) { /* 本次会话仍生效 */ }
+  }
+  function customFontById(id) {
+    for (let i = 0; i < customFonts.length; i += 1) {
+      if (customFonts[i].id === id) return customFonts[i];
+    }
+    return null;
+  }
+  function fontFamilyName(id) { return 'life-user-' + id; }
+  function newFontId() {
+    const bytes = new Uint8Array(8);
+    crypto.getRandomValues(bytes);
+    let id = 'u';
+    for (let i = 0; i < 8; i += 1) id += String.fromCharCode(97 + (bytes[i] % 26));
+    return id;
+  }
   const PRESETS = [
     { name: '樱粉', color: '#e26a8d' },
     { name: '杏橙', color: '#dd8a55' },
@@ -82,7 +152,7 @@
     rain: '<path d="M6.4 15.8h10.4a3.6 3.6 0 0 0 .4-7.2 5.2 5.2 0 0 0-9.8-.3 4 4 0 0 0-1 7.5Z"/><path d="M8.6 19v2M12 19v2.6M15.4 19v2"/>',
     heavyRain: '<path d="M6.4 15.8h10.4a3.6 3.6 0 0 0 .4-7.2 5.2 5.2 0 0 0-9.8-.3 4 4 0 0 0-1 7.5Z"/><path d="M7.6 18.6l-.8 3M11.6 18.6l-.8 3M15.6 18.6l-.8 3M19.2 18.6l-.8 3"/>',
     storm: '<path d="M6.4 15.4h10.4a3.6 3.6 0 0 0 .4-7.2 5.2 5.2 0 0 0-9.8-.3 4 4 0 0 0-1 7.5Z"/><path d="M12.8 17.2l-2 3.2h2.6l-1.4 2.4"/>',
-    snow: '<path d="M6.4 15.4h10.4a3.6 3.6 0 0 0 .4-7.2 5.2 5.2 0 0 0-9.8-.3 4 4 0 0 0-1 7.5Z"/><path d="M8.6 19.2v2.4M7.5 20.4h2.2M8.6 20.4l-.8-.8M8.6 20.4l.8-.8M12 19.6v2.2M11 20.7h2M12 20.7l-.7-.7M12 20.7l.7-.7M15.4 19.2v2.4M14.3 20.4h2.2M15.4 20.4l-.8-.8M15.4 20.4l.8-.8"/>',
+    snow: '<path d="M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9"/><path d="M9.9 4.9 12 7l2.1-2.1M9.9 19.1 12 17l2.1 2.1"/><path d="m4.8 10.4 2.9-.8-.8-2.9M19.2 13.6l-2.9.8.8 2.9M4.8 13.6l2.9.8-.8 2.9M19.2 10.4l-2.9-.8.8-2.9"/><circle cx="12" cy="12" r="1.1"/>',
     fog: '<path d="M6.4 14.4h10.4a3.6 3.6 0 0 0 .4-7.2 5.2 5.2 0 0 0-9.8-.3 4 4 0 0 0-1 7.5Z"/><path d="M5 17.4h14M7 20.4h10"/>'
   };
 
@@ -531,6 +601,8 @@
   const crumbsEl = document.getElementById('crumbs');
   const swatchEl = document.getElementById('swatches');
   const colorInput = document.getElementById('colorInput');
+  const colorWheelBtn = document.getElementById('colorWheelBtn');
+  const colorPanel = document.getElementById('colorPanel');
   const todayHint = document.getElementById('todayHint');
   const fileStatus = document.getElementById('fileStatus');
   const cloudStatus = document.getElementById('cloudStatus');
@@ -579,6 +651,12 @@
 
   const state = {
     color: DEFAULT_COLOR,
+    // 自定义颜色圈：「+」选定的颜色自动收进颜色圈（数量不限，全部保留），
+    // 随 MD 头部「自定义颜色」行导出 / 导入恢复；展开面板后右键 / 长按删除。
+    customColors: [],
+    // 界面字体：'default' 即 CSS 默认字体栈；其余 id 见 FONT_PRESETS。
+    font: 'default',
+    fontName: '', // 自定义导入字体的显示名（随 MD「界面字体名」行导出 / 恢复）
     birthday: null, // { y, m, d }；null 表示尚未设置，沿用默认范围
     birthdayType: 'solar', // 'solar' 阳历 | 'lunar' 阴历（农历月日）
     years: {},
@@ -1651,10 +1729,13 @@
         reject(new Error('IndexedDB unavailable'));
         return;
       }
-      const request = indexedDB.open('life-calendar', 1);
+      const request = indexedDB.open('life-calendar', 2);
       request.onupgradeneeded = function () {
         if (!request.result.objectStoreNames.contains('handles')) {
           request.result.createObjectStore('handles');
+        }
+        if (!request.result.objectStoreNames.contains('fonts')) {
+          request.result.createObjectStore('fonts');
         }
       };
       request.onsuccess = function () { resolve(request.result); };
@@ -1709,6 +1790,47 @@
     } catch (err) {
       /* 忽略 */
     }
+  }
+
+  // 自定义字体二进制存取：键为字体 id，值为 ArrayBuffer；只存本机。
+  async function putFontData(id, buffer) {
+    const db = await openHandleDb();
+    await new Promise(function (resolve, reject) {
+      const tx = db.transaction('fonts', 'readwrite');
+      tx.objectStore('fonts').put(buffer, id);
+      tx.oncomplete = function () { resolve(); };
+      tx.onerror = function () { reject(tx.error); };
+      tx.onabort = function () { reject(tx.error); };
+    });
+    db.close();
+  }
+
+  async function getFontData(id) {
+    try {
+      const db = await openHandleDb();
+      const buffer = await new Promise(function (resolve, reject) {
+        const tx = db.transaction('fonts', 'readonly');
+        const request = tx.objectStore('fonts').get(id);
+        request.onsuccess = function () { resolve(request.result || null); };
+        request.onerror = function () { reject(request.error); };
+      });
+      db.close();
+      return buffer;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  async function deleteFontData(id) {
+    const db = await openHandleDb();
+    await new Promise(function (resolve, reject) {
+      const tx = db.transaction('fonts', 'readwrite');
+      tx.objectStore('fonts').delete(id);
+      tx.oncomplete = function () { resolve(); };
+      tx.onerror = function () { reject(tx.error); };
+      tx.onabort = function () { reject(tx.error); };
+    });
+    db.close();
   }
 
   async function writeHandle(handle, text) {
@@ -1785,6 +1907,9 @@
     noticeIsError = !!isError;
     refreshStatus();
   }
+
+  // md-quick.js 普通输入框的提示走应用状态栏（与其余通知一致）。
+  window.LifeQuickNotice = setNotice;
 
   function updateReconnectButton() {
     const btn = document.getElementById('settings-reconnect');
@@ -2833,6 +2958,18 @@
       '<p class="settings-hint">新插入的图片自动压缩后存进「' + esc(assetsDirName()) + '」附件文件夹，MD 里只留引用；旧文件里的大内嵌图可一键外置瘦身。导出副本仍是自包含单文件。</p>' +
       '</section>' +
       '<section class="settings-section">' +
+      '<h3>界面字体</h3>' +
+      '<div class="settings-actions font-options" role="group" aria-label="选择界面字体">' +
+      fontOptionsHtml() +
+      '</div>' +
+      '<div class="settings-actions">' +
+      '<button type="button" class="btn btn-sm" id="settings-font-import">导入字体文件</button>' +
+      '<input type="file" id="settings-font-file" accept=".ttf,.otf,.woff,.woff2" multiple hidden>' +
+      '</div>' +
+      '<p class="settings-status" id="settings-font-status" hidden></p>' +
+      '<p class="settings-hint">整站正文与标题跟随所选字体，按钮文字即实际效果。内置字体全部系统自带，零下载零联网；也可以导入自己的 ttf / otf / woff / woff2 字体文件（只存本机，点字体右侧 × 删除）。选择随 MD 文件保存；自定义字体的文件本身不随 MD 同步，换设备需重新导入字体文件。</p>' +
+      '</section>' +
+      '<section class="settings-section">' +
       '<h3>生日与日历范围</h3>' +
       '<p class="settings-status" id="settings-birthday-status"></p>' +
       '<div class="settings-actions">' +
@@ -2873,6 +3010,7 @@
     function close() {
       if (!overlay.isConnected) return;
       overlay.remove();
+      fontGroupRefresh = null;
       if (!document.querySelector('.expense-modal')) {
         document.body.classList.remove('modal-open');
       }
@@ -2940,6 +3078,46 @@
     });
     overlay.querySelector('#settings-birthday').addEventListener('click', function () {
       run(function () { openBirthdayModal(false); });
+    });
+    const fontGroup = overlay.querySelector('.font-options');
+    const fontStatus = overlay.querySelector('#settings-font-status');
+    function refreshFontGroup() {
+      fontGroup.innerHTML = fontOptionsHtml();
+      customFonts.forEach(function (rec) { ensureCustomFont(rec.id); });
+      if (fontStatus) {
+        const missing = CUSTOM_FONT_ID_RE.test(state.font) && !customFontById(state.font);
+        fontStatus.textContent = missing
+          ? '文件里选择的自定义字体「' + (state.fontName || '未命名') + '」尚未在本机导入，当前按默认字体显示；导入字体文件后自动恢复。'
+          : '';
+        fontStatus.hidden = !missing;
+      }
+    }
+    fontGroupRefresh = refreshFontGroup;
+    refreshFontGroup();
+    fontGroup.addEventListener('click', function (event) {
+      const rm = event.target.closest('.font-remove');
+      if (rm) { removeCustomFont(rm.dataset.remove); return; }
+      const btn = event.target.closest('.font-option');
+      if (!btn || btn.dataset.font === state.font) return;
+      applyFont(btn.dataset.font);
+      refreshFontGroup();
+      markDirty();
+    });
+    fontGroup.addEventListener('keydown', function (event) {
+      if ((event.key === 'Enter' || event.key === ' ') &&
+          event.target.classList && event.target.classList.contains('font-remove')) {
+        event.preventDefault();
+        removeCustomFont(event.target.dataset.remove);
+      }
+    });
+    const fontFileInput = overlay.querySelector('#settings-font-file');
+    overlay.querySelector('#settings-font-import').addEventListener('click', function () {
+      fontFileInput.click();
+    });
+    fontFileInput.addEventListener('change', function () {
+      const files = Array.prototype.slice.call(fontFileInput.files || []);
+      fontFileInput.value = '';
+      if (files.length) importFontFiles(files);
     });
     const updCheckBtn = overlay.querySelector('#settings-update-check');
     if (updCheckBtn) updCheckBtn.addEventListener('click', function () { checkForUpdate(true); });
@@ -3027,6 +3205,23 @@
     // 未识别章节同样随文件走：读回即保留，写回不丢。
     state.passthrough = parsed.passthrough || [];
     if (parsed.color) state.color = parsed.color;
+    // 自定义色板随文件走：文件里有就用文件的；没有则保留本机色板并随下次落盘补写。
+    if (parsed.customColors) {
+      state.customColors = parsed.customColors;
+      buildSwatches();
+    }
+    // 界面字体随文件走：文件里有就用文件的；没有则保留本机选择并随下次落盘补写。
+    // 自定义字体 id 也接受：本机没有字体文件时先按默认显示，导入后自动接回。
+    if (parsed.font) {
+      state.font = parsed.font;
+      if (CUSTOM_FONT_ID_RE.test(parsed.font)) {
+        if (parsed.fontName) state.fontName = parsed.fontName;
+      } else {
+        state.fontName = '';
+      }
+    }
+    // 翻译快捷键随文件走：文件里有就用文件的；没有则保留本机选择并随下次落盘补写。
+    if (parsed.translateHotkey && window.LifeTranslate) LifeTranslate.restoreHotkey(parsed.translateHotkey);
     // 生日随文件走：文件里有就用文件的；没有则保留本机设置并补写进文件。
     if (parsed.birthday) {
       const type = parsed.birthdayType || 'solar';
@@ -3046,6 +3241,7 @@
     // 天聚中餐源 Key 与开关同理：文件里有就覆盖本机，没有则保留本机配置。
     if (parsed.tian && window.MealSource) MealSource.restoreTian(parsed.tian);
     applyTheme(state.color);
+    applyFont(state.font);
     maybeAskBirthday();
   }
 
@@ -3586,23 +3782,254 @@
     Array.prototype.forEach.call(swatchEl.children, function (btn) {
       btn.setAttribute('aria-pressed', String(btn.dataset.color === hex));
     });
+    colorWheelBtn.setAttribute('aria-pressed', String(state.customColors.indexOf(hex) !== -1));
 
     state.color = hex;
   }
 
+  // 应用界面字体：改 :root 的两个字体变量即可全站生效（正文 --font-sans、
+  // 标题/数字 --font-serif）；默认预设移除内联覆盖，回到样式表里的默认栈。
+  // 自定义字体：本机已导入就用注册的 FontFace；文件里带来但本机没有的 id
+  // 先按默认显示（保留 id / 名称），导入字体文件后自动恢复。
+  function applyFont(id) {
+    const root = document.documentElement;
+    let sans = '';
+    let serif = '';
+    if (CUSTOM_FONT_ID_RE.test(id)) {
+      state.font = id;
+      const rec = customFontById(id);
+      if (rec) {
+        state.fontName = rec.name;
+        sans = '"' + fontFamilyName(id) + '", ' + FONT_FALLBACK;
+        serif = sans;
+        ensureCustomFont(id);
+      }
+    } else {
+      const preset = fontPreset(id);
+      state.font = preset.id;
+      state.fontName = '';
+      sans = preset.sans;
+      serif = preset.serif;
+    }
+    if (sans) {
+      root.style.setProperty('--font-sans', sans);
+      root.style.setProperty('--font-serif', serif);
+    } else {
+      root.style.removeProperty('--font-sans');
+      root.style.removeProperty('--font-serif');
+    }
+  }
+
+  // 按需注册自定义字体：从 IndexedDB 取二进制 → FontFace.load() → 加入 document.fonts。
+  // 只在选中 / 打开设置面板时加载，启动时不读任何字体二进制，不拖慢首屏。
+  function ensureCustomFont(id) {
+    if (registeredFonts.has(id)) return Promise.resolve(registeredFonts.get(id));
+    if (loadingFonts.has(id) || !customFontById(id)) return Promise.resolve(null);
+    loadingFonts.add(id);
+    return getFontData(id).then(function (buffer) {
+      loadingFonts.delete(id);
+      if (!buffer || !customFontById(id)) return null;
+      const face = new FontFace(fontFamilyName(id), buffer);
+      return face.load().then(function () {
+        document.fonts.add(face);
+        registeredFonts.set(id, face);
+        if (state.font === id) applyFont(id);
+        return face;
+      });
+    }).catch(function () {
+      loadingFonts.delete(id);
+      return null;
+    });
+  }
+
+  function fontOptionsHtml() {
+    const presets = FONT_PRESETS.map(function (preset) {
+      return '<button type="button" class="btn btn-sm font-option" data-font="' + preset.id +
+        '" aria-pressed="' + String(preset.id === state.font) + '"' +
+        (preset.sans ? ' style="font-family:' + preset.sans.replace(/"/g, '&quot;') + '"' : '') +
+        '>' + preset.name + '</button>';
+    }).join('');
+    const customs = customFonts.map(function (rec) {
+      return '<button type="button" class="btn btn-sm font-option font-custom" data-font="' + rec.id +
+        '" aria-pressed="' + String(rec.id === state.font) +
+        '" style="font-family:' + fontFamilyName(rec.id) + ', sans-serif">' + esc(rec.name) +
+        '<span class="font-remove" data-remove="' + rec.id + '" role="button" tabindex="0" aria-label="删除字体 ' +
+        esc(rec.name) + '" title="删除该字体">×</span></button>';
+    }).join('');
+    return presets + customs;
+  }
+
+  async function importFontFiles(files) {
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files[i];
+      const name = String(file.name || '').replace(/\.(ttf|otf|woff2?)$/i, '')
+        .replace(/[\r\n]+/g, ' ').trim().slice(0, 40) || '导入字体';
+      if (!/\.(ttf|otf|woff2?)$/i.test(file.name || '')) {
+        setNotice('「' + name + '」不是支持的字体文件（ttf / otf / woff / woff2）', true);
+        continue;
+      }
+      if (file.size > FONT_FILE_MAX) {
+        setNotice('「' + name + '」超过 50MB，未导入', true);
+        continue;
+      }
+      try {
+        const buffer = await file.arrayBuffer();
+        // 同名视为更新同一字体；文件里带来的未导入 id 优先接回，恢复跨设备选择。
+        const sameName = customFonts.find(function (rec) { return rec.name === name; });
+        let id;
+        if (sameName) id = sameName.id;
+        else if (CUSTOM_FONT_ID_RE.test(state.font) && !customFontById(state.font)) id = state.font;
+        else id = newFontId();
+        const face = new FontFace(fontFamilyName(id), buffer);
+        await face.load(); // 解析失败在这里抛出，不会写入任何存储
+        const old = registeredFonts.get(id);
+        if (old) { document.fonts.delete(old); registeredFonts.delete(id); }
+        await putFontData(id, buffer);
+        document.fonts.add(face);
+        registeredFonts.set(id, face);
+        if (!sameName) customFonts.push({ id: id, name: name });
+        saveCustomFontMeta();
+        applyFont(id);
+        markDirty();
+        if (fontGroupRefresh) fontGroupRefresh();
+        setNotice('已导入字体「' + name + '」并应用', false);
+      } catch (err) {
+        setNotice('「' + name + '」导入失败：' + (err && err.message ? err.message : '不是有效的字体文件'), true);
+      }
+    }
+  }
+
+  function removeCustomFont(id) {
+    const rec = customFontById(id);
+    if (!rec) return;
+    customFonts = customFonts.filter(function (item) { return item.id !== id; });
+    saveCustomFontMeta();
+    const face = registeredFonts.get(id);
+    if (face) { document.fonts.delete(face); registeredFonts.delete(id); }
+    deleteFontData(id).catch(function () { /* 本机存储清理失败不影响使用 */ });
+    if (state.font === id) applyFont('default');
+    markDirty();
+    if (fontGroupRefresh) fontGroupRefresh();
+    setNotice('已删除字体「' + rec.name + '」', false);
+  }
+
+  function isPresetColor(hex) {
+    return PRESETS.some(function (preset) { return preset.color === hex; });
+  }
+
   function buildSwatches() {
     swatchEl.innerHTML = PRESETS.map(function (preset) {
-      return '<button type="button" class="swatch" aria-pressed="false" aria-label="主题色：' +
+      return '<button type="button" class="swatch" aria-pressed="' +
+        String(preset.color === state.color) + '" aria-label="主题色：' +
         preset.name + '" title="' + preset.name + '" data-color="' + preset.color +
         '" style="--sw:' + preset.color + '"></button>';
     }).join('');
+    buildColorWheel();
+  }
 
-    swatchEl.addEventListener('click', function (event) {
-      const btn = event.target.closest('.swatch');
-      if (!btn) return;
-      applyTheme(btn.dataset.color);
-      markDirty();
-    });
+  // 颜色圈：按色相把各自定义色排到色环对应角度，相邻颜色平滑过渡（无硬边扇形），
+  // 按亮度掺白柔化避免深黑色块，中心叠珠光高光；越多颜色圈越丰富。
+  function hueOf(hex) {
+    const rgb = hexToRgb(hex).map(function (v) { return v / 255; });
+    const max = Math.max(rgb[0], rgb[1], rgb[2]);
+    const min = Math.min(rgb[0], rgb[1], rgb[2]);
+    const delta = max - min;
+    if (delta === 0) return 0;
+    let h;
+    if (max === rgb[0]) h = ((rgb[1] - rgb[2]) / delta) % 6;
+    else if (max === rgb[1]) h = (rgb[2] - rgb[0]) / delta + 2;
+    else h = (rgb[0] - rgb[1]) / delta + 4;
+    return ((h * 60) + 360) % 360;
+  }
+
+  function buildColorWheel() {
+    const colors = state.customColors;
+    const count = colors.length;
+    colorWheelBtn.classList.toggle('is-empty', count === 0);
+    if (count === 0) {
+      colorWheelBtn.style.removeProperty('--sw');
+      colorWheelBtn.style.background = '';
+    } else {
+      const entries = colors.map(function (hex, i) {
+        const rgb = hexToRgb(hex);
+        return { hex: hex, hue: hueOf(hex), gray: rgb[0] === rgb[1] && rgb[1] === rgb[2], order: i, angle: 0 };
+      });
+      const chromatic = entries.filter(function (e) { return !e.gray; })
+        .sort(function (a, b) { return a.hue - b.hue || a.order - b.order; });
+      chromatic.forEach(function (e) { e.angle = e.hue; });
+      // 无彩色（黑白灰）没有色相：均分插进相邻彩色之间最大的几个色相空隙
+      const grays = entries.filter(function (e) { return e.gray; });
+      if (grays.length) {
+        const gaps = chromatic.length
+          ? chromatic.map(function (e, i) {
+              const next = chromatic[(i + 1) % chromatic.length];
+              let span = next.hue - e.hue;
+              if (span <= 0) span += 360;
+              return { start: e.hue, span: span };
+            }).sort(function (a, b) { return b.span - a.span; })
+          : [{ start: 0, span: 360 }];
+        grays.forEach(function (e, i) {
+          const gap = gaps[i % gaps.length];
+          const slot = Math.floor(i / gaps.length) + 1;
+          const slots = Math.floor((grays.length - 1 - (i % gaps.length)) / gaps.length) + 2;
+          e.angle = (gap.start + gap.span * slot / slots) % 360;
+        });
+      }
+      entries.sort(function (a, b) { return a.angle - b.angle || a.order - b.order; });
+      // 每色一个 stop，相邻 stop 之间由浏览器平滑插值；深色多掺白、浅色少掺，
+      // 整圈亮度均匀，不再出现生硬色块；首尾同色闭合保证 0°/360° 无缝。
+      const stops = entries.map(function (e) {
+        const soft = mix(e.hex, '#ffffff', Math.min(0.5, 0.18 + (1 - luminance(e.hex)) * 0.35));
+        return soft + ' ' + e.angle.toFixed(1) + 'deg';
+      });
+      stops.push(stops[0].replace(/ [\d.]+deg$/, ' 360deg'));
+      colorWheelBtn.style.background =
+        'radial-gradient(circle at 32% 28%, rgba(255,255,255,0.85), rgba(255,255,255,0.25) 36%, rgba(255,255,255,0) 62%), ' +
+        'conic-gradient(' + stops.join(', ') + ')';
+    }
+    colorWheelBtn.setAttribute('aria-pressed', String(colors.indexOf(state.color) !== -1));
+    colorWheelBtn.setAttribute('aria-label', count
+      ? '自定义颜色圈（' + count + ' 个颜色，点击展开）'
+      : '自定义颜色圈（暂无自定义颜色）');
+    colorWheelBtn.title = count ? '自定义颜色 · ' + count + ' 个' : '自定义颜色圈';
+    if (!colorPanel.hidden) renderColorPanel();
+  }
+
+  function renderColorPanel() {
+    const parts = ['<p class="color-panel-title">自定义颜色 · 点击应用，右键/长按删除</p>'];
+    if (state.customColors.length) {
+      parts.push('<div class="color-panel-grid" role="group" aria-label="自定义颜色列表">' +
+        state.customColors.map(function (hex) {
+          return '<button type="button" class="swatch swatch-custom" aria-pressed="' +
+            String(hex === state.color) + '" aria-label="自定义主题色 ' + hex +
+            '（右键或长按删除）" title="' + hex + ' · 右键/长按删除" data-color="' + hex +
+            '" style="--sw:' + hex + '"></button>';
+        }).join('') + '</div>');
+    } else {
+      parts.push('<p class="color-panel-empty">还没有自定义颜色，点右侧「+」取色后会自动收进颜色圈。</p>');
+    }
+    colorPanel.innerHTML = parts.join('');
+  }
+
+  function closeColorPanel() {
+    colorPanel.hidden = true;
+    colorWheelBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  // 「+」选定颜色后自动收进颜色圈：与预设重复或已收藏的不重复占位。
+  function rememberCustomColor(hex) {
+    if (isPresetColor(hex) || state.customColors.indexOf(hex) !== -1) return;
+    state.customColors.push(hex);
+    buildColorWheel();
+  }
+
+  function removeCustomColor(hex) {
+    const index = state.customColors.indexOf(hex);
+    if (index === -1) return;
+    if (!window.confirm('删除自定义颜色 ' + hex + '？当前主题色不受影响。')) return;
+    state.customColors.splice(index, 1);
+    buildColorWheel();
+    markDirty();
   }
 
   /* ---------------- 渲染工具 ---------------- */
@@ -4683,7 +5110,7 @@
       // 每 256KB 让出一次主线程：几 MB 图片的纯 JS 哈希不再一次性卡死页面，
       // 也不至于每 64 字节一个宏任务把哈希拖成分钟级。
       if ((off & 0x3FFFF) === 0 && off > 0) {
-        await new Promise(function (resolve) { setTimeout(resolve, 0); });
+        await yieldToMain();
       }
       for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(off + i * 4, false);
       for (let i = 16; i < 64; i += 1) {
@@ -5688,18 +6115,6 @@
     return changed;
   }
 
-  // 触屏判定：pointer:coarse 之外补 maxTouchPoints——安卓 WebView / 部分
-  // 国产浏览器媒体查询不报 coarse，只按它判断会漏掉手机端插图按钮。
-  function isTouchDevice() {
-    return (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
-      (navigator.maxTouchPoints || 0) > 0;
-  }
-  // 剪贴板读图能力：需要安全上下文 + Clipboard.read（安卓 Chrome/WebView 有；
-  // iOS Safari 只给读文本授权弹窗，不提供位图，不展示该入口避免必然失败）。
-  function canReadClipboardImages() {
-    return !!(window.isSecureContext && navigator.clipboard &&
-      typeof navigator.clipboard.read === 'function');
-  }
 
   function bindVditorField(host, getValue, setValue, height, placeholder) {
     if (!host) return null;
@@ -5864,6 +6279,209 @@
         };
         setTimeout(retryCommit, 150);
       }
+      // 快捷选项框：包裹语法（加粗 / 斜体 / 高亮 / 删除线 / 行内代码 / 链接 / 公式）。
+      // 有选区：flanking 修复后整体 insertMD(before+选区+after)，Vditor 先删选区再插入。
+      //   修复两类「点了没反应」：① 选区首尾空白被卷进标记（** 文字 **）；
+      //   ② 中文引号等标点紧贴标记（**「文字」**）不满足 CommonMark flanking，
+      //   在标记外侧补一个空格使其可解析。跨空行的多段选区逐段包裹，不被拆散。
+      // 空选区：插一对标记 + 占位文本并选中占位，首次键入即替换——等效
+      // 「光标停在标记中间等待输入」，且避免 **** / ==== 被解析成分隔线。
+      function wrapAtCaret(before, after, placeholder) {
+        const s = window.getSelection();
+        let sel = '';
+        let prev = '';
+        let next = '';
+        if (s && s.rangeCount && !s.isCollapsed && host.contains(s.anchorNode)) {
+          const range = s.getRangeAt(0);
+          sel = s.toString().replace(/[​﻿]/g, '');
+          const sn = range.startContainer;
+          const en = range.endContainer;
+          if (sn.nodeType === 3 && range.startOffset > 0) prev = sn.textContent.charAt(range.startOffset - 1);
+          if (en.nodeType === 3 && range.endOffset < en.textContent.length) next = en.textContent.charAt(range.endOffset);
+        }
+        if (sel && sel.trim()) {
+          const flank = window.MdQuick && window.MdQuick.flankWrap;
+          const parts = sel.split(/\n{2,}/);
+          const wrapped = parts.map(function (p) {
+            return flank ? flank(p, before, after, parts.length > 1 ? '' : prev, parts.length > 1 ? '' : next)
+                         : before + p + after;
+          }).join('\n\n');
+          // 单段且 flanking 修复带了首尾空格时走 insertText：Vditor insertMD
+          // 对单段内容会 trim 首尾空白，空格被剥掉后标点紧贴标记仍解析失败；
+          // insertText 原样保留空格，spin 解析成行内节点（与键入同链路）。
+          if (parts.length === 1 && /^\s|\s$/.test(wrapped)) {
+            document.execCommand('insertText', false, wrapped);
+          } else {
+            insertMarkdownAtCaret(wrapped);
+          }
+          return;
+        }
+        const ph = placeholder || '文字';
+        insertMarkdownAtCaret(before + ph + after);
+        setTimeout(function () {
+          const pre = host.querySelector('.vditor-ir pre.vditor-reset');
+          if (!pre) return;
+          const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+          let node;
+          let last = null;
+          while ((node = walker.nextNode())) {
+            if (node.textContent.indexOf(ph) >= 0) last = node;
+          }
+          if (!last) return;
+          const idx = last.textContent.lastIndexOf(ph);
+          const r = document.createRange();
+          r.setStart(last, idx);
+          r.setEnd(last, idx + ph.length);
+          const s2 = window.getSelection();
+          s2.removeAllRanges();
+          s2.addRange(r);
+        }, 0);
+      }
+      // 快捷选项框：行首前缀（标题 / 无序 / 有序 / 任务 / 引用）。
+      // 在 IR DOM 上定位光标 / 选区覆盖的块，取其 Markdown 经 transformLines
+      // 改写后重新渲染替换，再走与 Tab 缩进相同的取值写回链路。
+      // 列表按 li 粒度处理：只改选中项，嵌套子列表原样保留；有序 / 无序 /
+      // 任务互转由 Lute 拆成相邻列表容器，序号正确。
+      function irPre() { return host.querySelector('.vditor-ir pre.vditor-reset'); }
+      function topBlock(node, pre) {
+        let el = node && node.nodeType === 1 ? node : node && node.parentElement;
+        while (el && el.parentElement !== pre) el = el.parentElement;
+        return el;
+      }
+      function caretToEnd(el) {
+        if (!el) return;
+        // 列表容器：光标落在最后一个 li 自身文字末尾（子列表之前），
+        // 放在容器末尾会落在 li 之外，下次行级操作判定不到受影响项。
+        if (el.tagName === 'UL' || el.tagName === 'OL') {
+          const lis = el.querySelectorAll(':scope > li');
+          el = lis[lis.length - 1] || el;
+        }
+        const sel = window.getSelection();
+        const r = document.createRange();
+        const ownSub = el.querySelector ? el.querySelector(':scope > ul, :scope > ol') : null;
+        if (ownSub) {
+          r.setStart(el, 0);
+          r.setEndBefore(ownSub);
+        } else {
+          r.selectNodeContents(el);
+        }
+        r.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      }
+      function commitAfterDomEdit() {
+        if (!ready) return;
+        const value = currentMarkdown();
+        if (value === null) return;
+        setValue(value);
+        markDirty();
+        scheduleImageUpgrade();
+      }
+      let quickLute = null;
+      function lineAtCaret(prefix, opts) {
+        const pre = irPre();
+        if (!pre) { insertMarkdownAtCaret(prefix); return; }
+        const sel = window.getSelection();
+        const lute = quickLute || (window.Lute && window.Lute.New ? (quickLute = window.Lute.New()) : null);
+        const transform = window.MdQuick && window.MdQuick.transformLines;
+        if (!sel || !sel.rangeCount || !host.contains(sel.anchorNode) || !lute || !transform) {
+          insertMarkdownAtCaret(prefix);
+          return;
+        }
+        const range = sel.getRangeAt(0);
+        // 收集受影响的顶层块；折叠光标只取所在块，避免误伤相邻块。
+        let blocks;
+        if (range.collapsed) {
+          const b = topBlock(range.startContainer, pre);
+          blocks = b ? [b] : [];
+        } else {
+          blocks = Array.prototype.filter.call(pre.children, function (b) {
+            try { return range.intersectsNode(b); } catch (err) { return false; }
+          });
+        }
+        if (!blocks.length) { insertMarkdownAtCaret(prefix); return; }
+        let firstNew = null;
+        blocks.forEach(function (block) {
+          // 结构块（表格 / 代码块 / 公式块 / mermaid 等）不做行前缀变换：
+          // 它们的 md 是多行结构，逐行加前缀会把表格拆成列表、代码块拆成标题。
+          const tag = block.tagName;
+          if (!/^(P|H[1-6]|UL|OL|BLOCKQUOTE)$/.test(tag)) return;
+          let newNodes;
+          if (block.tagName === 'UL' || block.tagName === 'OL') {
+            const lis = Array.prototype.filter.call(block.children, function (c) { return c.tagName === 'LI'; });
+            const affected = lis.filter(function (li) {
+              try { return range.collapsed ? li.contains(range.startContainer) : range.intersectsNode(li); }
+              catch (err) { return false; }
+            });
+            if (!affected.length) return;
+            const md = lute.VditorIRDOM2Md(block.outerHTML).replace(/\n+$/, '');
+            const lines = md.split('\n');
+            // 把每个顶层 li 映射到它的标记行（嵌套 / 续行归属前一个 li）。
+            let liIdx = -1;
+            const owner = lines.map(function (line) {
+              if (/^(?:[-*+]|\d+[.)])\s/.test(line)) liIdx += 1;
+              return liIdx;
+            });
+            const affectedSet = new Set(affected.map(function (li) { return lis.indexOf(li); }));
+            const targetIdx = [];
+            lines.forEach(function (line, i) {
+              if (owner[i] >= 0 && affectedSet.has(owner[i]) && /^(?:[-*+]|\d+[.)])\s/.test(line)) targetIdx.push(i);
+            });
+            const changed = transform(targetIdx.map(function (i) { return lines[i]; }), prefix, opts);
+            targetIdx.forEach(function (i, k) { lines[i] = changed[k]; });
+            newNodes = lute.Md2VditorIRDOM(lines.join('\n'));
+          } else {
+            let md = lute.VditorIRDOM2Md(block.outerHTML).replace(/\n+$/, '');
+            // 引用块转标题 / 列表：先剥掉 "> " 前缀再变换，避免 "# > 文字"。
+            if (block.tagName === 'BLOCKQUOTE' && prefix !== '> ') {
+              md = md.split('\n').map(function (l) { return l.replace(/^>\s?/, ''); }).join('\n');
+            }
+            const changed = transform(md.split('\n'), prefix, opts).join('\n');
+            if (changed === md) return;
+            newNodes = lute.Md2VditorIRDOM(changed);
+          }
+          if (!newNodes) return;
+          const tmp = document.createElement('div');
+          tmp.innerHTML = newNodes;
+          const frag = document.createDocumentFragment();
+          while (tmp.firstChild) frag.appendChild(tmp.firstChild);
+          const first = frag.firstElementChild;
+          block.parentElement.replaceChild(frag, block);
+          if (!firstNew) firstNew = first;
+        });
+        caretToEnd(firstNew);
+        commitAfterDomEdit();
+      }
+      // 快捷选项框：块级模板（表格 / 代码块 / 公式 / 分割线 / 脚注 / 流程图 / 定义列表）。
+      // 不走 insertMD：它对「渲染成单个 <p>」的模板（定义列表等）会拆成行内
+      // 插进当前段落。这里渲染成 IR DOM 后整体插到当前块之后，恒独立成块。
+      function blockAtCaret(md) {
+        const pre = irPre();
+        const lute = quickLute || (window.Lute && window.Lute.New ? (quickLute = window.Lute.New()) : null);
+        if (!pre || !lute) { insertMarkdownAtCaret(md); return; }
+        const tmp = document.createElement('div');
+        tmp.innerHTML = lute.Md2VditorIRDOM(md);
+        if (!tmp.firstElementChild) { insertMarkdownAtCaret(md); return; }
+        const sel = window.getSelection();
+        const anchor = sel && sel.rangeCount && host.contains(sel.anchorNode)
+          ? topBlock(sel.getRangeAt(0).startContainer, pre) : null;
+        const frag = document.createDocumentFragment();
+        const first = tmp.firstElementChild;
+        while (tmp.firstChild) frag.appendChild(tmp.firstChild);
+        if (anchor) anchor.parentElement.insertBefore(frag, anchor.nextSibling);
+        else pre.appendChild(frag);
+        caretToEnd(pre.contains(first) ? first : null);
+        commitAfterDomEdit();
+      }
+      // 快捷选项框：原地插入文本（转义反斜杠），走原生 insertText 触发 spin 写回。
+      function textAtCaret(text) {
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount || !host.contains(sel.anchorNode)) {
+          insertMarkdownAtCaret(text);
+          return;
+        }
+        document.execCommand('insertText', false, text);
+      }
       async function imageMarkdown(token, containerWidth) {
         const width = await imageNaturalWidth(token.blob);
         return '![粘贴图片](' + token.url + autoSizeTitle(width, containerWidth) + ')';
@@ -5960,107 +6578,6 @@
       host.addEventListener('drop', function (event) {
         interceptImageTransfer(event, event.dataTransfer);
       }, true);
-      // 手机软键盘剪贴板基本只传文本，paste/drop 在触屏上不可靠：
-      // 给触屏设备一个常驻「插入图片」按钮，点开三选一：从相册选择 /
-      // 拍照 / 读取剪贴板图片。相册与拍照走系统选择器，选中后与粘贴
-      // 完全相同的压缩 + 外置入库链路；剪贴板走 Clipboard API（安卓
-      // Chrome/WebView 长按复制图片后系统剪贴板里有位图，软键盘粘贴
-      // 只给文本，这里直接把位图读出来）。桌面不显示。
-      if (isTouchDevice()) {
-        const wrap = host.closest('.md-field') || host.parentElement;
-        if (wrap && !wrap.querySelector('.md-img-btn')) {
-          const picker = document.createElement('input');
-          picker.type = 'file';
-          picker.accept = 'image/*';
-          picker.multiple = true;
-          picker.hidden = true;
-          const camera = document.createElement('input');
-          camera.type = 'file';
-          camera.accept = 'image/*';
-          camera.setAttribute('capture', 'environment');
-          camera.hidden = true;
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'md-img-btn';
-          btn.title = '插入图片';
-          btn.setAttribute('aria-label', '插入图片');
-          btn.innerHTML =
-            '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
-            '<rect x="3.5" y="5" width="17" height="14" rx="2"/>' +
-            '<circle cx="9" cy="10" r="1.6"/>' +
-            '<path d="M4.5 17.5l4.5-4.5 3.5 3.5 3-3 4 4"/></svg>';
-          const menu = document.createElement('div');
-          menu.className = 'md-img-menu';
-          menu.hidden = true;
-          menu.innerHTML =
-            '<button type="button" data-act="album">从相册选择</button>' +
-            '<button type="button" data-act="camera">拍照</button>' +
-            (canReadClipboardImages() ?
-              '<button type="button" data-act="clipboard">读取剪贴板图片</button>' : '');
-          wrap.appendChild(picker);
-          wrap.appendChild(camera);
-          wrap.appendChild(btn);
-          wrap.appendChild(menu);
-          function closeMenu() {
-            menu.hidden = true;
-            document.removeEventListener('pointerdown', onDocDown, true);
-          }
-          function onDocDown(event) {
-            if (!menu.contains(event.target) && event.target !== btn &&
-                !btn.contains(event.target)) closeMenu();
-          }
-          btn.addEventListener('click', function () {
-            if (!menu.hidden) { closeMenu(); return; }
-            menu.hidden = false;
-            // 触屏/合成点击先派发 pointerdown 再 click：立即挂外部关闭监听
-            // 会把本次点击自己的事件流当成「点了外面」，菜单开了即关。
-            // 下一拍再挂监听，跳过当前事件循环。
-            setTimeout(function () {
-              if (!menu.hidden) document.addEventListener('pointerdown', onDocDown, true);
-            }, 0);
-          });
-          menu.addEventListener('click', function (event) {
-            const act = event.target && event.target.dataset ? event.target.dataset.act : '';
-            if (!act) return;
-            closeMenu();
-            if (act === 'album') picker.click();
-            else if (act === 'camera') camera.click();
-            else if (act === 'clipboard') readClipboardImage();
-          });
-          function onPicked(input) {
-            const files = Array.prototype.filter.call(input.files || [], function (f) {
-              return f && f.type.indexOf('image/') === 0;
-            });
-            input.value = '';
-            if (!files.length) return;
-            handleImagePaste(files, '', '').catch(function () {
-              setNotice('插入图片失败，请重试', true);
-            });
-          }
-          picker.addEventListener('change', function () { onPicked(picker); });
-          camera.addEventListener('change', function () { onPicked(camera); });
-          async function readClipboardImage() {
-            try {
-              const items = await navigator.clipboard.read();
-              const blobs = [];
-              for (let i = 0; i < items.length; i += 1) {
-                const type = items[i].types.find(function (t) {
-                  return t.indexOf('image/') === 0;
-                });
-                if (type) blobs.push(await items[i].getType(type));
-              }
-              if (!blobs.length) {
-                setNotice('剪贴板里没有图片：先在相册或聊天里长按图片选「复制」，再点这里读取', false);
-                return;
-              }
-              await handleImagePaste(blobs, '', '');
-            } catch (err) {
-              // 拒绝授权 / 页面失焦 / iOS 不支持：给出可操作的提示，不静默。
-              setNotice('读取剪贴板失败：请允许粘贴权限，或改用「从相册选择」', true);
-            }
-          }
-        }
-      }
       // 尺寸浮条：鼠标悬停图片即出现（移开稍作停留后收起）；
       // 点击图片仍是全屏放大，触屏没有悬停，关闭灯箱后补出浮条。
       function openEditorSizeBar(img) {
@@ -6409,6 +6926,19 @@
           }).catch(function () { /* 忽略 */ });
         }
       };
+      // 三端通用快捷选项框（md-quick.js）：右下角小按钮，点开插入
+      // 图片 / 语法（二级选项卡收录全部 Markdown 语法）。图片走与粘贴相同的入库链路。
+      if (window.MdQuick) {
+        const wrap = host.closest('.md-field') || host.parentElement;
+        if (wrap) window.MdQuick.attachVditor(wrap, {
+          wrap: wrapAtCaret,
+          line: lineAtCaret,
+          block: blockAtCaret,
+          text: textAtCaret,
+          image: function (files) { return handleImagePaste(files, '', ''); },
+          notice: setNotice
+        });
+      }
       vditorFields.push(field);
       vditorInstances.push(editor);
       return field;
@@ -6749,6 +7279,7 @@
       '" aria-label="年度收支，净收入 ' + formatCents(yearNet) + '">¥</button>' +
       planEntryMarkup() +
       worldEntryMarkup() +
+      translateEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (!yearReachable(prevYear) ? ' disabled' : '') + '>回顾上一年</button>' +
       '<div class="stepper">' +
@@ -6775,6 +7306,7 @@
     wireYearFinanceEntry(year);
     wirePlanEntry();
     wireWorldEntry();
+    wireTranslateEntry();
     wireMovieEntry(year);
     wireMusicEntry(year);
     wireRecipeEntry(year);
@@ -7044,6 +7576,7 @@
       '" aria-label="本月收支，净收入 ' + formatCents(monthNet) + '">¥</button>' +
       planEntryMarkup() +
       worldEntryMarkup() +
+      translateEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (prev ? '' : ' disabled') + '>回顾上个月</button>' +
       '<div class="stepper">' +
@@ -7072,6 +7605,7 @@
     wireMonthFinanceEntry(year, month);
     wirePlanEntry();
     wireWorldEntry();
+    wireTranslateEntry();
     wireMovieEntry(year, month);
     wireMusicEntry(year, month);
     wireRecipeEntry(year, month);
@@ -7147,6 +7681,7 @@
       '" aria-label="记账，今日净支出 ' + formatCents(expenseTotal) + '">¥</button>' +
       planEntryMarkup() +
       worldEntryMarkup() +
+      translateEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (prev ? '' : ' disabled') + '>回顾昨天</button>' +
       '<div class="stepper">' +
@@ -7235,6 +7770,7 @@
     wireExpenseEntry(year, month, day);
     wirePlanEntry();
     wireWorldEntry();
+    wireTranslateEntry();
     wireMovieEntry(year, month, day);
     wireMusicEntry(year, month, day);
     wireRecipeEntry(year, month, day);
@@ -7473,6 +8009,28 @@
     });
   }
 
+  // 翻译入口与记账同款小圆按钮：打开在线互译面板（中 / 英 / 日），
+  // 全局快捷键唤起悬浮卡片的逻辑在 translate.js，快捷键设置也在翻译面板里。
+  const TRANSLATE_ICON =
+    '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<path d="M4 5.5h8M8 3.5v2M6.3 5.5c.8 3.4 3.1 6.2 6.2 8"/>' +
+    '<path d="M10.8 5.5c-.9 3.7-3.5 6.9-7.3 8.7"/>' +
+    '<path d="M13.5 20.5l4-9.5 4 9.5M14.9 17.2h5.2"/>' +
+    '</svg>';
+
+  function translateEntryMarkup() {
+    return '<button type="button" class="expense-entry translate-entry" data-translate-open' +
+      ' aria-haspopup="dialog" title="翻译 · 中英 / 中日 / 日英在线互译"' +
+      ' aria-label="翻译，中英、中日、日英在线互译">' + TRANSLATE_ICON + '</button>';
+  }
+
+  function wireTranslateEntry() {
+    const button = app.querySelector('[data-translate-open]');
+    if (!button) return;
+    button.addEventListener('click', function () {
+      if (window.LifeTranslate) window.LifeTranslate.open();
+    });
+  }
   // path 为索引数组（如 [0, 2]）；返回对应节点或 null。
   function planNodeAt(path) {
     let list = state.plans;
@@ -8764,7 +9322,7 @@
       '<b>API Key (v3 auth)</b> 后，片名、简介、类型都会变成中文，筛选也更精确。' +
       'Key 会随日历 MD 文件一起保存，换浏览器导入同一个文件即可恢复；分享文件前请先清除 Key。</p>' +
       '<div class="movie-keyrow">' +
-      '<input id="movie-key-input" type="text" spellcheck="false" autocomplete="off" ' +
+      '<input id="movie-key-input" type="text" spellcheck="false" autocomplete="off" enterkeyhint="go" ' +
       'aria-label="TMDB API Key" placeholder="粘贴 TMDB API Key">' +
       '<button type="button" class="btn btn-sm btn-primary" id="movie-key-save">保存并切换</button>' +
       '<button type="button" class="btn btn-sm" id="movie-key-clear" hidden>清除 Key</button>' +
@@ -8777,7 +9335,7 @@
       '<div class="movie-toolbar">' +
       '<label class="movie-search"><svg viewBox="0 0 24 24" aria-hidden="true">' +
       '<circle cx="11" cy="11" r="6.4"/><path d="m16 16 4 4"/></svg>' +
-      '<input id="movie-search" type="search" placeholder="搜索片名、导演、演员、类型" autocomplete="off" aria-label="搜索电影">' +
+      '<input id="movie-search" type="search" placeholder="搜索片名、导演、演员、类型" autocomplete="off" enterkeyhint="search" aria-label="搜索电影">' +
       '</label>' +
       '<label class="movie-sort"><span>排序</span><select id="movie-sort" aria-label="排序方式">' +
       MOVIE_SORTS.map(function (item) {
@@ -9024,7 +9582,7 @@
       });
     });
     keyInput.addEventListener('keydown', function (event) {
-      if (event.key !== 'Enter') return;
+      if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       saveKey();
     });
@@ -10818,7 +11376,7 @@
       '<div class="movie-toolbar">' +
       '<label class="movie-search"><svg viewBox="0 0 24 24" aria-hidden="true">' +
       '<circle cx="11" cy="11" r="6.4"/><path d="m16 16 4 4"/></svg>' +
-      '<input id="music-search" type="search" placeholder="搜索歌名、歌手、专辑" autocomplete="off" aria-label="搜索音乐">' +
+      '<input id="music-search" type="search" placeholder="搜索歌名、歌手、专辑" autocomplete="off" enterkeyhint="search" aria-label="搜索音乐">' +
       '</label>' +
       '<label class="movie-sort"><span>排序</span><select id="music-sort" aria-label="排序方式">' +
       MUSIC_FEED_SORTS.map(function (item) {
@@ -12541,7 +13099,7 @@
       '<div class="movie-toolbar">' +
       '<label class="movie-search"><svg viewBox="0 0 24 24" aria-hidden="true">' +
       '<circle cx="11" cy="11" r="6.4"/><path d="m16 16 4 4"/></svg>' +
-      '<input id="meal-search" type="search" placeholder="搜索菜名 / 食材（我的食谱支持中文）" autocomplete="off" aria-label="搜索食谱">' +
+      '<input id="meal-search" type="search" placeholder="搜索菜名 / 食材（我的食谱支持中文）" autocomplete="off" enterkeyhint="search" aria-label="搜索食谱">' +
       '</label>' +
       '<label class="movie-sort"><span>排序</span><select id="meal-sort" aria-label="排序方式">' +
       MEAL_FEED_SORTS.map(function (item) {
@@ -13906,7 +14464,11 @@
       /^[A-Za-z0-9._-]{8,100}$/.test(tmdbKey) ? tmdbKey : '',
       amapKey, amapKey ? !!amapCfg.on : false,
       tianKey, tianKey ? !!tianCfg.on : false,
-      ghValid ? ghValid.owner + '/' + ghValid.repo + '|' + ghValid.branch + '|' + ghValid.path + '|' + ghValid.token : ''
+      ghValid ? ghValid.owner + '/' + ghValid.repo + '|' + ghValid.branch + '|' + ghValid.path + '|' + ghValid.token : '',
+      state.customColors.join(','),
+      state.font,
+      state.fontName,
+      window.LifeTranslate ? LifeTranslate.getHotkey() : ''
     ];
     // 导出时间戳分钟级变化：命中缓存但分钟翻了时只替换该行，不重建整片。
     if (sliceHit(mdSlices.header, fields)) {
@@ -13927,6 +14489,19 @@
       '- 导出时间：' + nowStamp(),
       '- 主题色：' + state.color
     ];
+    if (state.customColors.length) {
+      parts.push('- 自定义颜色：' + state.customColors.join(','));
+    }
+    if (state.font !== 'default') {
+      parts.push('- 界面字体：' + state.font);
+      if (CUSTOM_FONT_ID_RE.test(state.font) && state.fontName) {
+        parts.push('- 界面字体名：' + state.fontName);
+      }
+    }
+    const trHotkey = window.LifeTranslate ? LifeTranslate.getHotkey() : '';
+    if (trHotkey && !LifeTranslate.isDefaultHotkey(trHotkey)) {
+      parts.push('- 翻译快捷键：' + trHotkey);
+    }
     if (state.birthday) {
       parts.push('- 生日：' + state.birthday.y + '-' + pad2(state.birthday.m) + '-' + pad2(state.birthday.d));
       parts.push('- 生日历法：' + (state.birthdayType === 'lunar' ? '阴历' : '阳历'));
@@ -14210,8 +14785,26 @@
     return buildMarkdownWith(null);
   }
 
-  // 让出主线程：优先 scheduler.yield / setTimeout(0)，保证渲染与输入插得进来。
+  // 让出主线程：优先 scheduler.yield，其次 MessageChannel。
+  // 不用 setTimeout(0)：嵌套超过 5 层后被浏览器钳到 ≥4ms，MB 级文件的
+  // 解析/生成要让出数百次，实测（4x CPU）每次让出 ~17ms，13MB 打开被拖到 10s。
+  // MessageChannel 的 macrotask 无钳制（同批实测 200 次共 18ms），渲染与输入照常插队。
+  const yieldChannel = typeof MessageChannel === 'function' ? new MessageChannel() : null;
+  const yieldQueue = [];
+  if (yieldChannel) {
+    yieldChannel.port1.onmessage = function () {
+      const resolve = yieldQueue.shift();
+      if (resolve) resolve();
+    };
+  }
   function yieldToMain() {
+    if (globalThis.scheduler && typeof scheduler.yield === 'function') return scheduler.yield();
+    if (yieldChannel) {
+      return new Promise(function (resolve) {
+        yieldQueue.push(resolve);
+        yieldChannel.port2.postMessage(0);
+      });
+    }
     return new Promise(function (resolve) { setTimeout(resolve, 0); });
   }
 
@@ -14236,6 +14829,10 @@
     state.localMusic = [];
     const localHashes = new Set(); // 本地音乐按 hash 判重：Set 替代逐条 some 的 O(n²)
     let color = null;
+    let customColors = null;
+    let font = null;
+    let fontName = null;
+    let translateHotkey = null;
     let birthday = null;
     let birthdayType = null;
     let tmdbKey = null;
@@ -14480,6 +15077,21 @@
           }
           match = /^-\s*主题色：\s*(#[0-9a-fA-F]{6})\s*$/.exec(line);
           if (match) color = match[1].toLowerCase();
+          match = /^-\s*自定义颜色：\s*(#[0-9a-fA-F]{6}(?:\s*,\s*#[0-9a-fA-F]{6})*)\s*$/.exec(line);
+          if (match) {
+            customColors = [];
+            match[1].split(',').forEach(function (part) {
+              const hex = part.trim().toLowerCase();
+              if (!isPresetColor(hex) && customColors.indexOf(hex) === -1) customColors.push(hex);
+            });
+          }
+          match = /^-\s*界面字体：\s*([A-Za-z]{1,20})\s*$/.exec(line);
+          if (match && (fontPreset(match[1]).id === match[1] || FONT_ALIASES[match[1]] ||
+              CUSTOM_FONT_ID_RE.test(match[1]))) font = match[1];
+          match = /^-\s*界面字体名：\s*(.{1,60}?)\s*$/.exec(line);
+          if (match) fontName = match[1];
+          match = /^-\s*翻译快捷键：\s*([A-Za-z0-9+]{2,40})\s*$/.exec(line);
+          if (match && window.LifeTranslate && LifeTranslate.normalizeHotkey(match[1])) translateHotkey = match[1];
           match = /^-\s*生日：\s*(\d{4})-(\d{1,2})-(\d{1,2})\s*$/.exec(line);
           if (match) {
             birthday = { y: Number(match[1]), m: Number(match[2]), d: Number(match[3]) };
@@ -14524,7 +15136,6 @@
         planLines = [];
         return;
       }
-
       // 其他未识别的二级标题：进入原样保留模式（含子标题与正文）。
       if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|电影笔记|想听的音乐|听过的音乐|想做的食谱|做过的食谱|我的食谱|本地音乐|年度\s*[·・])/.test(line)) {
         flush();
@@ -14844,6 +15455,10 @@
       return {
         years: years,
         color: color,
+        customColors: customColors,
+        font: font,
+        fontName: fontName,
+        translateHotkey: translateHotkey,
         birthday: birthday,
         birthdayType: birthdayType,
         tmdbKey: tmdbKey,
@@ -15308,6 +15923,8 @@
 
   buildSwatches();
   applyTheme(state.color);
+  loadCustomFontMeta();
+  applyFont(state.font);
 
   const initialDate = new Date();
   todayHint.textContent = '今天 ' + initialDate.getFullYear() + ' 年 ' +
@@ -15317,6 +15934,70 @@
     applyTheme(colorInput.value);
     markDirty();
   });
+  // change 在取色器选定 / 关闭时触发：把最终颜色收进色板（input 拖动预览不收藏）。
+  colorInput.addEventListener('change', function () {
+    applyTheme(colorInput.value);
+    rememberCustomColor(colorInput.value);
+    markDirty();
+  });
+
+  swatchEl.addEventListener('click', function (event) {
+    const btn = event.target.closest('.swatch');
+    if (!btn) return;
+    applyTheme(btn.dataset.color);
+    markDirty();
+  });
+
+  // 颜色圈：点击展开 / 收起自定义颜色面板
+  colorWheelBtn.addEventListener('click', function () {
+    const open = colorPanel.hidden;
+    colorPanel.hidden = !open;
+    colorWheelBtn.setAttribute('aria-expanded', String(open));
+    if (open) renderColorPanel();
+  });
+  document.addEventListener('click', function (event) {
+    if (colorPanel.hidden) return;
+    if (event.target.closest('.color-wheel')) return;
+    closeColorPanel();
+  });
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape' && !colorPanel.hidden) closeColorPanel();
+  });
+
+  let customPressTimer = null;
+  let customLongPressed = false;
+  colorPanel.addEventListener('click', function (event) {
+    // 长按删除后松手会补发一次 click：吞掉，避免刚删完又切主题。
+    if (customLongPressed) { customLongPressed = false; return; }
+    const btn = event.target.closest('.swatch-custom');
+    if (!btn) return;
+    applyTheme(btn.dataset.color);
+    Array.prototype.forEach.call(colorPanel.querySelectorAll('.swatch-custom'), function (el) {
+      el.setAttribute('aria-pressed', String(el === btn));
+    });
+    markDirty();
+  });
+  colorPanel.addEventListener('contextmenu', function (event) {
+    const btn = event.target.closest('.swatch-custom');
+    if (!btn) return;
+    event.preventDefault();
+    clearTimeout(customPressTimer);
+    removeCustomColor(btn.dataset.color);
+  });
+  // 安卓没有右键：长按 550ms 同样删除自定义颜色。
+  colorPanel.addEventListener('touchstart', function (event) {
+    const btn = event.target.closest('.swatch-custom');
+    if (!btn) return;
+    customLongPressed = false;
+    clearTimeout(customPressTimer);
+    customPressTimer = setTimeout(function () {
+      customLongPressed = true;
+      removeCustomColor(btn.dataset.color);
+    }, 550);
+  }, { passive: true });
+  ['touchmove', 'touchend', 'touchcancel'].forEach(function (name) {
+    colorPanel.addEventListener(name, function () { clearTimeout(customPressTimer); }, { passive: true });
+  });
 
   settingsBtn.addEventListener('click', openSettings);
 
@@ -15325,6 +16006,24 @@
     const file = fileInput.files && fileInput.files[0];
     fileInput.value = '';
     importTextFile(file);
+  });
+
+  // 英文输入保护（全站输入框）：手机键盘的自动大写 / 自动纠错 / 智能标点会悄悄
+  // 改写英文与 markdown 标记（首字母强制大写、直引号变弯引号、双空格变句号、
+  // "-" 被替换成 "—"）。index.html 已在 <html> 上关闭 autocorrect / autocapitalize，
+  // 支持属性继承的引擎全站生效；这里 focusin 兜底不继承的引擎（旧 WebKit），
+  // 并覆盖 Vditor spin 重建后的可编辑节点与动态创建的浮层输入框。
+  // 单行输入与富文本同时关拼写检查（中英混排 / 代码片段满屏红线只是噪音）；
+  // 多行正文保留拼写检查辅助英文书写。中文输入法忽略这些属性，零影响。
+  document.addEventListener('focusin', function (event) {
+    const el = event.target;
+    if (!el || !el.setAttribute) return;
+    const tag = el.tagName;
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !el.isContentEditable) return;
+    if (tag === 'INPUT' && !/^(text|search|password|email|url)$/.test(el.type)) return;
+    if (el.getAttribute('autocorrect') !== 'off') el.setAttribute('autocorrect', 'off');
+    if (el.getAttribute('autocapitalize') !== 'off') el.setAttribute('autocapitalize', 'off');
+    if (tag !== 'TEXTAREA' && !el.hasAttribute('spellcheck')) el.setAttribute('spellcheck', 'false');
   });
 
   document.addEventListener('keydown', function (event) {
@@ -15399,6 +16098,8 @@
   // 高德 Key / 开关变更（世界地图图源面板）：置脏后随既有通道落盘与云同步，
   // buildMarkdown 会把头部两行一并写入或删除。
   window.addEventListener('life:amap-change', markDirty);
+  // 翻译快捷键变更（翻译面板）：置脏后随既有通道落盘与云同步。
+  window.addEventListener('life:translate-change', markDirty);
   render();
   if (window.MusicPlayerUI) MusicPlayerUI.mountMiniBar();
   openMovieFromQuery();

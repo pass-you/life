@@ -773,7 +773,7 @@
       '<div class="plan-graph-search" id="plan-graph-search-wrap">' +
       '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m16 16 4.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>' +
       '<div class="plan-graph-ph" id="plan-graph-ph" aria-hidden="true"><span id="plan-graph-ph-text">输入搜索关键词</span></div>' +
-      '<input type="text" id="plan-graph-query" aria-label="搜索节点" autocomplete="off">' +
+      '<input type="text" id="plan-graph-query" aria-label="搜索节点" autocomplete="off" enterkeyhint="search">' +
       '<button type="button" class="plan-graph-searchbtn" id="plan-graph-searchbtn" aria-label="搜索">搜索</button>' +
       '<div class="plan-graph-results" id="plan-graph-results" hidden></div>' +
       '</div>' +
