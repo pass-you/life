@@ -1,16 +1,16 @@
 {
-  "version": "1.2.29",
-  "notes": "v1.2.29",
+  "version": "1.2.30",
+  "notes": "v1.2.30 手机端卡顿修复：云端同步不再整页卡住——清单去重改索引化、MD生成分片缓存、生成/解析/base64分批让出主线程，13MB大文件导入98秒冻结→0.5秒；食谱来源筛选（全部/我的食谱）与电影笔记随包发布",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 19470929,
-    "sha256": "994477f53c49e5b226b8547586065d6e9df07c59911a0925d583f4a87e6d924a"
+    "size": 16862009,
+    "sha256": "6bcde7cf8dd8573e5f21d22b6259339ef7c5d6e3511591ab31dc29f2deee40fd"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 5957743,
-    "sha256": "8101c24e8654066bb24b211857255ba7d936eb2a2564f250eddc12fc8d441c2e"
+    "size": 5965727,
+    "sha256": "f954811a9443c7e56d100f44b2013de166552b9228cc73939af5d57957f91c81"
   }
 }
