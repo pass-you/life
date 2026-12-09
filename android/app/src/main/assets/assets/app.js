@@ -672,6 +672,8 @@
     filmNotes: [],
     // 计划：全局列表（时间段可跨月/跨年），每项 { text, start, end, progress, children }
     plans: [],
+    // 语言学习：SM-2 卡片进度 + 每日新词配额 + 打卡记录（lang-record.js 编解码）。
+    lang: (window.LangRecord ? LangRecord.emptyData() : { daily: {}, days: {}, cards: {} }),
     // 未识别的二级章节（未来功能 / 新版数据）：原样保留并写回，绝不能在导入时丢弃。
     passthrough: []
   };
@@ -1911,6 +1913,14 @@
   // md-quick.js 普通输入框的提示走应用状态栏（与其余通知一致）。
   window.LifeQuickNotice = setNotice;
 
+  // 语言学习模块：进度读写走 state.lang，变更即触发与其他记录一致的落盘/云同步。
+  if (window.LangStudy) {
+    window.LangStudy.init({
+      getData: function () { return state.lang; },
+      onChange: markDirty
+    });
+  }
+
   function updateReconnectButton() {
     const btn = document.getElementById('settings-reconnect');
     if (btn) btn.hidden = !pendingHandle;
@@ -2031,7 +2041,8 @@
     const meals = mealCounts();
     return stats.entries + counts.wish + counts.watched + music.wish + music.listened +
       meals.wish + meals.cooked + myRecipeList().length + filmNoteList().length + localMusicList().length +
-      (state.plans ? state.plans.length : 0) + (state.passthrough ? state.passthrough.length : 0);
+      (state.plans ? state.plans.length : 0) + (state.passthrough ? state.passthrough.length : 0) +
+      (window.LangRecord && state.lang ? LangRecord.cardCount(state.lang) : 0);
   }
 
   // 云端自动同步开关：只存本机（localStorage），不写进 MD、不随文件跨设备同步；
@@ -3202,6 +3213,8 @@
     }
     // 计划随文件走：导入即恢复总计划与阶段子计划（含时间与完成度）。
     state.plans = parsed.plans || [];
+    // 语言学习进度随文件走：导入即恢复卡片间隔、每日配额与打卡记录。
+    state.lang = window.LangRecord ? LangRecord.normalizeData(parsed.lang) : state.lang;
     // 未识别章节同样随文件走：读回即保留，写回不丢。
     state.passthrough = parsed.passthrough || [];
     if (parsed.color) state.color = parsed.color;
@@ -7280,6 +7293,7 @@
       planEntryMarkup() +
       worldEntryMarkup() +
       translateEntryMarkup() +
+      langEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (!yearReachable(prevYear) ? ' disabled' : '') + '>回顾上一年</button>' +
       '<div class="stepper">' +
@@ -7307,6 +7321,7 @@
     wirePlanEntry();
     wireWorldEntry();
     wireTranslateEntry();
+    wireLangEntry();
     wireMovieEntry(year);
     wireMusicEntry(year);
     wireRecipeEntry(year);
@@ -7577,6 +7592,7 @@
       planEntryMarkup() +
       worldEntryMarkup() +
       translateEntryMarkup() +
+      langEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (prev ? '' : ' disabled') + '>回顾上个月</button>' +
       '<div class="stepper">' +
@@ -7608,6 +7624,7 @@
     wireTranslateEntry();
     wireMovieEntry(year, month);
     wireMusicEntry(year, month);
+    wireLangEntry();
     wireRecipeEntry(year, month);
     wireReview('month', year, month);
   }
@@ -7682,6 +7699,7 @@
       planEntryMarkup() +
       worldEntryMarkup() +
       translateEntryMarkup() +
+      langEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (prev ? '' : ' disabled') + '>回顾昨天</button>' +
       '<div class="stepper">' +
@@ -7774,6 +7792,7 @@
     wireMovieEntry(year, month, day);
     wireMusicEntry(year, month, day);
     wireRecipeEntry(year, month, day);
+    wireLangEntry();
   }
 
   function wireExpenseEntry(year, month, day) {
@@ -8031,6 +8050,28 @@
       if (window.LifeTranslate) window.LifeTranslate.open();
     });
   }
+
+  // 语言学习入口与记账同款小圆按钮：雅思词汇 + N2 词汇/汉字/语法，SM-2 间隔重复。
+  const LANG_ICON =
+    '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<path d="M12 5.6C10.2 4.3 7.6 3.8 4.5 4.2v14.2c3.1-.4 5.7.1 7.5 1.4 1.8-1.3 4.4-1.8 7.5-1.4V4.2c-3.1-.4-5.7.1-7.5 1.4Z"/>' +
+    '<path d="M12 5.6v14.2"/>' +
+    '</svg>';
+
+  function langEntryMarkup() {
+    return '<button type="button" class="expense-entry lang-entry" data-lang-open' +
+      ' aria-haspopup="dialog" title="语言学习 · 雅思词汇 + 日语 N2"' +
+      ' aria-label="语言学习，雅思词汇与日语 N2">' + LANG_ICON + '</button>';
+  }
+
+  function wireLangEntry() {
+    const button = app.querySelector('[data-lang-open]');
+    if (!button) return;
+    button.addEventListener('click', function () {
+      if (window.LangStudy) window.LangStudy.open();
+    });
+  }
+
   // path 为索引数组（如 [0, 2]）；返回对应节点或 null。
   function planNodeAt(path) {
     let list = state.plans;
@@ -14440,7 +14481,7 @@
     musicWish: sliceCache(), musicListened: sliceCache(),
     mealWish: sliceCache(), mealCooked: sliceCache(),
     myRecipes: sliceCache(), localMusic: sliceCache(),
-    plans: sliceCache(), passthrough: sliceCache(),
+    plans: sliceCache(), lang: sliceCache(), passthrough: sliceCache(),
     years: new Map()   // year -> {months: Map<month, {days: Map<day, cache>}>}
   };
 
@@ -14484,7 +14525,7 @@
       '',
       '> 此文件由「人生日历」生成，可直接导入网站恢复记录。',
       '',
-      '- 格式版本：20',
+      '- 格式版本：21',
       // 导出时间行每次生成都取当前时间：digest 比对会剔除该行，不影响判重。
       '- 导出时间：' + nowStamp(),
       '- 主题色：' + state.color
@@ -14689,6 +14730,23 @@
         sliceStore(mdSlices.plans, [], '');
       }
       yield;
+      const lang = state.lang;
+      if (window.LangRecord && lang && LangRecord.hasContent(lang)) {
+        const sig = JSON.stringify(lang);
+        if (mdSlices.lang.sig !== sig) {
+          const langLines = LangRecord.buildLangLines(lang);
+          const parts = ['## 语言学习', ''];
+          langLines.forEach(function (line) { parts.push(line); });
+          parts.push('');
+          mdSlices.lang.sig = sig;
+          sliceStore(mdSlices.lang, [sig], parts.join('\n'));
+        }
+        push(mdSlices.lang.text);
+      } else if (mdSlices.lang.text) {
+        sliceStore(mdSlices.lang, [], '');
+        mdSlices.lang.sig = '';
+      }
+      yield;
       const pass = state.passthrough || [];
       const passFields = [pass].concat(pass.map(function (s) { return s.heading + '\u0001' + s.lines.join('\n'); }));
       if (!sliceHit(mdSlices.passthrough, passFields)) {
@@ -14856,6 +14914,8 @@
     let filmNoteLines = null; // 「## 电影笔记」章节的原始行，章节结束后统一解析
     let parsedFilmNotes = [];
     let parsedPlans = [];
+    let langLines = null; // 「## 语言学习」章节的原始行
+    let parsedLang = null;
     // 未识别章节原样保留：旧版逻辑丢弃「## 计划」正是数据丢失的根因，
     // 任何本版不认识的二级章节（未来功能 / 其他设备新版数据）都必须原样读回写回。
     const passthrough = [];
@@ -14952,6 +15012,7 @@
           if (filmNoteLines) filmNoteLines.push(line);
           else if (myRecipeLines) myRecipeLines.push(line);
           else if (planLines) planLines.push(line);
+          else if (langLines) langLines.push(line);
           else if (otherLines) otherLines.push(line);
           else if (target) target.lines.push(line);
           return;
@@ -14961,6 +15022,7 @@
           else if (myRecipeLines) myRecipeLines.push(line);
           else if (planLines) planLines.push(line);
           else if (otherLines) otherLines.push(line);
+          else if (langLines) langLines.push(line);
           else if (target) target.lines.push(line);
           return;
         }
@@ -14984,6 +15046,10 @@
           }
           if (planLines) {
             planLines.push(line);
+            return;
+          }
+          if (langLines) {
+            langLines.push(line);
             return;
           }
           if (otherLines) {
@@ -15032,6 +15098,18 @@
           if (window.PlanRecord) parsedPlans = PlanRecord.parsePlans(collected);
         } else {
           planLines.push(line);
+          return;
+        }
+      }
+      // 「## 语言学习」章节结束：### ielts/n2v/n2k/n2g 书目块属于章节内部。
+      if (langLines) {
+        if (/^##\s/.test(line) || /^###\s*(?:年度计划|月份\s*[·・])/.test(line) ||
+            /^####\s*(?:日期\s*[·・]|月计划|本月收入)/.test(line) ||
+            (/^###\s/.test(line) && !/^###\s*(?:ielts|n2v|n2k|n2g)\s*$/.test(line))) {
+          if (window.LangRecord) parsedLang = LangRecord.parseLang(langLines);
+          langLines = null;
+        } else {
+          langLines.push(line);
           return;
         }
       }
@@ -15136,8 +15214,23 @@
         planLines = [];
         return;
       }
+
+      if (/^##\s*语言学习\s*$/.test(line)) {
+        flush();
+        endOther();
+        recognized = true;
+        year = null;
+        month = null;
+        day = null;
+        movieSection = null;
+        musicSection = null;
+        mealSection = null;
+        langLines = [];
+        return;
+      }
+
       // 其他未识别的二级标题：进入原样保留模式（含子标题与正文）。
-      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|电影笔记|想听的音乐|听过的音乐|想做的食谱|做过的食谱|我的食谱|本地音乐|年度\s*[·・])/.test(line)) {
+      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|电影笔记|想听的音乐|听过的音乐|想做的食谱|做过的食谱|我的食谱|本地音乐|语言学习|年度\s*[·・])/.test(line)) {
         flush();
         endOther();
         recognized = true;
@@ -15425,6 +15518,10 @@
         parsedPlans = PlanRecord.parsePlans(planLines);
         planLines = null;
       }
+      if (langLines && window.LangRecord) {
+        parsedLang = LangRecord.parseLang(langLines);
+        langLines = null;
+      }
       if (myRecipeLines) {
         parsedMyRecipes = parseMyRecipes(myRecipeLines);
         myRecipeLines = null;
@@ -15473,6 +15570,7 @@
         filmNotes: parsedFilmNotes,
         localMusic: localMusic,
         plans: parsedPlans,
+        lang: parsedLang,
         passthrough: passthrough
       };
     };
