@@ -93,15 +93,106 @@
     return changed;
   }
 
+  // 与 uniqueFilms 同一套索引收敛：id / 归一化菜名建索引，近似 O(n)。
+  // 保留条目对象引用不变（渲染层直接引用清单条目），只在合并时改字段。
+  function buildMealIndex() {
+    const byId = new Map();
+    const byTitle = new Map();
+    function register(kept) {
+      const id = mealIdOf(kept);
+      if (id && !byId.has(id)) byId.set(id, kept);
+      const title = textKey(kept.title);
+      if (title) {
+        if (!byTitle.has(title)) byTitle.set(title, []);
+        const bucket = byTitle.get(title);
+        if (bucket.indexOf(kept) < 0) bucket.push(kept);
+      }
+    }
+    function find(entry, exclude) {
+      if (!entry) return null;
+      const id = mealIdOf(entry);
+      const idHit = id ? byId.get(id) : null;
+      if (idHit && idHit !== entry && idHit !== exclude) return idHit;
+      const title = textKey(entry.title);
+      const bucket = title ? (byTitle.get(title) || []) : [];
+      for (let j = 0; j < bucket.length; j += 1) {
+        const kept = bucket[j];
+        if (kept === entry || kept === exclude) continue;
+        if (sameMeal(kept, entry)) return kept;
+      }
+      return null;
+    }
+    return { register: register, find: find };
+  }
+
   function uniqueMeals(list) {
     const out = [];
+    const index = buildMealIndex();
     (Array.isArray(list) ? list : []).forEach(function (item) {
       if (!item || (!item.title && !mealIdOf(item))) return;
-      const hit = out.filter(function (kept) { return sameMeal(kept, item); })[0];
-      if (hit) mergeMeal(hit, item);
-      else out.push(item);
+      const hit = index.find(item);
+      if (hit) {
+        mergeMeal(hit, item);
+        // 合并可能补出 id：重挂索引，后续同 id 行直接命中。
+        index.register(hit);
+        return;
+      }
+      out.push(item);
+      index.register(item);
     });
     return out;
+  }
+
+  // 就地合并一份清单里的重复条目：直接改传入数组、不复制条目对象。
+  // 单趟即收敛：命中即合并进首条，后续条目总能命中同一首条（与 uniqueMeals 同语义）。
+  function dedupeMealsInPlace(list) {
+    if (!Array.isArray(list) || list.length < 2) return 0;
+    const index = buildMealIndex();
+    const kept = [];
+    let removed = 0;
+    for (let i = 0; i < list.length; i += 1) {
+      const entry = list[i];
+      if (!entry) continue;
+      const hit = index.find(entry);
+      if (hit) {
+        mergeMeal(hit, entry);
+        index.register(hit);
+        removed += 1;
+      } else {
+        kept.push(entry);
+        index.register(entry);
+      }
+    }
+    if (removed) {
+      list.length = 0;
+      for (let i = 0; i < kept.length; i += 1) list.push(kept[i]);
+    }
+    return removed;
+  }
+
+  // 跨清单合并（做过优先）：source 里与 target 同菜的条目就地合并并从 source 删除。
+  function absorbMeals(target, source) {
+    if (!Array.isArray(target) || !Array.isArray(source) || !source.length) return 0;
+    const index = buildMealIndex();
+    target.forEach(function (entry) { if (entry) index.register(entry); });
+    let removed = 0;
+    const kept = [];
+    for (let i = 0; i < source.length; i += 1) {
+      const entry = source[i];
+      const hit = entry ? index.find(entry) : null;
+      if (hit) {
+        mergeMeal(hit, entry);
+        index.register(hit);
+        removed += 1;
+      } else if (entry) {
+        kept.push(entry);
+      }
+    }
+    if (removed) {
+      source.length = 0;
+      for (let i = 0; i < kept.length; i += 1) source.push(kept[i]);
+    }
+    return removed;
   }
 
   function oneLine(value) {
@@ -320,16 +411,23 @@
 
   function uniqueMyRecipes(list) {
     const out = [];
+    const byId = new Map();
     (Array.isArray(list) ? list : []).forEach(function (item) {
       if (!item || !item.title) return;
       const recipe = normalizeMyRecipe(item);
-      const index = out.findIndex(function (kept) { return kept.id === recipe.id; });
-      if (index < 0) { out.push(recipe); return; }
+      const kept = byId.get(recipe.id);
+      if (!kept) {
+        byId.set(recipe.id, recipe);
+        out.push(recipe);
+        return;
+      }
       // 同 id 两块（污染 / 手工复制）：保留内容更完整的一块，创建日期取更早。
-      const kept = out[index];
       const richer = recipe.steps.length > kept.steps.length ? recipe : kept;
       mergeMeal(richer, richer === recipe ? kept : recipe);
-      out[index] = richer;
+      if (richer !== kept) {
+        out[out.indexOf(kept)] = richer;
+        byId.set(recipe.id, richer);
+      }
     });
     return out;
   }
@@ -378,6 +476,8 @@
     sameMeal: sameMeal,
     mergeMeal: mergeMeal,
     uniqueMeals: uniqueMeals,
+    dedupeMealsInPlace: dedupeMealsInPlace,
+    absorbMeals: absorbMeals,
     mealKeyOf: mealKeyOf,
     normalizeMealItem: normalizeMealItem,
     parseMealLine: parseMealLine,

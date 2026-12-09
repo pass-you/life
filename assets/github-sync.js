@@ -425,21 +425,44 @@
 
   /* ---------------- 拉取 ---------------- */
 
-  function decodeBase64(value) {
-    var binary = atob(String(value || '').replace(/\s+/g, ''));
-    var bytes = new Uint8Array(binary.length);
-    for (var i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-    return new TextDecoder('utf-8').decode(bytes);
+  // 让出主线程：MB 级正文的编解码若一口气跑完，手机端每次同步都掉帧甚至假死。
+  function yieldToMain() {
+    return new Promise(function (resolve) { setTimeout(resolve, 0); });
   }
 
-  function encodeBase64(text) {
-    var bytes = new TextEncoder().encode(String(text));
-    var chunk = 0x8000;
-    var binary = '';
-    for (var i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  // 分块解码 + 块间让出：atob/TextDecoder 每块 ≤256KB，主线程单次占用毫秒级。
+  async function decodeBase64Async(value) {
+    var clean = String(value || '').replace(/\s+/g, '');
+    var decoder = new TextDecoder('utf-8');
+    var chunk = 0x40000 - (0x40000 % 4); // 4 的倍数：块边界不切断 base64 量子
+    var parts = [];
+    for (var i = 0; i < clean.length; i += chunk) {
+      var binary = atob(clean.slice(i, i + chunk));
+      var bytes = new Uint8Array(binary.length);
+      for (var j = 0; j < binary.length; j += 1) bytes[j] = binary.charCodeAt(j);
+      // stream:true 保留跨块的多字节 UTF-8 序列（块按字节切，可能落在字符中间）。
+      parts.push(decoder.decode(bytes, { stream: true }));
+      if (i + chunk < clean.length) await yieldToMain();
     }
-    return btoa(binary);
+    parts.push(decoder.decode());
+    return parts.join('');
+  }
+
+  // 分块编码 + 块间让出：每块 192KB（3 的倍数，块边界不产生跨块 padding）。
+  async function encodeBase64Async(text) {
+    var bytes = new TextEncoder().encode(String(text));
+    var chunk = 0x30000; // 196608 = 3 * 65536
+    var parts = [];
+    for (var i = 0; i < bytes.length; i += chunk) {
+      var slice = bytes.subarray(i, i + chunk);
+      var binary = '';
+      for (var j = 0; j < slice.length; j += 0x8000) {
+        binary += String.fromCharCode.apply(null, slice.subarray(j, j + 0x8000));
+      }
+      parts.push(btoa(binary));
+      if (i + chunk < bytes.length) await yieldToMain();
+    }
+    return parts.join('');
   }
 
   async function pull(input) {
@@ -468,7 +491,7 @@
         exists: true,
         sha: data.sha,
         size: data.size || 0,
-        text: decodeBase64(data.content)
+        text: await decodeBase64Async(data.content)
       };
     }
 
@@ -495,7 +518,7 @@
   async function put(cfg, text, sha, useBranch) {
     var body = {
       message: '更新人生日历 ' + new Date().toISOString().slice(0, 16).replace('T', ' '),
-      content: encodeBase64(text)
+      content: await encodeBase64Async(text)
     };
     if (useBranch !== false) body.branch = cfg.branch;
     if (sha) body.sha = sha;
@@ -634,8 +657,14 @@
   /* ---------------- 摘要与文案 ---------------- */
 
   // 导出时间每次都会变，比对正文时必须剔除，否则会不停产生空提交。
+  // 正文摘要按原串缓存：同一份文本在 push/pull/冲突比对里会被反复 digest，
+  // MB 级正文逐字符 FNV 一次要几十毫秒，缓存后重复调用零成本。
+  var digestCache = new Map();
   function digest(text) {
-    var normalized = String(text == null ? '' : text)
+    var source = String(text == null ? '' : text);
+    var hit = digestCache.get(source);
+    if (hit !== undefined) return hit;
+    var normalized = source
       .replace(/^\uFEFF/, '')
       .replace(/\r\n?/g, '\n')
       .split('\n')
@@ -647,7 +676,10 @@
       hash ^= normalized.charCodeAt(i);
       hash = Math.imul(hash, 0x01000193) >>> 0;
     }
-    return normalized.length + ':' + hash.toString(16);
+    var out = normalized.length + ':' + hash.toString(16);
+    if (digestCache.size >= 4) digestCache.clear();
+    digestCache.set(source, out);
+    return out;
   }
 
   function describe(result) {

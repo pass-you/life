@@ -95,24 +95,117 @@
     }
   }
 
+  // 同一首歌的索引查找表：id 与归一化歌名两路收窄（歌手 / 年份在候选内
+  // 用 sameTrack 精确判定）。uniqueTracks / dedupeTracksInPlace / absorbTracks
+  // 共用；逐对 sameTrack 的 O(n²) 比较在几千条清单上会卡住主线程。
+  function buildTrackIndex() {
+    const byId = new Map();
+    const byTitle = new Map();
+    function register(kept) {
+      const id = trackIdOf(kept);
+      if (id && !byId.has(id)) byId.set(id, kept);
+      const title = textKey(kept.title);
+      if (title) {
+        if (!byTitle.has(title)) byTitle.set(title, []);
+        const bucket = byTitle.get(title);
+        if (bucket.indexOf(kept) < 0) bucket.push(kept);
+      }
+    }
+    function find(entry, exclude) {
+      if (!entry) return null;
+      const idHit = byId.get(trackIdOf(entry));
+      if (idHit && idHit !== entry && idHit !== exclude) return idHit;
+      const bucket = byTitle.get(textKey(entry.title)) || [];
+      for (let j = 0; j < bucket.length; j += 1) {
+        const kept = bucket[j];
+        if (kept === entry || kept === exclude) continue;
+        if (sameTrack(kept, entry)) return kept;
+      }
+      return null;
+    }
+    return { register: register, find: find };
+  }
+
+  // 同一首歌只保留第一条（副本版，供计数 / 渲染），合并收敛到不再变化。
   function uniqueTracks(list) {
-    let out = (Array.isArray(list) ? list : []).filter(Boolean);
+    let out = (Array.isArray(list) ? list : []).filter(Boolean).map(function (entry) {
+      return Object.assign({}, entry);
+    });
     let merged = true;
     while (merged) {
       merged = false;
       const next = [];
+      const index = buildTrackIndex();
       out.forEach(function (entry) {
-        const hit = next.filter(function (kept) { return sameTrack(kept, entry); })[0];
+        const hit = index.find(entry);
         if (hit) {
           mergeTrack(hit, entry);
           merged = true;
+          index.register(hit);
           return;
         }
-        next.push(Object.assign({}, entry));
+        next.push(entry);
+        index.register(entry);
       });
       out = next;
     }
     return out;
+  }
+
+  // 就地合并一份清单里的重复条目：直接改传入数组、不复制条目对象。
+  function dedupeTracksInPlace(list) {
+    if (!Array.isArray(list) || list.length < 2) return 0;
+    let removed = 0;
+    let pass = true;
+    while (pass) {
+      pass = false;
+      const index = buildTrackIndex();
+      const kept = [];
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i];
+        if (!entry) continue;
+        const hit = index.find(entry);
+        if (hit) {
+          mergeTrack(hit, entry);
+          index.register(hit);
+          removed += 1;
+          pass = true;
+        } else {
+          kept.push(entry);
+          index.register(entry);
+        }
+      }
+      if (pass) {
+        list.length = 0;
+        for (let i = 0; i < kept.length; i += 1) list.push(kept[i]);
+      }
+    }
+    return removed;
+  }
+
+  // 跨清单合并（听过优先）：source 里与 target 同曲的条目就地合并并从 source 删除。
+  function absorbTracks(target, source) {
+    if (!Array.isArray(target) || !Array.isArray(source) || !source.length) return 0;
+    const index = buildTrackIndex();
+    target.forEach(function (entry) { if (entry) index.register(entry); });
+    let removed = 0;
+    const kept = [];
+    for (let i = 0; i < source.length; i += 1) {
+      const entry = source[i];
+      const hit = entry ? index.find(entry) : null;
+      if (hit) {
+        mergeTrack(hit, entry);
+        index.register(hit);
+        removed += 1;
+      } else if (entry) {
+        kept.push(entry);
+      }
+    }
+    if (removed) {
+      source.length = 0;
+      for (let i = 0; i < kept.length; i += 1) source.push(kept[i]);
+    }
+    return removed;
   }
 
   function normalizeTagList(value, limit) {
@@ -339,6 +432,8 @@
     sameTrack: sameTrack,
     mergeTrack: mergeTrack,
     uniqueTracks: uniqueTracks,
+    dedupeTracksInPlace: dedupeTracksInPlace,
+    absorbTracks: absorbTracks,
     normalizeTrackItem: normalizeTrackItem,
     parseMusicLine: parseMusicLine,
     parseMusicLines: parseMusicLines,

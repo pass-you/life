@@ -20,14 +20,23 @@
     return /^tt\d{3,}$/.test(id) ? id : '';
   }
 
+  // NFKD 归一化是热路径（去重 / 计数 O(n²) 次比较同一批字符串），按原串缓存结果，
+  // 与 music-record.js 的 textKey 同一套做法。
+  const titleKeyCache = new Map();
   function filmTitleKey(value) {
-    return String(value || '')
+    const raw = String(value || '');
+    const hit = titleKeyCache.get(raw);
+    if (hit !== undefined) return hit;
+    const key = raw
       .normalize('NFKD')
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase()
       .replace(/[^\p{L}\p{N}]+/gu, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+    if (titleKeyCache.size >= 50000) titleKeyCache.clear();
+    titleKeyCache.set(raw, key);
+    return key;
   }
 
   function filmTitleOf(item) {
@@ -114,27 +123,130 @@
     }
   }
 
+  // 同一部片的索引查找表：id（imdb / tmdb / 原始 id）与标题别名两路收窄，
+  // 候选再逐条 sameFilm 精确判定。uniqueFilms / dedupeFilmsInPlace / 跨清单
+  // 合并共用；逐对 sameFilm 的 O(n²) 比较在几千条清单上会卡住主线程数秒。
+  function buildFilmIndex() {
+    const byId = new Map();
+    const byAlias = new Map();
+    function register(kept) {
+      [filmIdOf(kept), filmTmdbOf(kept), kept.id ? String(kept.id) : ''].forEach(function (id) {
+        if (id && !byId.has(id)) byId.set(id, kept);
+      });
+      filmTitleKeys(kept).forEach(function (key) {
+        if (!byAlias.has(key)) byAlias.set(key, []);
+        const bucket = byAlias.get(key);
+        if (bucket.indexOf(kept) < 0) bucket.push(kept);
+      });
+    }
+    function find(entry, exclude) {
+      if (!entry) return null;
+      const ids = [filmIdOf(entry), filmTmdbOf(entry), entry.id ? String(entry.id) : ''];
+      for (let i = 0; i < ids.length; i += 1) {
+        const kept = ids[i] ? byId.get(ids[i]) : null;
+        if (kept && kept !== entry && kept !== exclude && sameFilm(kept, entry)) return kept;
+      }
+      const keys = filmTitleKeys(entry);
+      const seen = new Set();
+      for (let i = 0; i < keys.length; i += 1) {
+        const bucket = byAlias.get(keys[i]) || [];
+        for (let j = 0; j < bucket.length; j += 1) {
+          const kept = bucket[j];
+          if (kept === entry || kept === exclude || seen.has(kept)) continue;
+          seen.add(kept);
+          if (sameFilm(kept, entry)) return kept;
+        }
+      }
+      return null;
+    }
+    return { register: register, find: find };
+  }
+
   // 同一部片在一份清单里只保留第一条；重复项按 mergeFilm 规则补齐字段。
   // 用于计数和渲染，保证「同一部片不重复统计」。
   // 合并会补齐 id，可能让原本认不出的第三条也能认出来，所以要反复收敛到不再变化。
   function uniqueFilms(list) {
-    let out = (Array.isArray(list) ? list : []).filter(Boolean);
+    let out = (Array.isArray(list) ? list : []).filter(Boolean).map(function (entry) {
+      return Object.assign({}, entry);
+    });
     let merged = true;
     while (merged) {
       merged = false;
       const next = [];
+      const index = buildFilmIndex();
       out.forEach(function (entry) {
-        const hit = next.filter(function (kept) { return sameFilm(kept, entry); })[0];
+        const hit = index.find(entry);
         if (hit) {
           mergeFilm(hit, entry);
           merged = true;
+          // 合并可能给 hit 补出新 id / 新标题别名：重挂索引（下一趟也会全量重建）。
+          index.register(hit);
           return;
         }
-        next.push(Object.assign({}, entry));
+        next.push(entry);
+        index.register(entry);
       });
       out = next;
     }
     return out;
+  }
+
+  // 就地合并一份清单里的重复条目：直接改传入数组、不复制条目对象，
+  // 渲染层持有的条目引用保持有效。收敛语义与 uniqueFilms 相同。
+  function dedupeFilmsInPlace(list) {
+    if (!Array.isArray(list) || list.length < 2) return 0;
+    let removed = 0;
+    let pass = true;
+    while (pass) {
+      pass = false;
+      const index = buildFilmIndex();
+      const kept = [];
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i];
+        if (!entry) continue;
+        const hit = index.find(entry);
+        if (hit) {
+          mergeFilm(hit, entry);
+          index.register(hit);
+          removed += 1;
+          pass = true;
+        } else {
+          kept.push(entry);
+          index.register(entry);
+        }
+      }
+      if (pass) {
+        list.length = 0;
+        for (let i = 0; i < kept.length; i += 1) list.push(kept[i]);
+      }
+    }
+    return removed;
+  }
+
+  // 跨清单合并（看过 / 听过优先）：把 source 里与 target 同一部的条目
+  // 就地合并进 target 并从 source 删除。target 建一次索引，整体近似 O(n+m)。
+  function absorbFilms(target, source) {
+    if (!Array.isArray(target) || !Array.isArray(source) || !source.length) return 0;
+    const index = buildFilmIndex();
+    target.forEach(function (entry) { if (entry) index.register(entry); });
+    let removed = 0;
+    const kept = [];
+    for (let i = 0; i < source.length; i += 1) {
+      const entry = source[i];
+      const hit = entry ? index.find(entry) : null;
+      if (hit) {
+        mergeFilm(hit, entry);
+        index.register(hit);
+        removed += 1;
+      } else if (entry) {
+        kept.push(entry);
+      }
+    }
+    if (removed) {
+      source.length = 0;
+      for (let i = 0; i < kept.length; i += 1) source.push(kept[i]);
+    }
+    return removed;
   }
 
   // 旧版导入行会把「片名 + 年份 + 评分（+ 评分人数）」粘成一个字段，
@@ -161,6 +273,8 @@
     sameFilm: sameFilm,
     mergeFilm: mergeFilm,
     uniqueFilms: uniqueFilms,
+    dedupeFilmsInPlace: dedupeFilmsInPlace,
+    absorbFilms: absorbFilms,
     splitLegacyTitle: splitLegacyTitle
   };
 });

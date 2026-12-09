@@ -868,7 +868,8 @@
 
   // 认片 / 合并 / 唯一化的纯函数集中在 film-identity.js：页面与 node 测试共用一份实现。
   const {
-    filmTitleKey, filmKeyOf, filmTitleKeys, sameFilm, mergeFilm, uniqueFilms
+    filmTitleKey, filmKeyOf, filmTitleKeys, sameFilm, mergeFilm, uniqueFilms,
+    dedupeFilmsInPlace, absorbFilms
   } = window.FilmIdentity;
   // MD 行格式（解析 / 生成）集中在 film-record.js，导入导出与测试共用同一份实现。
   const {
@@ -954,32 +955,13 @@
   // 合并「想看」与「看过」里的同一部片：看过优先，重复的记录直接删掉。
   // 打开找电影、导入 MD 后都会跑一次，用户不需要手工清理。
   function dedupeLibrary() {
-    let total = 0;
-    let removed;
-    // 合并会补齐 id，可能让原本认不出的第三条也能认出来；反复跑到不再减少。
-    do {
-      removed = 0;
-      const watched = collectionList('watched');
-      const wish = collectionList('wish');
-      for (let index = wish.length - 1; index >= 0; index -= 1) {
-        const hit = watched.filter(function (entry) { return sameFilm(entry, wish[index]); })[0];
-        if (!hit) continue;
-        mergeFilm(hit, wish[index]);
-        wish.splice(index, 1);
-        removed += 1;
-      }
-      COLLECTIONS.forEach(function (kind) {
-        const list = collectionList(kind);
-        for (let index = list.length - 1; index >= 0; index -= 1) {
-          const first = list.findIndex(function (entry) { return sameFilm(entry, list[index]); });
-          if (first < 0 || first === index) continue;
-          mergeFilm(list[first], list[index]);
-          list.splice(index, 1);
-          removed += 1;
-        }
-      });
-      total += removed;
-    } while (removed > 0);
+    // 跨清单「看过优先」+ 清单内合并都走索引（近似 O(n)）：
+    // 旧版逐对 sameFilm 的 O(n²) 扫描在几百条清单上就要数百毫秒，
+    // 导入 / 打开找电影 / 每次推送计数都会跑到，是手机端卡顿的主因之一。
+    let total = absorbFilms(collectionList('watched'), collectionList('wish'));
+    COLLECTIONS.forEach(function (kind) {
+      total += dedupeFilmsInPlace(collectionList(kind));
+    });
     return total;
   }
 
@@ -1033,11 +1015,35 @@
   // 计数按「同一部片只算一次」：清单里因两个片源留下重名条目时，
   // 列表和计数都不能把它算两部。看过优先，与 dedupeLibrary 的口径一致。
   function libraryCounts() {
-    const watched = uniqueFilms(collectionList('watched'));
-    const wish = uniqueFilms(collectionList('wish')).filter(function (item) {
-      return !watched.some(function (kept) { return sameFilm(kept, item); });
+    // 入口计数在收藏 / 取消收藏、同步等多处高频调用：按片身份键去重计数，
+    // 不做 uniqueFilms 的对象复制与多趟合并（那是渲染清单时才需要的）。
+    // 键口径与 sameFilm 一致：imdb > tmdb > 原始 id > 片名+年份；无键条目各自算一部。
+    const filmCountKey = function (item) {
+      const imdb = String(item.imdbId || '') || (/^tt\d{3,}$/.test(String(item.id || '')) ? String(item.id) : '');
+      if (imdb) return 'i:' + imdb;
+      const tmdb = /^\d{1,9}$/.test(String(item.tmdbId || '')) ? String(item.tmdbId)
+        : (/^\d{1,9}$/.test(String(item.id || '')) ? String(item.id) : '');
+      if (tmdb) return 't:' + tmdb;
+      if (item.id) return 'r:' + String(item.id);
+      return filmKeyOf(item);
+    };
+    const watchedKeys = new Set();
+    let watched = 0;
+    collectionList('watched').forEach(function (item) {
+      const key = filmCountKey(item);
+      if (!key) { watched += 1; return; }
+      if (!watchedKeys.has(key)) { watchedKeys.add(key); watched += 1; }
     });
-    return { wish: wish.length, watched: watched.length };
+    const wishKeys = new Set();
+    let wish = 0;
+    collectionList('wish').forEach(function (item) {
+      const key = filmCountKey(item);
+      if (!key) { wish += 1; return; }
+      if (watchedKeys.has(key) || wishKeys.has(key)) return;
+      wishKeys.add(key);
+      wish += 1;
+    });
+    return { wish: wish, watched: watched };
   }
 
   // 想看 / 看过的判定、互斥切换与按钮：日页面的找电影、月 / 年归档、影片详情共用。
@@ -1464,9 +1470,9 @@
     (list || []).forEach(function (item) {
       if (!item || !item.title) return;
       if (!item.added) item.added = date;
-      // 已经在「看过」里就不动；只在「想看」里则按同一部片移过来。
-      if (collectionList('watched').some(function (entry) { return sameFilm(entry, item); })) return;
-      addToCollection('watched', item);
+      // 直接收集进「看过」，解析收尾的统一去重负责合并与看过优先：
+      // 逐条 addToCollection 的全清单扫描在旧版大文件上是 O(n²) 阻塞。
+      collectionList('watched').push(item);
     });
   }
 
@@ -1569,7 +1575,10 @@
     timer: 0,
     maxTimer: 0,
     inflight: false,
+    pushRunning: false,
     queued: false,
+    queuedForce: false,
+    queuedManual: false,
     retryDelay: 0,
     offlineNoticeAt: 0,
     conflictSeenSha: null,
@@ -1835,7 +1844,7 @@
         }
       } catch (err) { diskText = ''; }
       if (cloudTextHasContent(diskText)) {
-        applyParsedContent(parseMarkdown(diskText));
+        applyParsedContent(await parseMarkdownAsync(diskText));
         currentKey = '';
         dirty = false;
         syncQueued = false;
@@ -1857,7 +1866,7 @@
     refreshStatus();
 
     try {
-      const text = buildMarkdown();
+      const text = await buildMarkdownAsync();
       await writeHandle(fileHandle, text);
       if (editRevision === revision) {
         dirty = false;
@@ -2025,7 +2034,33 @@
     }
   }
 
+  // 重入闸：buildMarkdownAsync 让出主线程期间可能有新的推送触发（自动定时器 /
+  // 手动按钮），并发实例会交错写 CLOUD 状态。同一时刻只跑一个推送实例，
+  // 期间的触发记入 queued，由本次结束后补推。
   async function pushCloud(force, manual) {
+    if (CLOUD.pushRunning) {
+      CLOUD.queued = true;
+      // 排队期间来了手动 / 强制覆盖请求：补推必须保留该意图，不能被自动语义吞掉。
+      CLOUD.queuedForce = CLOUD.queuedForce || !!force;
+      CLOUD.queuedManual = CLOUD.queuedManual || !!manual;
+      return;
+    }
+    CLOUD.pushRunning = true;
+    try {
+      await pushCloudInner(force, manual);
+    } finally {
+      CLOUD.pushRunning = false;
+      if (CLOUD.queued && CLOUD.status === 'idle') {
+        const qForce = CLOUD.queuedForce, qManual = CLOUD.queuedManual;
+        CLOUD.queued = false;
+        CLOUD.queuedForce = false;
+        CLOUD.queuedManual = false;
+        setTimeout(function () { pushCloud(qForce, qManual); }, 0);
+      }
+    }
+  }
+
+  async function pushCloudInner(force, manual) {
     const cfg = CLOUD.cfg;
     if (!cfg) return;
     // 自动推送开关关闭时，只有明确的手动操作（面板按钮 / 冲突选择）才推送。
@@ -2052,7 +2087,7 @@
       dirty = true;
       editRevision += 1;
     }
-    const text = buildMarkdown();
+    const text = await buildMarkdownAsync();
     const digest = LifeGithubSync.digest(text);
     if (CLOUD.sha && digest === CLOUD.knownDigest) {
       if (CLOUD.status !== 'idle') {
@@ -2087,7 +2122,7 @@
         return;
       }
       if (remote.exists && cloudTextHasContent(remote.text)) {
-        applyCloudContent(remote.text, remote.sha);
+        await applyCloudContent(remote.text, remote.sha);
         setNotice('本地为空 · 已自动恢复云端记录，未推送空文件', false);
       } else if (manual) {
         setNotice('本地与云端都没有记录，无需推送', false);
@@ -2170,10 +2205,6 @@
       if (!res.auth && !res.forbidden && !res.notFound) retryCloudPush();
     }
 
-    if (CLOUD.queued) {
-      CLOUD.queued = false;
-      if (CLOUD.status === 'idle') pushCloud(force, manual);
-    }
   }
 
   /* ---- 云端附件同步 ----
@@ -2244,8 +2275,8 @@
     return /^## /m.test(String(text || ''));
   }
 
-  function applyCloudContent(text, sha) {
-    const parsed = parseMarkdown(text);
+  async function applyCloudContent(text, sha) {
+    const parsed = await parseMarkdownAsync(text);
     applyParsedContent(parsed);
     // 云端文件缺生日而本机已设置：下一次推送补进文件。
     if (birthdayPending) {
@@ -2336,7 +2367,7 @@
     }
 
     const remoteDigest = LifeGithubSync.digest(res.text);
-    const localDigest = LifeGithubSync.digest(buildMarkdown());
+    const localDigest = LifeGithubSync.digest(await buildMarkdownAsync());
     if (remoteDigest === localDigest) {
       CLOUD.sha = res.sha;
       CLOUD.knownDigest = remoteDigest;
@@ -2356,7 +2387,7 @@
     if (CLOUD.knownDigest && remoteDigest === CLOUD.knownDigest) {
       // 本地为空而云端有完整记录：恢复而不是把空内容推上去（数据安全闸）。
       if (!hasLocalContent() && cloudTextHasContent(res.text)) {
-        applyCloudContent(res.text, res.sha);
+        await applyCloudContent(res.text, res.sha);
         setNotice('本地为空 · 已恢复云端完整记录，未推送空内容', false);
         return;
       }
@@ -2375,7 +2406,7 @@
 
     // 本地没改过（与上次同步一致）：快进到云端。
     if (CLOUD.knownDigest && localDigest === CLOUD.knownDigest) {
-      applyCloudContent(res.text, res.sha);
+      await applyCloudContent(res.text, res.sha);
       return;
     }
 
@@ -2391,7 +2422,7 @@
 
     // 本地还没有任何内容（新浏览器、刚刷新、文件权限丢失）：云端就是完整副本。
     if (!hasLocalContent()) {
-      applyCloudContent(res.text, res.sha);
+      await applyCloudContent(res.text, res.sha);
       return;
     }
 
@@ -2504,12 +2535,12 @@
       pushCloud(true);
     });
 
-    overlay.querySelector('[data-cloud-keep="remote"]').addEventListener('click', function () {
+    overlay.querySelector('[data-cloud-keep="remote"]').addEventListener('click', async function () {
       if (!cloudTextHasContent(remoteText || '') && hasLocalContent() &&
           !window.confirm('云端文件没有任何记录，使用云端会清空本机全部记录。确定继续吗？')) return;
       closeCloudModal(overlay);
       document.removeEventListener('keydown', onKey);
-      applyCloudContent(remoteText || '', remoteSha || null);
+      await applyCloudContent(remoteText || '', remoteSha || null);
     });
   }
 
@@ -2871,10 +2902,12 @@
     overlay.querySelector('#settings-assets-migrate').addEventListener('click', function () { run(migrateInlineImages); });
     const assetsStatus = overlay.querySelector('#settings-assets-status');
     if (assetsStatus) {
-      const info = inlineImageStats();
-      assetsStatus.textContent = info.count
-        ? 'MD 里有 ' + info.count + ' 张大内嵌图片（约 ' + Math.max(1, Math.round(info.chars / 1024)) + ' KB 文本），可外置瘦身'
-        : '图片均以外置附件保存 · MD 本体只有纯文本';
+      inlineImageStatsAsync().then(function (info) {
+        if (!assetsStatus.isConnected) return;
+        assetsStatus.textContent = info.count
+          ? 'MD 里有 ' + info.count + ' 张大内嵌图片（约 ' + Math.max(1, Math.round(info.chars / 1024)) + ' KB 文本），可外置瘦身'
+          : '图片均以外置附件保存 · MD 本体只有纯文本';
+      }).catch(function () { /* 统计失败不影响面板 */ });
     }
     overlay.querySelector('#settings-reconnect').addEventListener('click', function () { run(reconnectHandle); });
     overlay.querySelector('#settings-cloud').addEventListener('click', function () { run(openCloudPanel); });
@@ -3204,7 +3237,7 @@
         text = await file.text();
       }
       if (text.trim()) {
-        parsed = parseMarkdown(text);
+        parsed = await parseMarkdownAsync(text);
       } else {
         // 与数据安全闸同源：我的食谱 / 本地音乐 / 计划都算记录，绝不因口径漏算被覆盖。
         needsSync = hasLocalContent();
@@ -3269,14 +3302,15 @@
         return;
       }
       const same = window.LifeGithubSync &&
-        LifeGithubSync.digest(existingText) === LifeGithubSync.digest(buildMarkdown());
+        LifeGithubSync.digest(existingText) === LifeGithubSync.digest(await buildMarkdownAsync());
       if (!same && !window.confirm('所选文件里已有另一份日历记录，继续会用当前页面内容覆盖它。确定覆盖吗？')) {
         setNotice('已取消连接 · 文件未被改动', false);
         return;
       }
     }
+    const connectText = await buildMarkdownAsync();
     const write = await bridgeCallChecked(function () {
-      return LifeBridgeClient.writeFile(buildMarkdown());
+      return LifeBridgeClient.writeFile(connectText);
     });
     if (!write.ok) {
       setNotice('无法写入文件：' + (write.error || '未知错误'), true);
@@ -3338,14 +3372,14 @@
         return;
       }
       const same = window.LifeGithubSync &&
-        LifeGithubSync.digest(existingText) === LifeGithubSync.digest(buildMarkdown());
+        LifeGithubSync.digest(existingText) === LifeGithubSync.digest(await buildMarkdownAsync());
       if (!same && !window.confirm('所选文件里已有另一份日历记录，继续会用当前页面内容覆盖它。确定覆盖吗？')) {
         setNotice('已取消连接 · 文件未被改动', false);
         return;
       }
     }
     try {
-      await writeHandle(handle, buildMarkdown());
+      await writeHandle(handle, await buildMarkdownAsync());
     } catch (err) {
       setNotice('无法写入文件：' + describeFileError(err), true);
       return;
@@ -3385,7 +3419,7 @@
         setNotice('打开文件失败：' + (res.error || '未知错误'), true);
         return;
       }
-      const parsed = parseMarkdown(res.text || '');
+      const parsed = await parseMarkdownAsync(res.text || '');
       if (parsed.warnings) {
         setNotice('跳过 ' + parsed.warnings + ' 处异常日期', false);
       }
@@ -4560,12 +4594,40 @@
   }
 
   function collectAssetRefs(text) {
+    // 旧版整篇跑 [^\s…]+\.assets/… 正则：中文正文没有空格，字符类在长行上
+    // 逐位回溯，MB 级文本一次扫描数百毫秒（每次推送/拉取/导出都跑）。
+    // 改为按「排除字符分隔的连续段」线性切分：每段内找最后一个合法
+    // .assets/<16位哈希>.<扩展名>，从段首吞到该尾部——与旧正则的贪婪语义
+    // 逐字节一致，整体 O(n)。
+    const source = String(text || '');
     const out = [];
-    const re = new RegExp(ASSET_SCAN_RE.source, 'gi');
-    let match;
-    while ((match = re.exec(String(text || '')))) {
-      if (out.indexOf(match[0]) < 0) out.push(match[0]);
+    const seen = new Set();
+    const sep = /[\s()"'<>\[\]!\\]+/g;
+    const inner = /\.assets\//gi;
+    const tailRe = /^[0-9a-f]{16}\.(?:png|jpe?g|gif|webp|bmp|svg|avif|ico)/i;
+    const handleRun = function (start, end) {
+      if (end - start < 29) return; // 最短合法引用：1 字符目录 + .assets/ + 16 哈希 + .png
+      const run = source.slice(start, end);
+      inner.lastIndex = 0;
+      let lastEnd = -1;
+      let hit;
+      while ((hit = inner.exec(run))) {
+        if (hit.index === 0) continue; // 目录段至少一个字符
+        const tail = tailRe.exec(run.slice(hit.index + 8));
+        if (tail) lastEnd = hit.index + 8 + tail[0].length;
+      }
+      if (lastEnd > 0) {
+        const ref = run.slice(0, lastEnd);
+        if (!seen.has(ref)) { seen.add(ref); out.push(ref); }
+      }
+    };
+    let runStart = 0;
+    let m;
+    while ((m = sep.exec(source))) {
+      handleRun(runStart, m.index);
+      runStart = m.index + m[0].length;
     }
+    handleRun(runStart, source.length);
     return out;
   }
 
@@ -9794,7 +9856,7 @@
   ];
 
   const {
-    sameTrack, mergeTrack, uniqueTracks, normalizeTrackItem,
+    sameTrack, mergeTrack, uniqueTracks, dedupeTracksInPlace, absorbTracks, normalizeTrackItem,
     parseMusicLine, musicRecordLine, trackKeyOf, durationText,
     normalizeLocalItem, parseLocalLine, localRecordLine, localFileName
   } = window.MusicRecord;
@@ -9871,40 +9933,31 @@
   // 合并「想听」与「听过」里的同一首歌：听过优先。同一首歌在不同商店是不同 id，
   // 靠「歌名 + 歌手」认定，打开音乐页、导入 MD 后都会跑一次。
   function dedupeMusic() {
-    let total = 0;
-    let removed;
-    do {
-      removed = 0;
-      const listened = musicList('listened');
-      const wish = musicList('wish');
-      for (let index = wish.length - 1; index >= 0; index -= 1) {
-        const hit = listened.filter(function (entry) { return sameTrack(entry, wish[index]); })[0];
-        if (!hit) continue;
-        mergeTrack(hit, wish[index]);
-        wish.splice(index, 1);
-        removed += 1;
-      }
-      MUSIC_COLLECTIONS.forEach(function (kind) {
-        const list = musicList(kind);
-        for (let index = list.length - 1; index >= 0; index -= 1) {
-          const first = list.findIndex(function (entry) { return sameTrack(entry, list[index]); });
-          if (first < 0 || first === index) continue;
-          mergeTrack(list[first], list[index]);
-          list.splice(index, 1);
-          removed += 1;
-        }
-      });
-      total += removed;
-    } while (removed > 0);
+    // 与 dedupeLibrary 同一套索引化就地合并（听过优先）。
+    let total = absorbTracks(musicList('listened'), musicList('wish'));
+    MUSIC_COLLECTIONS.forEach(function (kind) {
+      total += dedupeTracksInPlace(musicList(kind));
+    });
     return total;
   }
 
   function musicCounts() {
-    const listened = uniqueTracks(musicList('listened'));
-    const wish = uniqueTracks(musicList('wish')).filter(function (item) {
-      return !listened.some(function (kept) { return sameTrack(kept, item); });
+    const listenedKeys = new Set();
+    let listened = 0;
+    musicList('listened').forEach(function (item) {
+      const key = trackKeyOf(item);
+      if (!key || !listenedKeys.has(key)) { listenedKeys.add(key); listened += 1; }
     });
-    return { wish: wish.length, listened: listened.length };
+    const wishKeys = new Set();
+    let wish = 0;
+    musicList('wish').forEach(function (item) {
+      const key = trackKeyOf(item);
+      if (!key) { wish += 1; return; }
+      if (listenedKeys.has(key) || wishKeys.has(key)) return;
+      wishKeys.add(key);
+      wish += 1;
+    });
+    return { wish: wish, listened: listened };
   }
 
   function musicIsIn(kind, track) {
@@ -11639,7 +11692,7 @@
   ];
 
   const {
-    sameMeal, mergeMeal, uniqueMeals, mealKeyOf, normalizeMealItem,
+    sameMeal, mergeMeal, uniqueMeals, dedupeMealsInPlace, absorbMeals, mealKeyOf, normalizeMealItem,
     parseMealLine, mealRecordLine,
     isMyMealId, myRecipeId, normalizeMyRecipe, uniqueMyRecipes,
     parseMyRecipes, buildMyRecipeLines
@@ -11766,40 +11819,31 @@
 
   // 合并「想做」与「做过」里的同一道菜：做过优先。打开食谱页、导入 MD 后都会跑一次。
   function dedupeMeals() {
-    let total = 0;
-    let removed;
-    do {
-      removed = 0;
-      const cooked = mealList('cooked');
-      const wish = mealList('wish');
-      for (let index = wish.length - 1; index >= 0; index -= 1) {
-        const hit = cooked.filter(function (entry) { return sameMeal(entry, wish[index]); })[0];
-        if (!hit) continue;
-        mergeMeal(hit, wish[index]);
-        wish.splice(index, 1);
-        removed += 1;
-      }
-      MEAL_COLLECTIONS.forEach(function (kind) {
-        const list = mealList(kind);
-        for (let index = list.length - 1; index >= 0; index -= 1) {
-          const first = list.findIndex(function (entry) { return sameMeal(entry, list[index]); });
-          if (first < 0 || first === index) continue;
-          mergeMeal(list[first], list[index]);
-          list.splice(index, 1);
-          removed += 1;
-        }
-      });
-      total += removed;
-    } while (removed > 0);
+    // 与 dedupeLibrary 同一套索引化就地合并（做过优先）。
+    let total = absorbMeals(mealList('cooked'), mealList('wish'));
+    MEAL_COLLECTIONS.forEach(function (kind) {
+      total += dedupeMealsInPlace(mealList(kind));
+    });
     return total;
   }
 
   function mealCounts() {
-    const cooked = uniqueMeals(mealList('cooked'));
-    const wish = uniqueMeals(mealList('wish')).filter(function (item) {
-      return !cooked.some(function (kept) { return sameMeal(kept, item); });
+    const cookedKeys = new Set();
+    let cooked = 0;
+    mealList('cooked').forEach(function (item) {
+      const key = mealKeyOf(item);
+      if (!key || !cookedKeys.has(key)) { cookedKeys.add(key); cooked += 1; }
     });
-    return { wish: wish.length, cooked: cooked.length };
+    const wishKeys = new Set();
+    let wish = 0;
+    mealList('wish').forEach(function (item) {
+      const key = mealKeyOf(item);
+      if (!key) { wish += 1; return; }
+      if (cookedKeys.has(key) || wishKeys.has(key)) return;
+      wishKeys.add(key);
+      wish += 1;
+    });
+    return { wish: wish, cooked: cooked };
   }
 
   function mealIsIn(kind, meal) {
@@ -13805,201 +13849,379 @@
 
   // 电影行生成见 film-record.js。
 
-  function buildMarkdown() {
+  /* ---- Markdown 生成：分片记忆化 + 可让出主线程 ----
+   * 手机端每次自动推/拉都要生成整份 MD；旧版一口气同步跑完，几年日记录 +
+   * 几千条清单时主线程一次阻塞数百毫秒，弱网重试反复触发就是「整个卡住」。
+   * 现在按 年 / 清单条目 / 食谱块 分片缓存：没改过的片直接复用上次的文本，
+   * 编辑中的那一天只重建那一天的片；片间可让出主线程（async 版），
+   * 同步版保留给确认弹窗、Ctrl+S 等必须立即取文的调用方。 */
+
+  // 片缓存：fields 是内容字段序列（引用比较，字符串/数字按值），
+  // deps 是可能改变输出的外部依赖（如片内条目对象被就地合并改写时用长度+引用串）。
+  function sliceCache() {
+    return { fields: null, text: '' };
+  }
+  function sliceHit(cache, fields) {
+    const prev = cache.fields;
+    if (!prev || prev.length !== fields.length) return false;
+    for (let i = 0; i < fields.length; i += 1) {
+      if (prev[i] !== fields[i]) return false;
+    }
+    return true;
+  }
+  function sliceStore(cache, fields, text) {
+    cache.fields = fields;
+    cache.text = text;
+    return text;
+  }
+
+  const mdSlices = {
+    header: sliceCache(),
+    movieWish: sliceCache(), movieWatched: sliceCache(),
+    filmNotes: sliceCache(),
+    musicWish: sliceCache(), musicListened: sliceCache(),
+    mealWish: sliceCache(), mealCooked: sliceCache(),
+    myRecipes: sliceCache(), localMusic: sliceCache(),
+    plans: sliceCache(), passthrough: sliceCache(),
+    years: new Map()   // year -> {months: Map<month, {days: Map<day, cache>}>}
+  };
+
+  function buildHeaderSlice() {
+    const tmdbKey = window.MovieSource && typeof MovieSource.getKey === 'function'
+      ? String(MovieSource.getKey() || '') : '';
+    const amapCfg = window.WorldMap && typeof WorldMap.getAmap === 'function'
+      ? WorldMap.getAmap() : null;
+    const tianCfg = window.MealSource && typeof MealSource.getTian === 'function'
+      ? MealSource.getTian() : null;
+    const syncCfg = window.LifeGithubSync && typeof LifeGithubSync.last === 'function'
+      ? LifeGithubSync.last() : null;
+    const amapKey = amapCfg && /^[a-f0-9]{16,64}$/i.test(amapCfg.key) ? amapCfg.key : '';
+    const tianKey = tianCfg && /^[a-f0-9]{16,64}$/i.test(tianCfg.key) ? tianCfg.key : '';
+    const ghValid = syncCfg && LifeGithubSync.valid(syncCfg) &&
+      /^[A-Za-z0-9_.-]{10,200}$/.test(syncCfg.token) ? syncCfg : null;
+    const fields = [
+      state.color,
+      state.birthday ? state.birthday.y + '-' + state.birthday.m + '-' + state.birthday.d : '',
+      state.birthdayType,
+      /^[A-Za-z0-9._-]{8,100}$/.test(tmdbKey) ? tmdbKey : '',
+      amapKey, amapKey ? !!amapCfg.on : false,
+      tianKey, tianKey ? !!tianCfg.on : false,
+      ghValid ? ghValid.owner + '/' + ghValid.repo + '|' + ghValid.branch + '|' + ghValid.path + '|' + ghValid.token : ''
+    ];
+    // 导出时间戳分钟级变化：命中缓存但分钟翻了时只替换该行，不重建整片。
+    if (sliceHit(mdSlices.header, fields)) {
+      const stamp = '- 导出时间：' + nowStamp();
+      if (mdSlices.header.stamp !== stamp) {
+        mdSlices.header.text = mdSlices.header.text.replace(/^- 导出时间：.*$/m, stamp);
+        mdSlices.header.stamp = stamp;
+      }
+      return mdSlices.header.text;
+    }
     const parts = [
       '# 人生日历',
       '',
       '> 此文件由「人生日历」生成，可直接导入网站恢复记录。',
       '',
       '- 格式版本：20',
+      // 导出时间行每次生成都取当前时间：digest 比对会剔除该行，不影响判重。
       '- 导出时间：' + nowStamp(),
       '- 主题色：' + state.color
     ];
-    // 生日决定日历范围（出生年起 100 年），随文件走：换设备导入即恢复。
     if (state.birthday) {
       parts.push('- 生日：' + state.birthday.y + '-' + pad2(state.birthday.m) + '-' + pad2(state.birthday.d));
       parts.push('- 生日历法：' + (state.birthdayType === 'lunar' ? '阴历' : '阳历'));
     }
-
-    // TMDB Key 跟着日历文件走，换浏览器导入同一个 MD 就不用重填。
-    // 只接受 Key 的合法字符集，避免把任意文本塞进头部结构。
-    const tmdbKey = window.MovieSource && typeof MovieSource.getKey === 'function'
-      ? String(MovieSource.getKey() || '')
-      : '';
-    if (/^[A-Za-z0-9._-]{8,100}$/.test(tmdbKey)) {
-      parts.push('- TMDB Key：' + tmdbKey);
-    }
-
-    // 高德 Key 与开关同样随文件走（与 TMDB Key 同一套语义：文件里有就覆盖本机，
-    // 没有就保留本机）；明文，分享或公开文件前先在图源面板清除。
-    const amapCfg = window.WorldMap && typeof WorldMap.getAmap === 'function'
-      ? WorldMap.getAmap() : null;
-    if (amapCfg && /^[a-f0-9]{16,64}$/i.test(amapCfg.key)) {
-      parts.push('- 高德 Key：' + amapCfg.key);
+    if (fields[3]) parts.push('- TMDB Key：' + fields[3]);
+    if (amapKey) {
+      parts.push('- 高德 Key：' + amapKey);
       parts.push('- 高德地理编码：' + (amapCfg.on ? '开启' : '关闭'));
     }
-
-    // 天聚中餐源 Key 与开关同样随文件走（与高德 Key 同一套语义：文件里有就覆盖
-    // 本机，没有就保留本机）；明文，分享或公开文件前先在食谱「中餐源」面板清除。
-    const tianCfg = window.MealSource && typeof MealSource.getTian === 'function'
-      ? MealSource.getTian() : null;
-    if (tianCfg && /^[a-f0-9]{16,64}$/i.test(tianCfg.key)) {
-      parts.push('- 天行 Key：' + tianCfg.key);
+    if (tianKey) {
+      parts.push('- 天行 Key：' + tianKey);
       parts.push('- 中餐源：' + (tianCfg.on ? '开启' : '关闭'));
     }
-
-    // GitHub 同步配置同样随文件走：换浏览器 / 换设备导入同一个 MD 就能继续同步。
-    // token 是明文，分享或公开文件前先在「云端同步」里断开清除。
-    const syncCfg = window.LifeGithubSync && typeof LifeGithubSync.last === 'function'
-      ? LifeGithubSync.last() : null;
-    if (syncCfg && LifeGithubSync.valid(syncCfg) &&
-        /^[A-Za-z0-9_.-]{10,200}$/.test(syncCfg.token)) {
-      parts.push('- GitHub 仓库：' + syncCfg.owner + '/' + syncCfg.repo);
-      parts.push('- GitHub 分支：' + syncCfg.branch);
-      parts.push('- GitHub 路径：' + syncCfg.path);
-      parts.push('- GitHub Token：' + syncCfg.token);
+    if (ghValid) {
+      parts.push('- GitHub 仓库：' + ghValid.owner + '/' + ghValid.repo);
+      parts.push('- GitHub 分支：' + ghValid.branch);
+      parts.push('- GitHub 路径：' + ghValid.path);
+      parts.push('- GitHub Token：' + ghValid.token);
     }
     parts.push('');
+    mdSlices.header.stamp = '- 导出时间：' + nowStamp();
+    return sliceStore(mdSlices.header, fields, parts.join('\n'));
+  }
 
-    [
-      { kind: 'wish', heading: '想看的电影' },
-      { kind: 'watched', heading: '看过的电影' }
-    ].forEach(function (entry) {
-      const list = collectionList(entry.kind);
-      if (!list.length) return;
-      parts.push('## ' + entry.heading, '');
-      // 清单行连续写，条目之间不留空行：文件更小，导入也更快。
-      list.forEach(function (item) {
-        parts.push(movieRecordLine(item));
-      });
+  // 清单片：条目对象引用序列 + 字段签名双重判缓存。就地合并（mergeFilm 等）
+  // 会改条目字段而引用不变，所以必须再比签名；签名只拼参与行输出的字段，O(n)。
+  function listSlice(cache, list, heading, lineFn) {
+    const fields = [list];
+    for (let i = 0; i < list.length; i += 1) fields.push(list[i]);
+    const sig = listSignature(list);
+    if (sliceHit(cache, fields) && cache.sig === sig) return cache.text;
+    const parts = [];
+    if (list.length) {
+      parts.push('## ' + heading, '');
+      list.forEach(function (item) { parts.push(lineFn(item)); });
       parts.push('');
-    });
+    }
+    cache.sig = sig;
+    return sliceStore(cache, fields, parts.join('\n'));
+  }
+  // 条目字段签名：只取参与 *RecordLine 输出的字段，字符串拼接一次 O(n)。
+  function listSignature(list) {
+    const bits = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const item = list[i] || {};
+      bits.push((item.id || '') + '\u0001' + (item.title || '') + '\u0001' + (item.year || '') +
+        '\u0001' + (item.added || '') + '\u0001' + (item.rating || '') +
+        '\u0001' + (item.imdbId || '') + '\u0001' + (item.tmdbId || '') + '\u0001' + (item.originalTitle || '') +
+        '\u0001' + (item.cover || '') + '\u0001' + (item.artist || '') + '\u0001' + (item.album || '') +
+        '\u0001' + (item.duration || '') + '\u0001' + (item.preview || '') +
+        '\u0001' + (item.area || '') + '\u0001' + (item.category || '') + '\u0001' + (item.hash || '') +
+        '\u0001' + (item.format || '') + '\u0001' + (item.size || '') + '\u0001' + (item.itunes || '') +
+        '\u0001' + (item.genres || []).join(',') + '\u0001' + (item.regions || []).join(','));
+    }
+    return bits.join('\u0002');
+  }
+  // 电影笔记签名：正文与更新时间不在 listSignature 字段里，单独补上。
+  function noteSignature(list) {
+    const bits = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const item = list[i] || {};
+      bits.push((item.id || '') + '\u0001' + (item.title || '') + '\u0001' + (item.year || '') +
+        '\u0001' + (item.added || '') + '\u0001' + (item.updated || '') + '\u0001' +
+        (item.imdbId || '') + '\u0001' + (item.tmdbId || '') + '\u0001' +
+        (item.originalTitle || '') + '\u0001' + (item.text || ''));
+    }
+    return bits.join('\u0002');
+  }
 
-    // 电影笔记：每部片一块（### 片名 + 身份字段），正文是用户对这部片的想法。
-    if (filmNoteList().length) {
-      const noteLines = buildFilmNoteLines(filmNoteList());
-      if (noteLines.length) {
-        parts.push('## 电影笔记', '');
-        noteLines.forEach(function (line) { parts.push(line); });
+  function buildDaySlice(year, month, day, dNode, cache) {
+    const expenseSig = (dNode.expenses || []).map(function (item) {
+      return item ? item.type + ':' + item.price + ':' + item.name : '';
+    }).join('\u0002');
+    const fields = [dNode.mood, dNode.weather, dNode.journal, dNode.highlights, dNode.next, expenseSig];
+    if (sliceHit(cache, fields)) return cache.text;
+    const parts = [];
+    parts.push('#### 日期 · ' + year + '-' + pad2(month) + '-' + pad2(day) +
+      ' · 星期' + weekdayName(year, month, day), '');
+    pushField(parts, '##### 今日心情', dNode.mood);
+    pushField(parts, '##### 今日天气', dNode.weather);
+    pushField(parts, '##### 今日记录', dNode.journal);
+    pushField(parts, '##### 值得记住的小事', dNode.highlights);
+    const expenseLines = (dNode.expenses || []).filter(function (item) {
+      return item && (item.name || item.price);
+    }).map(function (item) {
+      return '- ' + (item.type === 'in' ? '+' : '') + centsToYuan(item.price) + ' 元' +
+        (item.name ? ' · ' + item.name : '');
+    }).join('\n');
+    pushField(parts, '##### 今日支出', expenseLines);
+    pushField(parts, '##### 明日计划', dNode.next);
+    return sliceStore(cache, fields, parts.join('\n'));
+  }
+
+  function yearSlices(year) {
+    let entry = mdSlices.years.get(year);
+    if (!entry) {
+      entry = { months: new Map() };
+      mdSlices.years.set(year, entry);
+    }
+    return entry;
+  }
+
+  // 生成整份 MD。yieldFn 传入时每片之间让出主线程（手机版自动同步用）；
+  // 不传则同步一口气完成（确认弹窗 / Ctrl+S / 导出等立即取文的调用方）。
+  function buildMarkdownWith(yieldFn) {
+    const chunks = [];
+    const push = function (text) { if (text) chunks.push(text); };
+
+    // 用生成器把「片间让出」写成顺序代码，同步 / 异步共用一份实现。
+    function* produce() {
+      push(buildHeaderSlice());
+      yield;
+      push(listSlice(mdSlices.movieWish, collectionList('wish'), '想看的电影', movieRecordLine));
+      push(listSlice(mdSlices.movieWatched, collectionList('watched'), '看过的电影', movieRecordLine));
+      yield;
+      const notes = filmNoteList();
+      if (notes.length) {
+        const noteFields = [notes].concat(notes);
+        const noteSig = noteSignature(notes);
+        if (!sliceHit(mdSlices.filmNotes, noteFields) || mdSlices.filmNotes.sig !== noteSig) {
+          const noteLines = buildFilmNoteLines(notes);
+          const parts = [];
+          if (noteLines.length) {
+            parts.push('## 电影笔记', '');
+            noteLines.forEach(function (line) { parts.push(line); });
+          }
+          mdSlices.filmNotes.sig = noteSig;
+          sliceStore(mdSlices.filmNotes, noteFields, parts.join('\n'));
+        }
+        push(mdSlices.filmNotes.text);
+      } else if (mdSlices.filmNotes.text) {
+        sliceStore(mdSlices.filmNotes, [], '');
       }
-    }
-
-    [
-      { kind: 'wish', heading: '想听的音乐' },
-      { kind: 'listened', heading: '听过的音乐' }
-    ].forEach(function (entry) {
-      const list = musicList(entry.kind);
-      if (!list.length) return;
-      parts.push('## ' + entry.heading, '');
-      list.forEach(function (item) {
-        parts.push(musicRecordLine(item));
-      });
-      parts.push('');
-    });
-
-    [
-      { kind: 'wish', heading: '想做的食谱' },
-      { kind: 'cooked', heading: '做过的食谱' }
-    ].forEach(function (entry) {
-      const list = mealList(entry.kind);
-      if (!list.length) return;
-      parts.push('## ' + entry.heading, '');
-      list.forEach(function (item) {
-        parts.push(mealRecordLine(item));
-      });
-      parts.push('');
-    });
-
-    // 我的食谱：完整内容独立章节（### 每道菜一块），照片是附件引用，
-    // 云端同步 / 导出副本按既有附件链路一起走。
-    if (myRecipeList().length) {
-      const myLines = buildMyRecipeLines(myRecipeList());
-      if (myLines.length) {
-        parts.push('## 我的食谱', '');
-        myLines.forEach(function (line) { parts.push(line); });
+      yield;
+      push(listSlice(mdSlices.musicWish, musicList('wish'), '想听的音乐', musicRecordLine));
+      push(listSlice(mdSlices.musicListened, musicList('listened'), '听过的音乐', musicRecordLine));
+      yield;
+      push(listSlice(mdSlices.mealWish, mealList('wish'), '想做的食谱', mealRecordLine));
+      push(listSlice(mdSlices.mealCooked, mealList('cooked'), '做过的食谱', mealRecordLine));
+      yield;
+      const mine = myRecipeList();
+      if (mine.length) {
+        const myFields = [mine].concat(mine);
+        const sig = mine.map(function (r) {
+          return r.id + '\u0001' + r.title + '\u0001' + (r.cover || '') + '\u0001' + (r.tips || '') +
+            '\u0001' + (r.added || '') + '\u0001' + (r.area || '') + '\u0001' + (r.category || '') +
+            '\u0001' + (r.ingredients || []).map(function (x) { return x.name + ':' + x.measure; }).join(',') +
+            '\u0001' + (r.steps || []).join(',') + '\u0001' + (r.photos || []).join(',');
+        }).join('\u0002');
+        if (!sliceHit(mdSlices.myRecipes, myFields) || mdSlices.myRecipes.sig !== sig) {
+          const myLines = buildMyRecipeLines(mine);
+          const parts = [];
+          if (myLines.length) {
+            parts.push('## 我的食谱', '');
+            myLines.forEach(function (line) { parts.push(line); });
+          }
+          mdSlices.myRecipes.sig = sig;
+          sliceStore(mdSlices.myRecipes, myFields, parts.join('\n'));
+        }
+        push(mdSlices.myRecipes.text);
+      } else if (mdSlices.myRecipes.text) {
+        sliceStore(mdSlices.myRecipes, [], '');
       }
-    }
-
-    // 本地音乐：元数据全进 MD（每首一行），音频本体永不进 git。
-    if (localMusicList().length) {
-      parts.push('## 本地音乐', '');
-      localMusicList().forEach(function (item) {
-        parts.push(localRecordLine(item));
-      });
-      parts.push('');
-    }
-
-    // 计划（总计划 + 阶段子计划）：独立章节，时间段可跨月/跨年。
-    if (state.plans && state.plans.length && window.PlanRecord) {
-      const planLines = PlanRecord.buildPlanLines(state.plans);
-      if (planLines.length) {
-        parts.push('## 计划', '');
-        planLines.forEach(function (line) { parts.push(line); });
-        parts.push('');
+      yield;
+      const local = localMusicList();
+      push(listSlice(mdSlices.localMusic, local, '本地音乐', localRecordLine));
+      yield;
+      const plans = state.plans || [];
+      if (plans.length && window.PlanRecord) {
+        const planFields = [plans].concat(plans);
+        const sig = JSON.stringify(plans);
+        if (!sliceHit(mdSlices.plans, planFields) || mdSlices.plans.sig !== sig) {
+          const planLines = PlanRecord.buildPlanLines(plans);
+          const parts = [];
+          if (planLines.length) {
+            parts.push('## 计划', '');
+            planLines.forEach(function (line) { parts.push(line); });
+            parts.push('');
+          }
+          mdSlices.plans.sig = sig;
+          sliceStore(mdSlices.plans, planFields, parts.join('\n'));
+        }
+        push(mdSlices.plans.text);
+      } else if (mdSlices.plans.text) {
+        sliceStore(mdSlices.plans, [], '');
       }
-    }
+      yield;
+      const pass = state.passthrough || [];
+      const passFields = [pass].concat(pass.map(function (s) { return s.heading + '\u0001' + s.lines.join('\n'); }));
+      if (!sliceHit(mdSlices.passthrough, passFields)) {
+        const parts = [];
+        pass.forEach(function (section) {
+          parts.push(section.heading);
+          section.lines.forEach(function (line) { parts.push(line); });
+          parts.push('');
+        });
+        sliceStore(mdSlices.passthrough, passFields, parts.join('\n'));
+      }
+      push(mdSlices.passthrough.text);
+      yield;
 
-    // 未识别章节原样写回：本版不认识的二级章节（未来功能 / 其他设备新版数据）
-    // 绝不能因为「不认识」就在保存时丢掉。
-    (state.passthrough || []).forEach(function (section) {
-      parts.push(section.heading);
-      section.lines.forEach(function (line) { parts.push(line); });
-      parts.push('');
-    });
-
-    Object.keys(state.years)
-      .map(Number)
-      .filter(function (year) {
-        return Number.isInteger(year) && year >= 1900 && year <= 2200;
-      })
-      .sort(function (a, b) { return a - b; })
-      .forEach(function (year) {
+      const years = Object.keys(state.years)
+        .map(Number)
+        .filter(function (year) {
+          return Number.isInteger(year) && year >= 1900 && year <= 2200;
+        })
+        .sort(function (a, b) { return a - b; });
+      // 清掉已删除年份的片缓存，长会话不积内存。
+      mdSlices.years.forEach(function (_, key) {
+        if (years.indexOf(key) < 0) mdSlices.years.delete(key);
+      });
+      for (let yi = 0; yi < years.length; yi += 1) {
+        const year = years[yi];
         const node = yearNode(year);
-        if (!yearHasContent(node)) return;
-
-        parts.push('## 年度 · ' + year, '');
-        pushField(parts, '### 年度计划', node.plan);
-
+        if (!yearHasContent(node)) continue;
+        const ys = yearSlices(year);
+        const yearParts = ['## 年度 · ' + year, ''];
+        pushField(yearParts, '### 年度计划', node.plan);
+        push(yearParts.join('\n'));
+        yield;
         for (let month = 1; month <= 12; month += 1) {
           const mNode = monthNode(year, month);
           if (!monthHasContent(mNode)) continue;
-
-          parts.push('### 月份 · ' + year + '-' + pad2(month), '');
-          pushField(parts, '#### 月计划', mNode.plan);
-          pushField(parts, '#### 本月收入', mNode.income > 0 ? centsToYuan(mNode.income) : '');
-
-          Object.keys(mNode.days || {})
+          let ms = ys.months.get(month);
+          if (!ms) { ms = { days: new Map() }; ys.months.set(month, ms); }
+          const monthParts = ['### 月份 · ' + year + '-' + pad2(month), ''];
+          pushField(monthParts, '#### 月计划', mNode.plan);
+          pushField(monthParts, '#### 本月收入', mNode.income > 0 ? centsToYuan(mNode.income) : '');
+          push(monthParts.join('\n'));
+          const days = Object.keys(mNode.days || {})
             .map(Number)
             .filter(function (day) {
               return Number.isInteger(day) && day >= 1 && day <= daysInMonth(year, month) &&
                 hasDayContent(mNode.days[String(day)]);
             })
-            .sort(function (a, b) { return a - b; })
-            .forEach(function (day) {
-              const dNode = mNode.days[String(day)];
-              parts.push('#### 日期 · ' + year + '-' + pad2(month) + '-' + pad2(day) +
-                ' · 星期' + weekdayName(year, month, day), '');
-              pushField(parts, '##### 今日心情', dNode.mood);
-              pushField(parts, '##### 今日天气', dNode.weather);
-              pushField(parts, '##### 今日记录', dNode.journal);
-              pushField(parts, '##### 值得记住的小事', dNode.highlights);
-              const expenseLines = (dNode.expenses || []).filter(function (item) {
-                return item && (item.name || item.price);
-              }).map(function (item) {
-                // 进账（退款等）金额前加 +，读取时原样还原。
-                return '- ' + (item.type === 'in' ? '+' : '') + centsToYuan(item.price) + ' 元' +
-                  (item.name ? ' · ' + item.name : '');
-              }).join('\n');
-              pushField(parts, '##### 今日支出', expenseLines);
-              pushField(parts, '##### 明日计划', dNode.next);
-            });
+            .sort(function (a, b) { return a - b; });
+          ms.days.forEach(function (_, key) {
+            if (days.indexOf(key) < 0) ms.days.delete(key);
+          });
+          for (let di = 0; di < days.length; di += 1) {
+            const day = days[di];
+            const dNode = mNode.days[String(day)];
+            let ds = ms.days.get(day);
+            if (!ds) { ds = sliceCache(); ms.days.set(day, ds); }
+            push(buildDaySlice(year, month, day, dNode, ds));
+            // 每 8 天让出一次：单天片重建通常 <1ms，8 天一批保持让出频率合理。
+            if (yieldFn && (di & 7) === 7) yield;
+          }
+          if (yieldFn) yield;
         }
-      });
+      }
+    }
 
-    return parts.join('\n').replace(/\n+$/, '') + '\n';
+    const finalize = function () {
+      const text = chunks.join('\n').replace(/\n+$/, '') + '\n';
+      return text;
+    };
+    const gen = produce();
+    if (!yieldFn) {
+      let r = gen.next();
+      while (!r.done) r = gen.next();
+      return finalize();
+    }
+    return (async function () {
+      // 按时间预算让出：连续工作 ≥8ms 才让出一次。缓存全命中时整份生成
+      // 只需几毫秒，一次都不让出；大量重建时每秒让出上百次，输入始终插得进来。
+      let budgetStart = performance.now();
+      let r = gen.next();
+      while (!r.done) {
+        if (performance.now() - budgetStart >= 8) {
+          await yieldFn();
+          budgetStart = performance.now();
+        }
+        r = gen.next();
+      }
+      return finalize();
+    })();
   }
 
-  function parseMarkdown(source) {
+  function buildMarkdown() {
+    return buildMarkdownWith(null);
+  }
+
+  // 让出主线程：优先 scheduler.yield / setTimeout(0)，保证渲染与输入插得进来。
+  function yieldToMain() {
+    return new Promise(function (resolve) { setTimeout(resolve, 0); });
+  }
+
+  function buildMarkdownAsync() {
+    return buildMarkdownWith(yieldToMain);
+  }
+
+  // 解析同样支持分批让出：云端拉取应用 MB 级正文时，逐行循环一口气跑完
+  // 会让手机端掉帧数百毫秒。yieldFn 传入时每 2048 行让出一次主线程。
+  function parseMarkdownWith(source, yieldFn) {
     const text = normalizeSetextLines(stripInvisibleNoise(String(source)), true)
       .replace(/^﻿/, '').replace(/\r\n?/g, '\n');
     const lines = text.split('\n');
@@ -14012,6 +14234,7 @@
     state.mealLibrary = { wish: [], cooked: [] };
     const previousLocalMusic = state.localMusic;
     state.localMusic = [];
+    const localHashes = new Set(); // 本地音乐按 hash 判重：Set 替代逐条 some 的 O(n²)
     let color = null;
     let birthday = null;
     let birthdayType = null;
@@ -14118,7 +14341,7 @@
     // 代码围栏内的「##### …」是正文不是结构：跟踪 ``` / ~~~ 开合，
     // 围栏期间所有行都归入当前字段（自产文件已转义 # 行，这里主要保护手写/外部 MD）。
     let fence = '';
-    lines.forEach(function (line) {
+    const processLine = function (line) {
       let match;
 
       // 廉价门槛：只有反引号/波浪线/缩进行或围栏已打开时才跑正则，正文行零开销。
@@ -14172,22 +14395,26 @@
           }
           if (movieSection && /^\s*-/.test(line)) {
             const item = parseMovieLine(line, '');
-            if (item) addToCollection(movieSection, item);
+            // 直接收集，finish 里统一索引化去重（看过优先）：
+            // 逐行 addToCollection 每条都全清单扫描，几千条清单就是 O(n²)，
+            // 是 MB 级文件导入 / 云端拉取时最长的主线程阻塞。
+            if (item) state.library[movieSection].push(item);
             return;
           }
           if (musicSection && /^\s*-/.test(line)) {
             const item = parseMusicLine(line, '');
-            if (item) addMusic(musicSection, item);
+            if (item) state.musicLibrary[musicSection].push(item);
             return;
           }
           if (mealSection && /^\s*-/.test(line)) {
             const item = parseMealLine(line, '');
-            if (item) addMeal(mealSection, item);
+            if (item) state.mealLibrary[mealSection].push(item);
             return;
           }
           if (localSection && /^\s*-/.test(line)) {
             const item = parseLocalLine(line, '');
-            if (item && !state.localMusic.some(function (kept) { return kept.hash === item.hash; })) {
+            if (item && !localHashes.has(item.hash)) {
+              localHashes.add(item.hash);
               state.localMusic.push(item);
             }
             return;
@@ -14554,7 +14781,7 @@
       if (movieSection) {
         if (/^\s*-/.test(line)) {
           const item = parseMovieLine(line, '');
-          if (item) addToCollection(movieSection, item);
+          if (item) state.library[movieSection].push(item);
         }
         return;
       }
@@ -14562,7 +14789,7 @@
       if (musicSection) {
         if (/^\s*-/.test(line)) {
           const item = parseMusicLine(line, '');
-          if (item) addMusic(musicSection, item);
+          if (item) state.musicLibrary[musicSection].push(item);
         }
         return;
       }
@@ -14570,7 +14797,7 @@
       if (mealSection) {
         if (/^\s*-/.test(line)) {
           const item = parseMealLine(line, '');
-          if (item) addMeal(mealSection, item);
+          if (item) state.mealLibrary[mealSection].push(item);
         }
         return;
       }
@@ -14578,60 +14805,88 @@
       // 未识别的标题行不结束当前字段：旧文件或手写文件里正文的 # 标题
       // 若被当作结构丢弃，会导致整段记录在导入时静默丢失。
       if (target) target.lines.push(line);
-    });
-
-    flush();
-    endOther();
-    if (planLines && window.PlanRecord) {
-      parsedPlans = PlanRecord.parsePlans(planLines);
-      planLines = null;
-    }
-    if (myRecipeLines) {
-      parsedMyRecipes = parseMyRecipes(myRecipeLines);
-      myRecipeLines = null;
-    }
-    if (filmNoteLines) {
-      parsedFilmNotes = parseFilmNotes(filmNoteLines);
-      filmNoteLines = null;
-    }
-
-    // 导入后立刻合并两个片源的同一部片：旧文件里可能已经存了中英文两份，
-    // 合并结果会随下次保存写回 MD。
-    dedupeLibrary();
-    const library = state.library;
-    state.library = previousLibrary;
-    dedupeMusic();
-    const musicLibrary = state.musicLibrary;
-    state.musicLibrary = previousMusic;
-    dedupeMeals();
-    const mealLibrary = state.mealLibrary;
-    state.mealLibrary = previousMeals;
-    const localMusic = state.localMusic;
-    state.localMusic = previousLocalMusic;
-
-    if (!recognized) {
-      throw new Error('未识别到日历数据：请选择由本站导出的 MD 文件。');
-    }
-
-    return {
-      years: years,
-      color: color,
-      birthday: birthday,
-      birthdayType: birthdayType,
-      tmdbKey: tmdbKey,
-      amap: amap && amap.key ? amap : null,
-      tian: tian && tian.key ? tian : null,
-      github: github && github.token && github.full ? github : null,
-      warnings: warnings,
-      library: library,
-      musicLibrary: musicLibrary,
-      mealLibrary: mealLibrary,
-      myRecipes: parsedMyRecipes,
-      filmNotes: parsedFilmNotes,
-      localMusic: localMusic,
-      plans: parsedPlans,
-      passthrough: passthrough
     };
+
+    const finish = function () {
+      flush();
+      endOther();
+      if (planLines && window.PlanRecord) {
+        parsedPlans = PlanRecord.parsePlans(planLines);
+        planLines = null;
+      }
+      if (myRecipeLines) {
+        parsedMyRecipes = parseMyRecipes(myRecipeLines);
+        myRecipeLines = null;
+      }
+      if (filmNoteLines) {
+        parsedFilmNotes = parseFilmNotes(filmNoteLines);
+        filmNoteLines = null;
+      }
+
+      // 导入后立刻合并两个片源的同一部片：旧文件里可能已经存了中英文两份，
+      // 合并结果会随下次保存写回 MD。
+      dedupeLibrary();
+      const library = state.library;
+      state.library = previousLibrary;
+      dedupeMusic();
+      const musicLibrary = state.musicLibrary;
+      state.musicLibrary = previousMusic;
+      dedupeMeals();
+      const mealLibrary = state.mealLibrary;
+      state.mealLibrary = previousMeals;
+      const localMusic = state.localMusic;
+      state.localMusic = previousLocalMusic;
+
+      if (!recognized) {
+        throw new Error('未识别到日历数据：请选择由本站导出的 MD 文件。');
+      }
+
+      return {
+        years: years,
+        color: color,
+        birthday: birthday,
+        birthdayType: birthdayType,
+        tmdbKey: tmdbKey,
+        amap: amap && amap.key ? amap : null,
+        tian: tian && tian.key ? tian : null,
+        github: github && github.token && github.full ? github : null,
+        warnings: warnings,
+        library: library,
+        musicLibrary: musicLibrary,
+        mealLibrary: mealLibrary,
+        myRecipes: parsedMyRecipes,
+        filmNotes: parsedFilmNotes,
+        localMusic: localMusic,
+        plans: parsedPlans,
+        passthrough: passthrough
+      };
+    };
+
+    if (!yieldFn) {
+      lines.forEach(processLine);
+      return finish();
+    }
+    return (async function () {
+      const BATCH = 2048;
+      let budgetStart = performance.now();
+      for (let i = 0; i < lines.length; i += BATCH) {
+        const end = Math.min(i + BATCH, lines.length);
+        for (let j = i; j < end; j += 1) processLine(lines[j]);
+        if (end < lines.length && performance.now() - budgetStart >= 8) {
+          await yieldFn();
+          budgetStart = performance.now();
+        }
+      }
+      return finish();
+    })();
+  }
+
+  function parseMarkdown(source) {
+    return parseMarkdownWith(source, null);
+  }
+
+  function parseMarkdownAsync(source) {
+    return parseMarkdownWith(source, yieldToMain);
   }
 
   function importTextFile(file) {
@@ -14642,8 +14897,8 @@
     }
     if (dirty && !window.confirm('导入会替换当前未同步的内容，继续吗？')) return;
 
-    file.text().then(function (text) {
-      const parsed = parseMarkdown(text);
+    file.text().then(async function (text) {
+      const parsed = await parseMarkdownAsync(text);
       applyParsedContent(parsed);
       fileHandle = null;
       pendingHandle = null;
@@ -14663,7 +14918,7 @@
       refreshRecipeEntry();
       bridgeLibraryIds(4);
       const stats = countData();
-      const inlineInfo = inlineImageStats();
+      const inlineInfo = await inlineImageStatsAsync();
       setNotice('已导入 ' + file.name + ' · 未连接文件' +
         (supportsFsa ? '，点「选择保存位置」选中该文件即可自动同步' : '，修改需导出') +
         (parsed.warnings ? '，跳过 ' + parsed.warnings + ' 处异常日期' : '') +
@@ -14755,7 +15010,7 @@
     let content;
     let missing = 0;
     try {
-      const inlined = await inlineAssetsForExport(buildMarkdown());
+      const inlined = await inlineAssetsForExport(await buildMarkdownAsync());
       content = inlined.text;
       missing = inlined.missing;
     } catch (err) {
@@ -14813,8 +15068,8 @@
     return out;
   }
 
-  function inlineImageStats() {
-    const uris = collectInlineImages(buildMarkdown());
+  async function inlineImageStatsAsync() {
+    const uris = collectInlineImages(await buildMarkdownAsync());
     let bytes = 0;
     uris.forEach(function (uri) { bytes += uri.length; });
     return { count: uris.length, chars: bytes };
@@ -14829,7 +15084,7 @@
       dirty = true;
       editRevision += 1;
     }
-    const uris = collectInlineImages(buildMarkdown());
+    const uris = collectInlineImages(await buildMarkdownAsync());
     if (!uris.length) {
       setNotice('没有需要外置的内嵌图片', false);
       return;
