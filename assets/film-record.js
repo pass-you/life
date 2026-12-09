@@ -223,11 +223,157 @@
     return '- ' + bits.join(' · ');
   }
 
+  /* ---- 电影笔记（用户对一部电影的想法） ----
+   * 章节 `## 电影笔记`，每部片一个块：
+   *   ### 阿甘正传 · 1994 · tt0109830 · tmdb=13 · 2026-12-09 · 原名=Forrest Gump
+   *   - 更新：2026-12-09 21:30
+   *   - 想法：
+   *     自由文本，可多行；# / \ 开头的行转义（与日记正文同一套口径）。
+   * 身份字段与收藏清单同一口径：IMDb id / TMDB id / 原名 + 年份认出同一部片。
+   */
+  function escapeBlockLine(line) {
+    return /^[#\\]/.test(line) ? '\\' + line : line;
+  }
+
+  function unescapeBlockLine(line) {
+    return /^\\[#\\]/.test(line) ? line.slice(1) : line;
+  }
+
+  function normalizeFilmNote(item) {
+    const raw = item && typeof item === 'object' ? item : {};
+    const clean = function (value) {
+      return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+    };
+    const rawId = String(raw.id || '').trim();
+    const imdbId = /^tt\d{3,}$/.test(raw.imdbId || '') ? raw.imdbId
+      : (/^tt\d{3,}$/.test(rawId) ? rawId : '');
+    const tmdbId = /^\d{1,9}$/.test(String(raw.tmdbId || '')) ? String(raw.tmdbId)
+      : (/^\d{1,9}$/.test(rawId) ? rawId : '');
+    return {
+      id: /^tt\d{3,}$/.test(rawId) || /^\d{1,9}$/.test(rawId) ? rawId : (imdbId || tmdbId),
+      imdbId: imdbId,
+      tmdbId: tmdbId,
+      title: clean(raw.title),
+      originalTitle: clean(raw.originalTitle),
+      year: /^\d{4}$/.test(raw.year || '') ? String(raw.year) : '',
+      added: /^\d{4}-\d{2}-\d{2}$/.test(raw.added || '') ? raw.added : '',
+      updated: /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(raw.updated || '') ? raw.updated : '',
+      text: String(raw.text || '').replace(/\r\n?/g, '\n').replace(/\n+$/, '')
+    };
+  }
+
+  function parseFilmNoteHeading(text) {
+    const parts = String(text || '').split(/\s+·\s+/).map(function (part) { return part.trim(); });
+    const item = { title: '', year: '', added: '', imdbId: '', tmdbId: '', originalTitle: '' };
+    for (let index = parts.length - 1; index >= 0; index -= 1) {
+      const tagged = /^(原名|imdb|tmdb)=(.+)$/.exec(parts[index]);
+      if (!tagged) continue;
+      const value = tagged[2].trim();
+      if (tagged[1] === '原名') item.originalTitle = value;
+      else if (tagged[1] === 'imdb' && /^tt\d{3,}$/.test(value)) item.imdbId = value;
+      else if (tagged[1] === 'tmdb' && /^\d{1,9}$/.test(value)) item.tmdbId = value;
+      parts.splice(index, 1);
+    }
+    if (parts.length > 1 && /^\d{4}-\d{2}-\d{2}$/.test(parts[parts.length - 1])) item.added = parts.pop();
+    // 主 id 与收藏清单同一写法：IMDb id 裸写在年份后、日期前，先剥掉再认年份。
+    if (parts.length > 1 && /^tt\d{3,}$/.test(parts[parts.length - 1])) item.imdbId = parts.pop();
+    if (parts.length > 1 && /^\d{4}$/.test(parts[parts.length - 1])) item.year = parts.pop();
+    item.title = parts.join(' · ').trim();
+    return item.title ? item : null;
+  }
+
+  // 同一部片的多个块（污染 / 手工复制）：保留正文更长的一块，身份互补、日期取更早。
+  function uniqueFilmNotes(list) {
+    const out = [];
+    (Array.isArray(list) ? list : []).forEach(function (raw) {
+      const note = normalizeFilmNote(raw);
+      if (!note.title && !note.id) return;
+      const hit = out.filter(function (kept) { return Film.sameFilm(kept, note); })[0];
+      if (!hit) { out.push(note); return; }
+      const richer = note.text.length > hit.text.length ? note : hit;
+      const other = richer === note ? hit : note;
+      ['id', 'imdbId', 'tmdbId', 'originalTitle', 'year'].forEach(function (field) {
+        if (!richer[field] && other[field]) richer[field] = other[field];
+      });
+      if (other.added && (!richer.added || other.added < richer.added)) richer.added = other.added;
+      if (other.updated && other.updated > richer.updated) richer.updated = other.updated;
+      out[out.indexOf(hit)] = richer;
+    });
+    return out;
+  }
+
+  function parseFilmNotes(lines) {
+    const out = [];
+    let current = null;
+    let textLines = [];
+    let inText = false;
+
+    function flush() {
+      if (!current) return;
+      current.text = textLines.join('\n').replace(/\n+$/, '');
+      out.push(current);
+      current = null;
+      textLines = [];
+      inText = false;
+    }
+
+    (Array.isArray(lines) ? lines : []).forEach(function (line) {
+      let match = /^###\s+(.+?)\s*$/.exec(line);
+      if (match) {
+        flush();
+        current = parseFilmNoteHeading(match[1]);
+        return;
+      }
+      if (!current) return;
+      match = /^-\s*更新：\s*(.+?)\s*$/.exec(line);
+      if (match) { current.updated = match[1]; inText = false; return; }
+      match = /^-\s*想法：\s*(.*)$/.exec(line);
+      if (match) {
+        inText = true;
+        if (match[1].trim()) textLines.push(match[1]);
+        return;
+      }
+      if (inText) textLines.push(unescapeBlockLine(line.replace(/^ {1,2}/, '')));
+    });
+    flush();
+    return uniqueFilmNotes(out);
+  }
+
+  function buildFilmNoteLines(list) {
+    const lines = [];
+    uniqueFilmNotes(list).forEach(function (item) {
+      if (!item.title || !item.text) return;
+      const title = item.title.replace(/\s*·\s*/g, ' ').replace(/\s+/g, ' ').trim();
+      const bits = [title];
+      if (item.year) bits.push(item.year);
+      // 主 id 写法与收藏清单一致：IMDb id 裸写，否则 tmdb=数字；两条 id 都落盘。
+      const mainId = item.imdbId || item.id;
+      if (mainId) bits.push(/^tt\d{3,}$/.test(mainId) ? mainId : 'tmdb=' + mainId);
+      if (item.tmdbId && item.tmdbId !== mainId) bits.push('tmdb=' + item.tmdbId);
+      if (item.imdbId && item.imdbId !== mainId) bits.push('imdb=' + item.imdbId);
+      if (item.added) bits.push(item.added);
+      if (item.originalTitle && Film.filmTitleKey(item.originalTitle) !== Film.filmTitleKey(title)) {
+        bits.push('原名=' + item.originalTitle.replace(/\s*·\s*/g, ' '));
+      }
+      lines.push('### ' + bits.join(' · '));
+      if (item.updated) lines.push('- 更新：' + item.updated);
+      lines.push('- 想法：');
+      item.text.split('\n').forEach(function (line) {
+        lines.push('  ' + escapeBlockLine(line));
+      });
+      lines.push('');
+    });
+    return lines;
+  }
+
   return {
     normalizeTagList: normalizeTagList,
     normalizeCollectionItem: normalizeCollectionItem,
     parseMovieLine: parseMovieLine,
     parseMovieLines: parseMovieLines,
-    movieRecordLine: movieRecordLine
+    movieRecordLine: movieRecordLine,
+    normalizeFilmNote: normalizeFilmNote,
+    parseFilmNotes: parseFilmNotes,
+    buildFilmNoteLines: buildFilmNoteLines
   };
 });

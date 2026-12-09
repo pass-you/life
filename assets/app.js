@@ -590,6 +590,8 @@
     mealLibrary: { wish: [], cooked: [] },
     // 我的食谱：用户自建食谱（完整内容随 MD 保存，照片走附件外置）。
     myRecipes: [],
+    // 电影笔记：用户对一部电影的想法（每部片一块，随 MD 保存与同步）。
+    filmNotes: [],
     // 计划：全局列表（时间段可跨月/跨年），每项 { text, start, end, progress, children }
     plans: [],
     // 未识别的二级章节（未来功能 / 新版数据）：原样保留并写回，绝不能在导入时丢弃。
@@ -870,7 +872,8 @@
   } = window.FilmIdentity;
   // MD 行格式（解析 / 生成）集中在 film-record.js，导入导出与测试共用同一份实现。
   const {
-    normalizeTagList, normalizeCollectionItem, parseMovieLine, parseMovieLines, movieRecordLine
+    normalizeTagList, normalizeCollectionItem, parseMovieLine, parseMovieLines, movieRecordLine,
+    normalizeFilmNote, parseFilmNotes, buildFilmNoteLines
   } = window.FilmRecord;
 
   // 日 / 月 / 年页面共用的胶片图标。
@@ -1077,6 +1080,137 @@
       (on ? '✓' : '＋') + ' ' + label + '</button>';
   }
 
+  /* 电影笔记：每部片一条想法，身份判定与收藏清单同一套（sameFilm）。 */
+
+  function filmNoteList() {
+    if (!Array.isArray(state.filmNotes)) state.filmNotes = [];
+    return state.filmNotes;
+  }
+
+  function findFilmNote(movie) {
+    if (!movie || (!movie.id && !movie.title)) return null;
+    return filmNoteList().filter(function (note) { return sameFilm(note, movie); })[0] || null;
+  }
+
+  function upsertFilmNote(movie, text) {
+    const list = filmNoteList();
+    const existing = findFilmNote(movie);
+    const saved = normalizeFilmNote({
+      id: movie.id,
+      imdbId: movie.imdbId || (/^tt\d{3,}$/.test(movie.id) ? movie.id : ''),
+      tmdbId: movie.tmdbId || (/^\d{1,9}$/.test(movie.id) ? movie.id : ''),
+      title: movie.title || '',
+      originalTitle: movie.originalTitle || '',
+      year: movie.year || '',
+      added: existing ? existing.added : dayStamp(),
+      updated: nowStamp(),
+      text: text
+    });
+    if (existing) list[list.indexOf(existing)] = saved;
+    else list.push(saved);
+    return saved;
+  }
+
+  // 详情页的「记录」入口：打开电影笔记页写下关于这部片的想法。
+  function filmNoteButton(movie) {
+    const has = !!findFilmNote(movie);
+    return '<button type="button" class="movie-mark film-note-mark' + (has ? ' is-on' : '') +
+      '" data-note-open="' + esc(movie && movie.id || '') +
+      '" data-title="' + esc(movie && movie.title || '') +
+      '" aria-haspopup="dialog">' + (has ? '✓' : '✎') + ' 记录</button>';
+  }
+
+  // 电影笔记页：详情页内部的全屏层（与「我的食谱」编辑器同一套弹层语义）。
+  // 纯文本多行输入，保存进 state.filmNotes，随下一次落盘写进 MD 的「## 电影笔记」。
+  function openFilmNotePage(ui, movie) {
+    if (!movie || !movie.id) return;
+    const detail = ui.detail;
+    let page = detail.querySelector('.film-note-page');
+    if (!page) {
+      page = document.createElement('div');
+      page.className = 'film-note-page';
+      detail.appendChild(page);
+    }
+    const existing = findFilmNote(movie);
+    const meta = metaLine([movie.year,
+      movie.originalTitle && movie.originalTitle !== movie.title ? movie.originalTitle : '']);
+    page.innerHTML =
+      '<div class="detail-bar"><button type="button" class="detail-back" data-note-close>← 返回详情</button></div>' +
+      '<div class="film-note-scroll"><div class="film-note-sheet">' +
+      '<p class="eyebrow">电影笔记</p>' +
+      '<h2 class="film-note-title">《' + esc(movie.title || movie.id) + '》</h2>' +
+      (meta ? '<p class="film-note-meta">' + esc(meta) + '</p>' : '') +
+      '<textarea id="film-note-text" aria-label="我对这部电影的想法" ' +
+      'placeholder="写下你对这部电影的想法：观感、难忘的场景、台词、和谁一起看的…"></textarea>' +
+      '<p class="film-note-hint">笔记保存在日历 MD 文件的「电影笔记」章节，随文件同步与导出；' +
+      '同一部片在 TMDB / Cinemeta 两个片源之间自动认作同一条。</p>' +
+      '<div class="film-note-foot">' +
+      '<span class="film-note-stamp" role="status">' +
+      (existing && existing.updated ? '上次更新 ' + esc(existing.updated) : '') + '</span>' +
+      (existing ? '<button type="button" class="btn" data-note-delete>删除笔记</button>' : '') +
+      '<button type="button" class="btn btn-primary" data-note-save>保存笔记</button>' +
+      '</div></div></div>';
+    page.hidden = false;
+    const area = page.querySelector('#film-note-text');
+    area.value = existing ? existing.text : '';
+    let initial = area.value;
+
+    function refreshMark() {
+      const button = ui.detailBody.querySelector('[data-note-open]');
+      if (!button) return;
+      const has = !!findFilmNote(movie);
+      button.classList.toggle('is-on', has);
+      button.textContent = (has ? '✓' : '✎') + ' 记录';
+    }
+
+    function closePage() {
+      if (area.value !== initial && !window.confirm('放弃未保存的想法？')) return;
+      page.hidden = true;
+      page.innerHTML = '';
+      const back = ui.overlay.querySelector('.detail-back');
+      if (back) back.focus();
+    }
+
+    page.querySelector('[data-note-close]').addEventListener('click', closePage);
+    page.querySelector('[data-note-save]').addEventListener('click', function () {
+      const text = area.value.replace(/\r\n?/g, '\n').trim();
+      if (!text) {
+        setNotice('先写点什么再保存', true);
+        area.focus();
+        return;
+      }
+      upsertFilmNote(movie, text);
+      markDirty();
+      refreshMark();
+      initial = area.value;
+      closePage();
+      setNotice('电影笔记已保存', false);
+    });
+    const del = page.querySelector('[data-note-delete]');
+    if (del) del.addEventListener('click', function () {
+      if (!window.confirm('删除《' + (movie.title || movie.id) + '》的笔记？内容会从 MD 移除。')) return;
+      const list = filmNoteList();
+      const hit = findFilmNote(movie);
+      if (hit) list.splice(list.indexOf(hit), 1);
+      markDirty();
+      refreshMark();
+      initial = area.value;
+      closePage();
+      setNotice('电影笔记已删除', false);
+    });
+    area.focus();
+  }
+
+  // Esc / 安卓返回：笔记页开着时先退笔记页（带未保存确认），再退详情。
+  function closeFilmNoteIfOpen(detail) {
+    const page = detail && detail.querySelector('.film-note-page');
+    if (page && !page.hidden) {
+      const back = page.querySelector('[data-note-close]');
+      if (back) { back.click(); return true; }
+    }
+    return false;
+  }
+
   // 旧版豆瓣片源存下来的海报（doubanio）现在会被对方站点按外链 403，
   // 豆瓣 id 新的两套片源也都用不了，需要按片名回查一次替换掉。
   const LEGACY_POSTER = /(^|\/\/)[^/]*douban(?:io)?\.com\//i;
@@ -1123,6 +1257,9 @@
     const detail = ui.detail;
     const detailBody = ui.detailBody;
     detail.hidden = false;
+    // 重新打开详情时重置笔记层：不带上一次打开的笔记页。
+    const notePage = detail.querySelector('.film-note-page');
+    if (notePage) { notePage.hidden = true; notePage.innerHTML = ''; }
     detailBody.innerHTML = '<div class="detail-loading">' +
       '<span class="detail-spinner"></span><span>正在读取影片资料…</span></div>';
     const back = ui.overlay.querySelector('.detail-back');
@@ -1231,7 +1368,7 @@
             '</div>'
           : '') +
         '<div class="movie-marks fiche-marks">' + markButton('wish', movie, '想看') +
-        markButton('watched', movie, '看过') + '</div>' +
+        markButton('watched', movie, '看过') + filmNoteButton(movie) + '</div>' +
         '</div></div></div></header>' +
         '<div class="fiche-body">' +
         '<div class="fiche-main">' +
@@ -1759,7 +1896,7 @@
     const music = musicCounts();
     const meals = mealCounts();
     return stats.entries + counts.wish + counts.watched + music.wish + music.listened +
-      meals.wish + meals.cooked + myRecipeList().length + localMusicList().length +
+      meals.wish + meals.cooked + myRecipeList().length + filmNoteList().length + localMusicList().length +
       (state.plans ? state.plans.length : 0) + (state.passthrough ? state.passthrough.length : 0);
   }
 
@@ -2843,6 +2980,8 @@
     state.mealLibrary = parsed.mealLibrary || { wish: [], cooked: [] };
     // 我的食谱同理随文件恢复，下一次写入不会覆盖文件里的自建食谱。
     state.myRecipes = parsed.myRecipes || [];
+    // 电影笔记同理随文件恢复，下一次写入不会覆盖文件里的想法。
+    state.filmNotes = parsed.filmNotes || [];
     // 本地音乐库同理随文件恢复；播放队列里已被移除的歌同步剔除。
     state.localMusic = parsed.localMusic || [];
     if (window.MusicLocal) {
@@ -8099,6 +8238,7 @@
     function onKey(event) {
       if (event.key !== 'Escape') return;
       event.preventDefault();
+      if (closeFilmNoteIfOpen(detail)) return;
       if (!detail.hidden) closeDetailView();
       else close();
     }
@@ -8125,6 +8265,14 @@
       }
       if (event.target.closest('[data-detail-close]')) {
         closeDetailView();
+        return;
+      }
+      const note = event.target.closest('[data-note-open]');
+      if (note) {
+        const id = note.dataset.noteOpen;
+        const movie = known[id] || findInCollection('watched', id) ||
+          findInCollection('wish', id) || { id: id, title: note.dataset.title || '' };
+        openFilmNotePage(ui, movie);
         return;
       }
       const mark = event.target.closest('[data-mark]');
@@ -8628,7 +8776,7 @@
       remember: function (movie) {
         feed.known[movie.id] = {
           id: movie.id, title: movie.title, originalTitle: movie.originalTitle,
-          imdbId: movie.imdbId, year: movie.year,
+          imdbId: movie.imdbId, tmdbId: movie.tmdbId, year: movie.year,
           rating: movie.rating, cover: movie.cover, genres: movie.genres
         };
       }
@@ -9374,6 +9522,7 @@
     function onKey(event) {
       if (event.key !== 'Escape') return;
       event.preventDefault();
+      if (closeFilmNoteIfOpen(detail)) return;
       if (!detail.hidden) {
         closeDetail();
         return;
@@ -9453,6 +9602,15 @@
       if (lib) {
         if (libraryKind === lib.dataset.lib && !libraryEl.hidden) closeLibrary();
         else openLibrary(lib.dataset.lib);
+        return;
+      }
+
+      const note = event.target.closest('[data-note-open]');
+      if (note) {
+        const id = note.dataset.noteOpen;
+        const movie = feed.known[id] || findInCollection('wish', id) ||
+          findInCollection('watched', id) || { id: id, title: note.dataset.title || '' };
+        openFilmNotePage(detailUi, movie);
         return;
       }
 
@@ -12177,7 +12335,8 @@
     }
     if (dedupeMeals()) markDirty();
     if (syncMyMeals()) markDirty();
-    const filters = { region: '全部', category: '全部', sort: 'default', query: '' };
+    // 来源筛选：全部 = 在线库＋自建；我的食谱 = 只列自建（纯本地，不发请求）。
+    const filters = { region: '全部', category: '全部', source: '全部', sort: 'default', query: '' };
     const feed = {
       online: null,
       items: [],
@@ -12212,6 +12371,12 @@
       if (!keyword && feed.page <= 1 && !filtersActive()) {
         feed.page = pickFreshPage(feed.totalPages);
       }
+      // 「我的食谱」是纯本地视图：在线库连接状态与网络请求都不参与。
+      if (filters.source === '我的食谱') {
+        return Promise.resolve({
+          items: myOnlyHits(), hasMore: false, page: 1, totalPages: 1
+        });
+      }
       const payload = {
         q: keyword,
         area: filters.region === '全部' ? '' : filters.region,
@@ -12239,6 +12404,20 @@
       return myRecipeList().filter(function (item) {
         if (filters.region !== '全部' && item.area !== filters.region) return false;
         if (filters.category !== '全部' && item.category !== filters.category) return false;
+        const hay = [item.title, item.area, item.category, item.id, item.tips,
+          (item.ingredients || []).map(function (row) { return row.name; }).join(' '),
+          (item.steps || []).join(' ')].join(' ').toLowerCase();
+        return hay.indexOf(needle) >= 0;
+      }).map(function (item) { return myMealView(item.id) || item; });
+    }
+
+    // 「我的食谱」筛选：只列自建食谱，关键词全文匹配（无关键词时全列），
+    // 分类筛选照常叠加，不做「已收藏 / 已看过」排除——自己创建的都要看得见。
+    function myOnlyHits() {
+      const needle = filters.query.trim().toLowerCase();
+      return myRecipeList().filter(function (item) {
+        if (filters.category !== '全部' && item.category !== filters.category) return false;
+        if (!needle) return true;
         const hay = [item.title, item.area, item.category, item.id, item.tips,
           (item.ingredients || []).map(function (row) { return row.name; }).join(' '),
           (item.steps || []).join(' ')].join(' ').toLowerCase();
@@ -12329,6 +12508,8 @@
       '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.6"/>' +
       '<path d="M20 5v6h-6"/></svg>换一批</button></div>' +
       '<div class="movie-filters">' +
+      '<div class="filter-row"><span class="filter-label">来源</span><div class="filter-chips">' +
+      chipRow('source', ['全部', '我的食谱'], '全部') + '</div></div>' +
       '<div class="filter-row"><span class="filter-label">国家</span><div class="filter-chips">' +
       chipRow('region', MEAL_REGIONS, '全部') + '</div></div>' +
       '<div class="filter-row"><span class="filter-label">分类</span><div class="filter-chips">' +
@@ -12473,7 +12654,8 @@
     }
 
     function filtersActive() {
-      return filters.region !== '全部' || filters.category !== '全部' || !!filters.query.trim();
+      return filters.source !== '全部' || filters.region !== '全部' ||
+        filters.category !== '全部' || !!filters.query.trim();
     }
 
     function localKeywordHit(item, needle) {
@@ -12488,6 +12670,7 @@
       return mealList(libraryKind).map(function (item) {
         return isMyMealId(item.id) ? (myMealView(item.id) || item) : item;
       }).filter(function (item) {
+        if (filters.source === '我的食谱' && !isMyMealId(item.id)) return false;
         if (filters.region !== '全部' && item.area !== filters.region) return false;
         if (filters.category !== '全部' && item.category !== filters.category) return false;
         if (needle && !localKeywordHit(item, needle)) return false;
@@ -12531,6 +12714,14 @@
     }
 
     // 清单与推荐流共用搜索框和筛选条，切换视图时换成对应的排序选项。
+    // 「我的食谱」筛选下国家行无意义（自建菜系自由填写）；收藏清单里
+    // 「我的食谱」是子集筛选，国家行保留。
+    function applyFilterRows() {
+      const myOnly = filters.source === '我的食谱';
+      overlay.querySelector('[data-region]').closest('.filter-row').hidden = myOnly && !libraryKind;
+      shuffleButton.hidden = !!libraryKind || myOnly;
+    }
+
     function applySortOptions() {
       const list = libraryKind ? MEAL_LIBRARY_SORTS : MEAL_FEED_SORTS;
       const values = list.map(function (item) { return item.value; });
@@ -12539,7 +12730,7 @@
         return '<option value="' + esc(item.value) + '">' + esc(item.label) + '</option>';
       }).join('');
       sortSelect.value = filters.sort;
-      shuffleButton.hidden = !!libraryKind;
+      applyFilterRows();
     }
 
     function openLibrary(kind) {
@@ -12580,6 +12771,20 @@
         countEl.hidden = true;
         countEl.innerHTML = '';
         moreButton.hidden = true;
+        return;
+      }
+      // 纯本地视图：不显示网络状态、错误重试与加载更多。
+      if (filters.source === '我的食谱') {
+        moreButton.hidden = true;
+        if (feed.items.length) {
+          countEl.hidden = true;
+          countEl.innerHTML = '';
+        } else {
+          countEl.hidden = false;
+          countEl.textContent = myRecipeList().length
+            ? '没有符合条件的自建食谱，换个关键词或分类试试。'
+            : '还没有自建食谱 · 点右上角「我的食谱」创建第一道。';
+        }
         return;
       }
       countEl.hidden = false;
@@ -12826,6 +13031,15 @@
       feed.loading = false;
       feed.error = '';
       feed.note = '';
+      // 纯本地视图立即渲染，不显示加载骨架，也不依赖在线库状态。
+      if (filters.source === '我的食谱') {
+        feed.items = myOnlyHits();
+        sortFeedItems();
+        renderFeedGrid();
+        renderStatus();
+        scrollEl.scrollTop = 0;
+        return;
+      }
       grid.innerHTML = '';
       skeleton();
       renderStatus();
@@ -12836,7 +13050,7 @@
     mealLibraryRefresh = function () {
       renderLibraryButtons();
       if (libraryKind) renderLibraryView();
-      refreshRecipeEntry();
+      else if (filters.source === '我的食谱' || filters.query.trim()) resetFeed();
     };
 
     let observer = null;
@@ -12896,7 +13110,7 @@
     overlay.addEventListener('click', function (event) {
       const chip = event.target.closest('.filter-chip');
       if (chip) {
-        const type = chip.dataset.region ? 'region' : 'category';
+        const type = chip.dataset.source ? 'source' : chip.dataset.region ? 'region' : 'category';
         filters[type] = chip.textContent;
         const row = chip.parentNode;
         Array.prototype.forEach.call(row.children, function (item) {
@@ -12904,6 +13118,7 @@
           item.classList.toggle('is-active', on);
           item.setAttribute('aria-pressed', String(on));
         });
+        applyFilterRows();
         if (libraryKind) renderLibraryView();
         else resetFeed();
         return;
@@ -12939,7 +13154,7 @@
         openMyRecipesPage(function () {
           renderLibraryButtons();
           if (libraryKind) renderLibraryView();
-          else if (filters.query.trim()) resetFeed();
+          else if (filters.source === '我的食谱' || filters.query.trim()) resetFeed();
           refreshRecipeEntry();
         });
         return;
@@ -12950,7 +13165,7 @@
         if (recipe) openMyRecipeEditor(recipe, function () {
           renderLibraryButtons();
           if (libraryKind) renderLibraryView();
-          else if (filters.query.trim()) resetFeed();
+          else if (filters.source === '我的食谱' || filters.query.trim()) resetFeed();
           openMealFiche(detailUi, recipe.id, recipe.title);
           refreshRecipeEntry();
         });
@@ -12978,7 +13193,7 @@
         renderLibraryButtons();
         if (libraryKind) renderLibraryView();
         refreshRecipeEntry();
-        if (added && !libraryKind && !filters.query.trim()) {
+        if (added && !libraryKind && filters.source !== '我的食谱' && !filters.query.trim()) {
           // 刚标记「想做」/「做过」的菜不再留在推荐流里。
           const card = mark.closest('.movie-card');
           if (card) card.remove();
@@ -13596,7 +13811,7 @@
       '',
       '> 此文件由「人生日历」生成，可直接导入网站恢复记录。',
       '',
-      '- 格式版本：19',
+      '- 格式版本：20',
       '- 导出时间：' + nowStamp(),
       '- 主题色：' + state.color
     ];
@@ -13659,6 +13874,15 @@
       });
       parts.push('');
     });
+
+    // 电影笔记：每部片一块（### 片名 + 身份字段），正文是用户对这部片的想法。
+    if (filmNoteList().length) {
+      const noteLines = buildFilmNoteLines(filmNoteList());
+      if (noteLines.length) {
+        parts.push('## 电影笔记', '');
+        noteLines.forEach(function (line) { parts.push(line); });
+      }
+    }
 
     [
       { kind: 'wish', heading: '想听的音乐' },
@@ -13809,6 +14033,8 @@
     let planLines = null; // 「## 计划」章节的原始行，章节结束后统一解析
     let myRecipeLines = null; // 「## 我的食谱」章节的原始行，章节结束后统一解析
     let parsedMyRecipes = [];
+    let filmNoteLines = null; // 「## 电影笔记」章节的原始行，章节结束后统一解析
+    let parsedFilmNotes = [];
     let parsedPlans = [];
     // 未识别章节原样保留：旧版逻辑丢弃「## 计划」正是数据丢失的根因，
     // 任何本版不认识的二级章节（未来功能 / 其他设备新版数据）都必须原样读回写回。
@@ -13903,14 +14129,16 @@
           const mark = fenceMatch[1].charAt(0);
           if (!fence) fence = mark;
           else if (mark === fence) fence = '';
-          if (myRecipeLines) myRecipeLines.push(line);
+          if (filmNoteLines) filmNoteLines.push(line);
+          else if (myRecipeLines) myRecipeLines.push(line);
           else if (planLines) planLines.push(line);
           else if (otherLines) otherLines.push(line);
           else if (target) target.lines.push(line);
           return;
         }
         if (fence) {
-          if (myRecipeLines) myRecipeLines.push(line);
+          if (filmNoteLines) filmNoteLines.push(line);
+          else if (myRecipeLines) myRecipeLines.push(line);
           else if (planLines) planLines.push(line);
           else if (otherLines) otherLines.push(line);
           else if (target) target.lines.push(line);
@@ -13926,6 +14154,10 @@
           // 头部只有「-」列表行有语义（格式版本 / 主题色 / TMDB Key / 高德 Key / 天行 Key）。
           if (line.charCodeAt(0) !== 45) return;
         } else {
+          if (filmNoteLines) {
+            filmNoteLines.push(line);
+            return;
+          }
           if (myRecipeLines) {
             myRecipeLines.push(line);
             return;
@@ -13987,6 +14219,17 @@
           myRecipeLines = null;
         } else {
           myRecipeLines.push(line);
+          return;
+        }
+      }
+      // 「## 电影笔记」章节结束：任意其他二级标题终止收集；### 片名块属于章节内部。
+      if (filmNoteLines) {
+        if (/^##\s/.test(line) || /^###\s*(?:年度计划|月份\s*[·・])/.test(line) ||
+            /^####\s*(?:日期\s*[·・]|月计划|本月收入)/.test(line)) {
+          parsedFilmNotes = parseFilmNotes(filmNoteLines);
+          filmNoteLines = null;
+        } else {
+          filmNoteLines.push(line);
           return;
         }
       }
@@ -14056,7 +14299,7 @@
       }
 
       // 其他未识别的二级标题：进入原样保留模式（含子标题与正文）。
-      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|想听的音乐|听过的音乐|想做的食谱|做过的食谱|我的食谱|本地音乐|年度\s*[·・])/.test(line)) {
+      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|电影笔记|想听的音乐|听过的音乐|想做的食谱|做过的食谱|我的食谱|本地音乐|年度\s*[·・])/.test(line)) {
         flush();
         endOther();
         recognized = true;
@@ -14124,6 +14367,20 @@
         musicSection = null;
         mealSection = null;
         myRecipeLines = [];
+        return;
+      }
+
+      if (/^##\s*电影笔记\s*$/.test(line)) {
+        flush();
+        endOther();
+        recognized = true;
+        year = null;
+        month = null;
+        day = null;
+        movieSection = null;
+        musicSection = null;
+        mealSection = null;
+        filmNoteLines = [];
         return;
       }
 
@@ -14333,6 +14590,10 @@
       parsedMyRecipes = parseMyRecipes(myRecipeLines);
       myRecipeLines = null;
     }
+    if (filmNoteLines) {
+      parsedFilmNotes = parseFilmNotes(filmNoteLines);
+      filmNoteLines = null;
+    }
 
     // 导入后立刻合并两个片源的同一部片：旧文件里可能已经存了中英文两份，
     // 合并结果会随下次保存写回 MD。
@@ -14366,6 +14627,7 @@
       musicLibrary: musicLibrary,
       mealLibrary: mealLibrary,
       myRecipes: parsedMyRecipes,
+      filmNotes: parsedFilmNotes,
       localMusic: localMusic,
       plans: parsedPlans,
       passthrough: passthrough
@@ -14699,7 +14961,7 @@
   }
 
   /* 安卓壳返回手势 / 返回键入口：按层级逐层退出，返回 false 表示已无可退层级，
-   * 壳会提示「再按一次退出」。层级：影片详情 → 想看/看过清单 → Key 面板 →
+   * 壳会提示「再按一次退出」。层级：电影笔记 → 影片详情 → 想看/看过清单 → Key 面板 →
    * 当前弹窗 → 日 → 月 → 年 → 年份选择。全部复用现有按钮的关闭逻辑，
    * 编辑器落盘、清单刷新等副作用与点关闭按钮完全一致。 */
   window.__lifeBack = function () {
@@ -14729,6 +14991,7 @@
       if (worldClose) { worldClose.click(); return true; }
       const detail = modal.querySelector('.movie-detail');
       if (detail && !detail.hidden) {
+        if (closeFilmNoteIfOpen(detail)) return true;
         const back = modal.querySelector('[data-detail-close]');
         if (back) { back.click(); return true; }
       }
