@@ -10,10 +10,12 @@
  * - lookup.php?i=<id>：条目详情（食材 20 组、做法、视频 / 原文链接）。
  *
  * TianAPI 中餐源（https://www.tianapi.com/apiview/23，CORS 全开、国内直连）：
- * - caipu/index?key=&word=&page=&num=：列表即含做法 / 原料 / 调料 / 提示全字段，
+ * - caipu/index?key=&word=&page=&num=：列表只有菜名 / 分类 / 特性，多数条目
+ *   不带原料 / 做法 / 小贴士（文档示例带全字段，实际返回以线上为准）；
  *   不传 word 时按 page 返回不同菜品；只在「中国」筛选或中文关键词时才请求，
  *   免费额度 100 次/天，额度用尽 / Key 无效时自动回落 TheMealDB 并给出提示。
- * - caipu/cpinfo?key=&id=：条目详情；列表已带全字段，正常情况下零额外请求。
+ * - caipu/cpinfo?key=&id=：条目详情（原料 / 调料 / 做法 / 小贴士全字段），
+ *   点开详情时按条请求一次并缓存；悬停 / 批量预取不请求中餐详情，省额度。
  * - 中餐条目 id 用 tian-<数字> 前缀，与 TheMealDB 数字 id 永不冲突；官方接口
  *   纯文本无成品图，卡片走既有文字占位样式。
  * - 配置存本机 localStorage（life.meal.tian / life.meal.tianKey），并按高德 Key
@@ -315,11 +317,13 @@ window.MealSource = (function () {
       youtube: '',
       source: '',
       feature: String(raw.texing || '').trim(),
-      tip: String(raw.tishi || '').trim()
+      tip: String(raw.tishi || '').trim(),
+      // 列表空壳（无原料且无做法）不算详情：full 标记是否已含正文字段。
+      full: !!(String(raw.zuofa || '').trim() || String(raw.yuanliao || '').trim())
     };
   }
 
-  // 列表已含全字段：记进 tianKnown，详情 / 悬停预取零额外请求。
+  // 详情缓存：只存已补全（full）的条目；列表空壳不缓存，点开时走 cpinfo。
   const tianKnown = {};
 
   function tianList(word, page) {
@@ -333,7 +337,7 @@ window.MealSource = (function () {
             const item = normalizeTian(raw);
             if (!item || used[item.id]) return;
             used[item.id] = true;
-            tianKnown[item.id] = item;
+            if (item.full) tianKnown[item.id] = item;
             items.push(item);
           });
           return items;
@@ -580,8 +584,9 @@ window.MealSource = (function () {
   function detail(id) {
     const key = String(id || '');
     if (TIAN_ID_RE.test(key)) {
-      // 列表带全字段：命中缓存零请求；未命中且中餐源可用才走 cpinfo（计 1 次）。
-      if (tianKnown[key]) return Promise.resolve(tianKnown[key]);
+      // 已补全的缓存零请求；列表空壳 / 未命中且中餐源可用时走 cpinfo（计 1 次）。
+      const known = tianKnown[key];
+      if (known && known.full) return Promise.resolve(known);
       if (!tianActive()) {
         return Promise.reject(new Error(tianBlocked
           ? '中餐源暂不可用（' + tianBlocked + '），稍后再试。'
@@ -592,6 +597,14 @@ window.MealSource = (function () {
           const raw = Array.isArray(result.list) ? result.list[0] : result;
           const item = normalizeTian(raw && raw.id ? raw : Object.assign({ id: key.slice(5) }, raw));
           if (!item) throw new Error('中餐源里没有这个条目');
+          // cpinfo 缺字段时保留列表已知信息（分类 / 特性 / 提示 / 正文）。
+          if (known) {
+            if (!item.category) item.category = known.category;
+            if (!item.feature) item.feature = known.feature;
+            if (!item.tip) item.tip = known.tip;
+            if (!item.ingredients.length) item.ingredients = known.ingredients;
+            if (!item.steps.length) item.steps = known.steps;
+          }
           tianKnown[item.id] = item;
           return item;
         });
@@ -610,9 +623,12 @@ window.MealSource = (function () {
   }
 
   function preload(id) {
-    // 中餐条目只在已有全字段缓存或中餐源可用时预取，避免悬停白耗额度。
-    if (TIAN_ID_RE.test(String(id || '')) && !tianKnown[id] && !tianActive()) {
-      return Promise.resolve(null);
+    const key = String(id || '');
+    if (TIAN_ID_RE.test(key)) {
+      // 中餐详情按条计费（cpinfo）：悬停 / 批量预取只复用已补全的缓存，
+      // 不主动请求，额度只花在真正点开的菜上。
+      const known = tianKnown[key];
+      return Promise.resolve(known && known.full ? known : null);
     }
     return detail(id).catch(function () { return null; });
   }

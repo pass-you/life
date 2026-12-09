@@ -3891,6 +3891,609 @@ body.modal-open {
   }
 }
 
+/* ---- 计划图谱（二级页，对齐 MiCo 知识图谱深色主题） ---- */
+
+.plan-head-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* MiCo 深色档实测：页面 #292929、画布 #333333、主文字 #E7E7E7、搜索蓝 #2660FF。 */
+.plan-graph-modal {
+  --pg-page: #292929;
+  --pg-canvas: #333333;
+  --pg-text: #e7e7e7;
+  --pg-muted: #9aa0a6;
+  --pg-line: rgba(255, 255, 255, 0.09);
+  --pg-hover: rgba(255, 255, 255, 0.06);
+  --pg-accent: #2660ff;
+}
+
+.plan-graph-sheet {
+  gap: 0;
+  background: var(--pg-page);
+  color: var(--pg-text);
+}
+
+.plan-graph-sheet .eyebrow {
+  color: var(--pg-muted);
+}
+
+.plan-graph-sheet .expense-head h2 {
+  color: var(--pg-text);
+}
+
+.plan-graph-sheet .expense-close {
+  border-color: var(--pg-line);
+  background: var(--pg-page);
+  color: var(--pg-muted);
+}
+
+.plan-graph-sheet .expense-close:hover {
+  border-color: var(--pg-line);
+  background: var(--pg-hover);
+  color: var(--pg-text);
+}
+
+.plan-graph-toolbar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.plan-graph-iconbtn {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--pg-line);
+  border-radius: 8px;
+  background: var(--pg-page);
+  color: var(--pg-muted);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.plan-graph-iconbtn svg {
+  width: 17px;
+  height: 17px;
+}
+
+.plan-graph-iconbtn:hover,
+.plan-graph-iconbtn[aria-expanded="true"] {
+  border-color: var(--pg-line);
+  color: var(--pg-text);
+  background: var(--pg-hover);
+}
+
+.plan-graph-search {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 4px 0 12px;
+  border: 1px solid var(--pg-line);
+  border-radius: 8px;
+  background: var(--pg-page);
+}
+
+.plan-graph-search:focus-within {
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.plan-graph-search > svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--pg-muted);
+}
+
+.plan-graph-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--pg-text);
+  font-size: 13px;
+}
+
+.plan-graph-search input::placeholder {
+  color: var(--pg-muted);
+}
+
+.plan-graph-search input::-webkit-search-cancel-button {
+  cursor: pointer;
+}
+
+.plan-graph-searchbtn {
+  flex: none;
+  height: 28px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 6px;
+  background: var(--pg-accent);
+  color: #fff;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: filter 0.15s ease;
+}
+
+.plan-graph-searchbtn:hover {
+  filter: brightness(1.12);
+}
+
+.plan-graph-results {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 30;
+  max-height: 280px;
+  overflow: auto;
+  padding: 5px;
+  border: 1px solid var(--pg-line);
+  border-radius: 10px;
+  background: var(--pg-page);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+.plan-graph-results-empty {
+  margin: 8px 10px;
+  color: var(--pg-muted);
+  font-size: 12.5px;
+}
+
+.plan-graph-result,
+.plan-graph-related-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--pg-text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.plan-graph-result:hover,
+.plan-graph-related-item:hover {
+  background: var(--pg-hover);
+}
+
+.plan-graph-result i,
+.plan-graph-related-item i {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.plan-graph-result span,
+.plan-graph-related-item span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-graph-result em,
+.plan-graph-related-item em {
+  flex: none;
+  font-style: normal;
+  font-size: 11px;
+  color: var(--pg-muted);
+}
+
+.plan-graph-filter {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  width: 230px;
+  padding: 10px 12px;
+  border: 1px solid var(--pg-line);
+  border-radius: 10px;
+  background: var(--pg-page);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+.plan-graph-filter-title {
+  margin: 4px 0 6px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--pg-muted);
+}
+
+.plan-graph-filter-times {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.plan-graph-timebtn {
+  flex: 1;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--pg-line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pg-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.plan-graph-timebtn.is-on {
+  border-color: var(--pg-accent);
+  background: rgba(38, 96, 255, 0.18);
+  color: var(--pg-text);
+}
+
+.plan-graph-filter-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 2px;
+  font-size: 13px;
+  color: var(--pg-text);
+  cursor: pointer;
+}
+
+.plan-graph-filter-item input {
+  accent-color: var(--pg-accent);
+}
+
+.plan-graph-filter-item i {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.plan-graph-filter-item span {
+  flex: 1;
+}
+
+.plan-graph-filter-item em {
+  font-style: normal;
+  font-size: 11.5px;
+  color: var(--pg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.plan-graph-stats {
+  margin: 12px 2px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--pg-text);
+}
+
+.plan-graph-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--pg-canvas);
+}
+
+.plan-graph-stage canvas {
+  display: block;
+  touch-action: none;
+}
+
+.plan-graph-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 24px;
+  color: var(--pg-muted);
+  font-size: 13.5px;
+  text-align: center;
+}
+
+/* MiCo 液态玻璃悬停卡：半透底 + backdrop blur，极淡同调描边 + inset 高光。 */
+.plan-graph-tip {
+  position: absolute;
+  z-index: 20;
+  max-width: 240px;
+  padding: 8px 10px;
+  border: 1px solid var(--pg-line);
+  border-radius: 10px;
+  background: rgba(41, 41, 41, 0.72);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  color: var(--pg-text);
+  pointer-events: none;
+}
+
+@supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  .plan-graph-tip {
+    background: rgba(41, 41, 41, 0.32);
+    -webkit-backdrop-filter: blur(22px) saturate(190%) brightness(1.08);
+    backdrop-filter: blur(22px) saturate(190%) brightness(1.08);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  }
+}
+
+.plan-graph-tip-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--pg-text);
+}
+
+.plan-graph-tip-meta {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--pg-muted);
+}
+
+/* MiCo 详情面板：右侧 300px、圆角 12、贴顶。 */
+.plan-graph-detail {
+  position: absolute;
+  top: 0;
+  right: 12px;
+  z-index: 25;
+  width: min(300px, calc(100% - 24px));
+  max-height: 100%;
+  overflow: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--pg-line);
+  border-radius: 12px;
+  background: var(--pg-page);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+  color: var(--pg-text);
+}
+
+.plan-graph-detail-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.plan-graph-detail-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 22px;
+  color: var(--pg-text);
+  overflow-wrap: break-word;
+}
+
+.plan-graph-detail-kind {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--pg-text);
+}
+
+.plan-graph-detail-close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pg-text);
+  cursor: pointer;
+}
+
+.plan-graph-detail-close svg {
+  width: 14px;
+  height: 14px;
+}
+
+.plan-graph-detail-close:hover {
+  background: var(--pg-hover);
+}
+
+.plan-graph-detail-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--pg-muted);
+}
+
+.plan-graph-detail-status i {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.plan-graph-detail-bar {
+  height: 5px;
+  margin-top: 8px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.plan-graph-detail-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--pg-accent);
+}
+
+.plan-graph-detail-meta {
+  margin: 7px 0 0;
+  font-size: 11.5px;
+  color: var(--pg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.plan-graph-detail-body {
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--pg-text);
+}
+
+.plan-graph-detail-body img {
+  max-width: 100%;
+}
+
+.plan-graph-detail-empty {
+  margin: 0;
+  color: var(--pg-muted);
+  font-size: 12.5px;
+}
+
+.plan-graph-detail-related {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--pg-line);
+}
+
+.plan-graph-detail-related > p {
+  margin: 0 0 4px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--pg-muted);
+}
+
+/* MiCo 缩放控件：右下 40px 高、圆角 6、24px 方按钮、44px 百分比文本。 */
+.plan-graph-zoom {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  height: 40px;
+  padding: 0 4px;
+  border: 1px solid var(--pg-line);
+  border-radius: 6px;
+  background: var(--pg-page);
+  box-shadow: 0 2px 8px 2px rgba(0, 0, 0, 0.2);
+}
+
+.plan-graph-zoombtn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pg-muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.plan-graph-zoombtn svg {
+  width: 16px;
+  height: 16px;
+}
+
+.plan-graph-zoombtn:hover:not(:disabled) {
+  background: var(--pg-hover);
+  color: var(--pg-text);
+}
+
+.plan-graph-zoombtn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.plan-graph-zoombtn[aria-pressed="true"] {
+  background: rgba(38, 96, 255, 0.18);
+  color: var(--pg-text);
+}
+
+.plan-graph-zoom-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 4px;
+  background: var(--pg-line);
+}
+
+.plan-graph-zoomval {
+  min-width: 44px;
+  text-align: center;
+  color: var(--pg-text);
+  font-size: 14px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 720px) {
+  .plan-graph-toolbar {
+    gap: 7px;
+    margin-top: 10px;
+  }
+
+  .plan-graph-iconbtn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .plan-graph-search {
+    height: 32px;
+    padding-left: 9px;
+  }
+
+  .plan-graph-searchbtn {
+    height: 26px;
+    padding: 0 10px;
+  }
+
+  .plan-graph-stats {
+    margin: 9px 2px 8px;
+    font-size: 12px;
+  }
+
+  .plan-graph-detail {
+    right: 8px;
+    width: min(300px, calc(100% - 16px));
+    padding: 12px 13px;
+  }
+
+  .plan-graph-zoom {
+    right: 8px;
+    bottom: 8px;
+    height: 36px;
+  }
+
+  .plan-graph-filter {
+    width: 210px;
+  }
+}
+
 /* ---- 主题色日期时间选择器 ---- */
 
 .plan-dtp-overlay {

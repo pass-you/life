@@ -17,14 +17,22 @@
 
   const ID_RE = /^(US|TW|JP|HK):\d{1,12}$/i;
 
+  // NFKD 归一化是导入热路径（去重 O(n²) 次调用同一批字符串），按原串缓存结果。
+  const textKeyCache = new Map();
   function textKey(value) {
-    return String(value || '')
+    const raw = String(value || '');
+    const hit = textKeyCache.get(raw);
+    if (hit !== undefined) return hit;
+    const key = raw
       .normalize('NFKD')
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase()
       .replace(/[^\p{L}\p{N}]+/gu, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+    if (textKeyCache.size >= 50000) textKeyCache.clear();
+    textKeyCache.set(raw, key);
+    return key;
   }
 
   function trackIdOf(item) {

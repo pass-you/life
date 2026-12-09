@@ -1077,14 +1077,6 @@
       (on ? '✓' : '＋') + ' ' + label + '</button>';
   }
 
-  function hasLibraryContent() {
-    const counts = libraryCounts();
-    const music = musicCounts();
-    const meals = mealCounts();
-    return counts.wish > 0 || counts.watched > 0 || music.wish > 0 || music.listened > 0 ||
-      meals.wish > 0 || meals.cooked > 0;
-  }
-
   // 旧版豆瓣片源存下来的海报（doubanio）现在会被对方站点按外链 403，
   // 豆瓣 id 新的两套片源也都用不了，需要按片名回查一次替换掉。
   const LEGACY_POSTER = /(^|\/\/)[^/]*douban(?:io)?\.com\//i;
@@ -1767,7 +1759,7 @@
     const music = musicCounts();
     const meals = mealCounts();
     return stats.entries + counts.wish + counts.watched + music.wish + music.listened +
-      meals.wish + meals.cooked + localMusicList().length +
+      meals.wish + meals.cooked + myRecipeList().length + localMusicList().length +
       (state.plans ? state.plans.length : 0) + (state.passthrough ? state.passthrough.length : 0);
   }
 
@@ -3075,10 +3067,8 @@
       if (text.trim()) {
         parsed = parseMarkdown(text);
       } else {
-        const current = countData();
-        needsSync = current.years > 0 || current.days > 0 || hasLibraryContent() ||
-          !!(state.plans && state.plans.length) ||
-          !!(state.passthrough && state.passthrough.length);
+        // 与数据安全闸同源：我的食谱 / 本地音乐 / 计划都算记录，绝不因口径漏算被覆盖。
+        needsSync = hasLocalContent();
       }
     }
 
@@ -7450,7 +7440,9 @@
       '<div class="expense-sheet plan-sheet">' +
       '<div class="expense-head"><div><p class="eyebrow">计划</p>' +
       '<h2 id="plan-title">我的计划</h2></div>' +
-      '<button type="button" class="expense-close" aria-label="关闭计划">×</button></div>' +
+      '<div class="plan-head-tools">' +
+      '<button type="button" class="btn btn-sm" id="plan-graph-open">图谱</button>' +
+      '<button type="button" class="expense-close" aria-label="关闭计划">×</button></div></div>' +
       '<div class="plan-body" id="plan-body"></div>' +
       '<div class="plan-foot" id="plan-foot">' +
       '<button type="button" class="btn btn-primary" id="plan-add">＋ 新建计划</button>' +
@@ -7518,6 +7510,7 @@
     async function renderList() {
       releaseEdit();
       foot.hidden = false;
+      graphBtn.hidden = false;
       const seq = ++renderSeq;
       if (!state.plans.length) {
         body.innerHTML = '<p class="plan-empty">还没有计划。定一个总目标，再拆成几个阶段，' +
@@ -7593,6 +7586,7 @@
       renderSeq += 1;
       editing = true;
       foot.hidden = true;
+      graphBtn.hidden = true;
       const isNew = !path;
       const node = isNew
         ? { text: '', start: planRoundMinute(Date.now()), end: null, progress: 0, children: [] }
@@ -7793,6 +7787,37 @@
       openEditor(null, null);
     });
 
+    // 计划图谱二级页：按需注入 plan-graph.js（首次点击才加载，不随启动解析），
+    // 与 world-map 的数据懒加载同一套语义；列表层叠在其下，Esc / 返回键逐层退出。
+    let graphLoading = false;
+    const graphBtn = overlay.querySelector('#plan-graph-open');
+    function openPlanGraph() {
+      releaseEdit();
+      if (window.PlanGraph) {
+        window.PlanGraph.open({ plans: state.plans, renderMarkdown: renderMarkdown });
+        return;
+      }
+      if (graphLoading) return;
+      graphLoading = true;
+      graphBtn.disabled = true;
+      const s = document.createElement('script');
+      s.src = 'assets/plan-graph.js';
+      s.onload = function () {
+        graphLoading = false;
+        graphBtn.disabled = false;
+        if (overlay.isConnected && window.PlanGraph) {
+          window.PlanGraph.open({ plans: state.plans, renderMarkdown: renderMarkdown });
+        }
+      };
+      s.onerror = function () {
+        graphLoading = false;
+        graphBtn.disabled = false;
+        s.remove();
+      };
+      document.head.appendChild(s);
+    }
+    graphBtn.addEventListener('click', openPlanGraph);
+
     // 秒级倒计时：只改文本与状态类，不重建 DOM，编辑视图时跳过。
     const tick = setInterval(function () {
       if (editing || !overlay.isConnected) return;
@@ -7809,6 +7834,9 @@
       if (!overlay.isConnected) return;
       const dtp = document.querySelector('.plan-dtp-overlay');
       if (dtp) dtp.remove();
+      const graphModal = document.querySelector('.plan-graph-modal');
+      if (graphModal && graphModal.__planGraphClose) graphModal.__planGraphClose();
+      else if (graphModal) graphModal.remove();
       releaseEdit();
       clearInterval(tick);
       overlay.remove();
@@ -7823,6 +7851,7 @@
       if (event.key !== 'Escape') return;
       if (document.querySelector('.img-lightbox')) return;
       if (document.querySelector('.plan-dtp-overlay')) return;
+      if (document.querySelector('.plan-graph-modal')) return;
       close();
     }
     overlay.querySelector('.expense-close').addEventListener('click', close);
@@ -13074,7 +13103,6 @@
     overlay.innerHTML =
       '<div class="expense-sheet movie-sheet">' +
       '<div class="movie-head"><div class="movie-head-title">' +
-      '<p class="eyebrow">食谱 · 二级页</p>' +
       '<h2 id="my-meal-title">我的食谱' +
       '<span class="movie-count" data-my-meal-count>0 道</span></h2>' +
       '<p class="sub">自己创建的食谱 · 内容随日历 MD 保存，照片存进附件文件夹</p>' +
@@ -13790,7 +13818,10 @@
 
     function endOther() {
       if (otherLines) {
-        passthrough.push({ heading: otherHeading, lines: otherLines });
+        // 末尾空行剥掉：导出时统一补一个空行，否则每轮「导出→导入」都会多一行。
+        let end = otherLines.length;
+        while (end > 0 && !otherLines[end - 1].trim()) end -= 1;
+        passthrough.push({ heading: otherHeading, lines: otherLines.slice(0, end) });
         otherLines = null;
         otherHeading = '';
       }
@@ -14717,6 +14748,12 @@
         if (tianOpenEl) tianOpenEl.click();
         else tianPanelEl.hidden = true;
         return true;
+      }
+      // 计划图谱二级页：图谱在最上层时先退图谱，再退计划页。
+      if (modal.classList.contains('plan-graph-modal')) {
+        if (modal.__planGraphBack) { modal.__planGraphBack(); return true; }
+        const graphClose = modal.querySelector('.expense-close');
+        if (graphClose) { graphClose.click(); return true; }
       }
       const close = modal.querySelector('.expense-close');
       if (close) { close.click(); return true; }
