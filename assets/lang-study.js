@@ -295,6 +295,7 @@ window.LangStudy = (function () {
     if (!overlay) return;
     stopAllAudio();
     listen = null;
+    swipe = null;
     document.removeEventListener('keydown', onKey);
     window.removeEventListener('hashchange', close);
     overlay.remove();
@@ -309,6 +310,7 @@ window.LangStudy = (function () {
     stopAllAudio();
     listen = null;
     session = null;
+    swipe = null;
     renderHome();
   }
 
@@ -329,6 +331,8 @@ window.LangStudy = (function () {
     if (view !== 'study' || !session) return;
     if (session.phase === 'detail') {
       if (ev.key === ' ' || ev.key === 'Enter') { ev.preventDefault(); detailContinue(); }
+      else if (ev.key === 'ArrowLeft' && swipe && swipe.idx > 0) { ev.preventDefault(); setPane(swipe.idx - 1, true); }
+      else if (ev.key === 'ArrowRight' && swipe && swipe.idx < swipe.count - 1) { ev.preventDefault(); setPane(swipe.idx + 1, true); }
     } else if (session.phase === 'quiz') {
       var n = Number(ev.key);
       if (n >= 1 && n <= 4) { ev.preventDefault(); pickOption(n - 1); }
@@ -427,6 +431,7 @@ window.LangStudy = (function () {
       '雅思词卡含柯林斯双解、影视/广播原声例句、词根词缀与助记。' +
       '词库：ECDICT（MIT）· OpenJLPT（CC BY-SA 4.0，含 JMdict / KANJIDIC2 / Tatoeba）· 柯林斯释义引自有道词典 · 词根拆解 cigen（MIT）。' +
       'N2 中文释义与例句译文为机器翻译，仅供学习参考。记忆算法：SM-2 间隔重复。</p>';
+    body().dataset.view = 'home';
     body().innerHTML = html;
 
     body().querySelectorAll('[data-accent]').forEach(function (btn) {
@@ -666,8 +671,8 @@ window.LangStudy = (function () {
     var html =
       '<div class="lang-session">' + sessionTop() + progressHtml() +
       '  <div class="lang-card lang-quiz" data-lang-card>' +
-      wordFrontHtml(book, item) +
       '    <p class="lang-front-hint">' + hint + '</p>' +
+      wordFrontHtml(book, item) +
       '    <div class="lang-options" role="group" aria-label="释义选项">';
     session.quiz.options.forEach(function (opt, i) {
       html += '<button type="button" class="lang-option" data-opt="' + i + '"><i>' + (i + 1) + '</i><span>' + esc(opt.text) + '</span></button>';
@@ -676,6 +681,7 @@ window.LangStudy = (function () {
       (session.kind === 'review' ? '    <button type="button" class="lang-unknown" data-unknown>不认识</button>' : '') +
       '  </div>' +
       '</div>';
+    body().dataset.view = 'quiz';
     body().innerHTML = html;
     wireBack();
     wireAudio(body());
@@ -731,12 +737,13 @@ window.LangStudy = (function () {
     var html =
       '<div class="lang-session">' + sessionTop() + progressHtml() +
       '  <div class="lang-card lang-quiz" data-lang-card>' +
-      wordFrontHtml(book, item) +
       '    <p class="lang-front-hint">先想词义，<b data-recall-left>3</b> 秒后显示释义</p>' +
+      wordFrontHtml(book, item) +
       '    <button type="button" class="lang-recall-skip" data-recall-skip>想好了？点按立即显示<span class="lang-key-hint">空格</span></button>' +
       '    <div class="lang-recall-answer" data-recall-answer hidden></div>' +
       '  </div>' +
       '</div>';
+    body().dataset.view = 'quiz';
     body().innerHTML = html;
     wireBack();
     wireAudio(body());
@@ -902,6 +909,11 @@ window.LangStudy = (function () {
 
   /* ---------------- 单词详情卡（每次作答后 / 答错回看） ---------------- */
 
+  // 详情卡：词头固定，内容按分类拆成卡片，左右滑动 / 点 tab / ←→ 键切换。
+  // 雅思：释义 · 柯林斯 · 原声 · 词根 · 助记 · 同根词源（有数据才出 tab）；
+  // N2 词汇 / 语法：释义 · 例句（· 备注）；N2 汉字单卡不出 tab。
+  var swipe = null; // { idx, count, track, viewport, startX, startY, dx, dragging, decided }
+
   function showDetail(mode, entry) {
     pauseCardVideos();
     clearRecallTimer();
@@ -923,21 +935,135 @@ window.LangStudy = (function () {
       hint = '没记住 · 再看一遍，稍后重新测试';
       warn = true;
     }
+    var secs = detailSections(book, item);
     var html =
-      '<div class="lang-session">' + sessionTop() + progressHtml() +
-      '  <div class="lang-card" data-lang-card>' +
-      '    <p class="lang-detail-hint' + (warn ? ' is-warn' : '') + '">' + hint + '</p>' +
-      wordFrontHtml(book, item) +
-      '    <div class="lang-card-answer">' + cardAnswer(book, item) + '</div>' +
-      '    <button type="button" class="btn lang-reveal" data-detail-go>下一个<span class="lang-key-hint">空格</span></button>' +
+      '<div class="lang-session lang-detail">' + sessionTop() + progressHtml() +
+      '  <p class="lang-detail-hint' + (warn ? ' is-warn' : '') + '">' + hint + '</p>' +
+      '  <div class="lang-card lang-detail-card" data-lang-card>' +
+      '    <div class="lang-detail-head">' + detailHeadHtml(book, item) + '</div>';
+    if (secs.length > 1) {
+      html += '    <div class="lang-tabs" role="tablist" aria-label="词卡内容分类">';
+      secs.forEach(function (sec, i) {
+        html += '<button type="button" class="lang-tab' + (i === 0 ? ' is-on' : '') + '" role="tab" aria-selected="' + (i === 0) +
+          '" data-tab="' + i + '">' + esc(sec.label) + '</button>';
+      });
+      html += '    </div>';
+    }
+    html += '    <div class="lang-swipe" data-swipe>' +
+      '      <div class="lang-swipe-track" data-swipe-track>';
+    secs.forEach(function (sec, i) {
+      html += '<section class="lang-pane" role="tabpanel" data-pane="' + i + '"' + (i === 0 ? '' : ' aria-hidden="true"') + '>' +
+        '<div class="lang-pane-inner">' + sec.html + '</div></section>';
+    });
+    html += '      </div>' +
+      '    </div>' +
       '  </div>' +
+      '  <button type="button" class="btn lang-reveal" data-detail-go>下一个<span class="lang-key-hint">空格</span></button>' +
       '</div>';
+    body().dataset.view = 'detail';
     body().innerHTML = html;
     wireBack();
     wireAudio(body());
     body().querySelector('[data-detail-go]').addEventListener('click', detailContinue);
+    initSwipe(secs.length);
     enterAnim();
     if (prefs.auto) speak(wordOf(book, item), book.lang, prefs.accent);
+  }
+
+  // 词头：大字 + 音标 / 读音 + 发音按钮（雅思给美英双音）。
+  function detailHeadHtml(book, item) {
+    var word = wordOf(book, item);
+    var sub = '';
+    var speakers = '';
+    if (book.id === 'ielts') {
+      sub = item.p ? '<span class="lang-phonetic">/' + esc(item.p) + '/</span>' : '';
+      speakers = speakerBtn(word, 'en', 'us', '美') + speakerBtn(word, 'en', 'uk', '英');
+    } else if (book.id === 'n2v') {
+      sub = '<span class="lang-reading">' + esc(item.r) + '</span>';
+      speakers = speakerBtn(word, 'ja');
+    } else if (book.id === 'n2k') {
+      sub = '<span class="lang-reading">' + item.strokes + ' 画</span>';
+      speakers = speakerBtn(word, 'ja');
+    } else {
+      sub = '<span class="lang-reading">' + esc(item.reading) + '</span>';
+      speakers = speakerBtn(word, 'ja');
+    }
+    return '<div class="lang-word' + (book.lang === 'ja' ? ' lang-ja' : '') + (book.id === 'n2k' ? ' lang-kanji' : '') +
+      (book.id === 'n2g' ? ' lang-pattern' : '') + '">' + esc(word) + '</div>' +
+      '<div class="lang-detail-sub">' + sub + speakers + '</div>';
+  }
+
+  function initSwipe(count) {
+    var viewport = body().querySelector('[data-swipe]');
+    var track = body().querySelector('[data-swipe-track]');
+    swipe = { idx: 0, count: count, track: track, viewport: viewport, startX: 0, startY: 0, dx: 0, dragging: false, decided: false };
+    body().querySelectorAll('[data-tab]').forEach(function (btn) {
+      btn.addEventListener('click', function () { setPane(Number(btn.dataset.tab), true); });
+    });
+    if (count <= 1) return;
+    // 水平拖动跟手，松手过阈值翻页；touch-action: pan-y 把纵向滚动留给浏览器。
+    viewport.addEventListener('pointerdown', function (ev) {
+      if (!swipe || ev.button > 0) return;
+      swipe.startX = ev.clientX;
+      swipe.startY = ev.clientY;
+      swipe.dx = 0;
+      swipe.dragging = true;
+      swipe.decided = false;
+    });
+    viewport.addEventListener('pointermove', function (ev) {
+      if (!swipe || !swipe.dragging) return;
+      var dx = ev.clientX - swipe.startX;
+      var dy = ev.clientY - swipe.startY;
+      if (!swipe.decided) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        if (Math.abs(dy) > Math.abs(dx)) { swipe.dragging = false; return; }
+        swipe.decided = true;
+        try { viewport.setPointerCapture(ev.pointerId); } catch (err) { /* ignore */ }
+        swipe.track.style.transition = 'none';
+      }
+      swipe.dx = dx;
+      // 边界阻尼：第一页往右 / 最后一页往左拖时阻力减半。
+      var atEdge = (swipe.idx === 0 && dx > 0) || (swipe.idx === swipe.count - 1 && dx < 0);
+      var shift = atEdge ? dx / 2 : dx;
+      swipe.track.style.transform = 'translateX(calc(' + (-swipe.idx * 100) + '% + ' + shift + 'px))';
+    });
+    function release(ev) {
+      if (!swipe || !swipe.dragging) return;
+      swipe.dragging = false;
+      if (!swipe.decided) return;
+      var width = viewport.clientWidth || 300;
+      var target = swipe.idx;
+      if (swipe.dx < -Math.max(40, width * 0.18)) target += 1;
+      else if (swipe.dx > Math.max(40, width * 0.18)) target -= 1;
+      setPane(target, true);
+    }
+    viewport.addEventListener('pointerup', release);
+    viewport.addEventListener('pointercancel', function () {
+      if (!swipe) return;
+      swipe.dragging = false;
+      if (swipe.decided) setPane(swipe.idx, true);
+    });
+  }
+
+  function setPane(idx, animate) {
+    if (!swipe) return;
+    idx = Math.max(0, Math.min(swipe.count - 1, idx));
+    var changed = idx !== swipe.idx;
+    swipe.idx = idx;
+    swipe.dx = 0;
+    swipe.track.style.transition = animate ? 'transform 0.25s ease' : 'none';
+    swipe.track.style.transform = 'translateX(' + (-idx * 100) + '%)';
+    body().querySelectorAll('[data-tab]').forEach(function (btn, i) {
+      btn.classList.toggle('is-on', i === idx);
+      btn.setAttribute('aria-selected', String(i === idx));
+      if (i === idx && changed) btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+    body().querySelectorAll('[data-pane]').forEach(function (pane, i) {
+      if (i === idx) { pane.removeAttribute('aria-hidden'); return; }
+      pane.setAttribute('aria-hidden', 'true');
+      // 离开的卡片停掉视频，声音不跟着翻页残留。
+      pane.querySelectorAll('video').forEach(function (v) { try { v.pause(); } catch (err) { /* ignore */ } });
+    });
   }
 
   function detailContinue() {
@@ -988,6 +1114,7 @@ window.LangStudy = (function () {
       '    </div>' +
       '  </div>' +
       '</div>';
+    body().dataset.view = 'spell';
     body().innerHTML = html;
     wireBack();
     wireAudio(body());
@@ -1095,6 +1222,7 @@ window.LangStudy = (function () {
       }
       rows += '<li><b>' + esc(word) + '</b><span class="lang-group-meaning">' + esc(meaningOf(book, entry.item)) + '</span>' + right + '</li>';
     });
+    body().dataset.view = 'done';
     body().innerHTML =
       '<div class="lang-session">' + sessionTop() + progressHtml() +
       '  <div class="lang-done lang-group-done">' +
@@ -1130,6 +1258,7 @@ window.LangStudy = (function () {
     view = 'done';
     var s = session;
     var streak = streakDays(getData().days || {});
+    body().dataset.view = 'done';
     body().innerHTML =
       '<div class="lang-done">' +
       '  <div class="lang-done-mark">✓</div>' +
@@ -1205,148 +1334,130 @@ window.LangStudy = (function () {
       '</li>';
   }
 
-  function cardAnswer(book, item) {
-    var html = '';
-    if (book.id === 'ielts') {
-      html += '<div class="lang-answer-head">' +
-        (item.p ? '<span class="lang-phonetic">/' + esc(item.p) + '/</span>' : '') +
-        speakerBtn(item.w, 'en', 'us', '美') + speakerBtn(item.w, 'en', 'uk', '英') +
-        '</div>';
-      html += '<ul class="lang-meanings">';
-      (item.t || []).forEach(function (line) { html += '<li>' + esc(line) + '</li>'; });
-      html += '</ul>';
-      if (item.forms) html += '<p class="lang-forms">' + esc(item.forms) + '</p>';
-      if (item.ex && item.ex.length) {
-        html += '<ul class="lang-exs">';
-        item.ex.forEach(function (ex) { html += exampleHtml(book, ex); });
-        html += '</ul>';
-      }
-      html += enrichHtml(item.w);
-    } else if (book.id === 'n2v') {
-      html += '<div class="lang-answer-head">' +
-        '<span class="lang-reading">' + esc(item.r) + '</span>' +
-        speakerBtn(item.w, 'ja') +
-        '</div>';
-      if (item.alt && item.alt.length) html += '<p class="lang-alt">另写法：' + esc(item.alt.join('、')) + '</p>';
-      html += '<p class="lang-zh-meaning">' + esc(item.zh || (item.en || []).join('；')) + '</p>';
-      if (item.en && item.en.length) html += '<p class="lang-en-meaning">' + esc(item.en.join('; ')) + '</p>';
-      if (item.ex && item.ex.length) {
-        html += '<ul class="lang-exs">';
-        item.ex.forEach(function (ex) { html += exampleHtml(book, ex); });
-        html += '</ul>';
-      }
-    } else if (book.id === 'n2k') {
-      html += '<div class="lang-answer-head">' + speakerBtn(item.ch, 'ja') +
-        '<span class="lang-reading">' + item.strokes + ' 画</span></div>';
-      if (item.on && item.on.length) html += '<p class="lang-yomi"><b>音读</b>' + esc(item.on.join('・')) + '</p>';
-      if (item.kun && item.kun.length) html += '<p class="lang-yomi"><b>训读</b>' + esc(item.kun.join('・')) + '</p>';
-      html += '<p class="lang-zh-meaning">' + esc(item.zh || (item.en || []).join('；')) + '</p>';
-      if (item.words && item.words.length) html += '<p class="lang-alt">例词：' + esc(item.words.join('、')) + '</p>';
-    } else {
-      html += '<div class="lang-answer-head">' +
-        '<span class="lang-reading">' + esc(item.reading) + '</span>' +
-        speakerBtn(String(item.pattern).replace(/[〜～]/g, ''), 'ja') + '</div>';
-      html += '<p class="lang-zh-meaning">' + esc(item.zh || item.en) + '</p>';
-      if (item.formation) html += '<p class="lang-formation"><b>接续</b>' + esc(item.formation) + '</p>';
-      if (item.ex && item.ex.length) {
-        html += '<ul class="lang-exs">';
-        item.ex.forEach(function (ex) { html += exampleHtml(book, ex); });
-        html += '</ul>';
-      }
-      if (item.notesZh || item.notes) {
-        html += '<p class="lang-notes">' + esc(item.notesZh || item.notes) + '</p>';
-      }
-    }
-    return html;
+  /* ---------------- 词卡内容：按分类拆卡 ---------------- */
+
+  function exListHtml(book, exs) {
+    var html = '<ul class="lang-exs">';
+    exs.forEach(function (ex) { html += exampleHtml(book, ex); });
+    return html + '</ul>';
   }
 
-  /* ---------------- 增强内容：柯林斯 / 原声 / 词根词缀 / 助记 ---------------- */
-
-  function enrichHtml(word) {
-    var data = root.LangEnrich;
-    var row = data && data.words && data.words[word];
-    if (!row) return '';
-    var html = '';
-    if (row.col) {
-      var stars = row.col.star
-        ? '<span class="lang-col-star" title="柯林斯词频 ' + row.col.star + ' 星">' + new Array(row.col.star + 1).join('★') + '</span>'
-        : '';
-      html += '<section class="lang-sec"><h4>柯林斯双解' + stars +
-        (row.col.exam ? '<i class="lang-col-exam">' + esc(row.col.exam) + '</i>' : '') + '</h4>';
-      row.col.senses.forEach(function (s) {
-        html += '<div class="lang-col-sense">' +
-          (s.pos ? '<span class="lang-col-pos">' + esc(s.pos) + '</span>' : '') +
-          (s.zh ? '<b>' + esc(s.zh) + '</b>' : '') +
-          (s.en ? '<p class="lang-col-en">' + esc(s.en) + '</p>' : '') +
-          (s.ex ? '<ul class="lang-exs">' + exampleHtml({ lang: 'en' }, s.ex) + '</ul>' : '') +
-          '</div>';
-      });
-      html += '</section>';
-    }
-    if ((row.med && row.med.length) || (row.vid && row.vid.length)) {
-      html += '<section class="lang-sec"><h4>原声例句</h4><ul class="lang-exs">';
-      (row.med || []).forEach(function (m) {
-        html += '<li class="lang-ex">' +
-          '<p class="lang-ex-line"><span class="lang-ex-text">' + esc(m.en) + '</span>' +
-          '<button type="button" class="lang-speak" data-clip="' + esc(m.au) + '" data-clip-text="' + esc(m.en) + '" aria-label="播放原声音频">' +
-          '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4Z"/>' +
-          '<path d="M16.5 8.5a5 5 0 0 1 0 7M18.8 6a8.4 8.4 0 0 1 0 12"/></svg><i>原声</i></button></p>' +
-          (m.zh ? '<p class="lang-ex-zh">' + esc(m.zh) + '</p>' : '') +
-          (m.src ? '<p class="lang-clip-src">来源：' + esc(m.src) + '</p>' : '') +
-          '</li>';
-      });
-      (row.vid || []).forEach(function (v) {
-        html += '<li class="lang-ex lang-ex-video">' +
-          '<video controls preload="none" playsinline' + (v.poster ? ' poster="' + esc(v.poster) + '"' : '') +
-          ' src="' + esc(v.url) + '"></video>' +
-          '<p class="lang-ex-text">' + esc(v.en) + '</p>' +
-          (v.src ? '<p class="lang-clip-src">片段来源：' + esc(v.src) + '</p>' : '') +
-          '</li>';
-      });
-      html += '</ul></section>';
-    }
-    if (row.rt || row.roots) {
-      html += '<section class="lang-sec"><h4>词根词缀</h4>';
-      if (row.rt) {
-        html += '<p class="lang-roots">';
-        row.rt.forEach(function (c, i) {
-          if (i) html += '<span class="lang-root-plus">+</span>';
-          html += '<span class="lang-root-chip"><b>' + esc(c.m) + '</b>' + (c.h ? '<i>' + esc(c.h) + '</i>' : '') + '</span>';
-        });
-        html += '</p>';
-        if (row.rtt) html += '<p class="lang-root-meaning">组合助记：' + esc(row.rtt) + '</p>';
+  // 返回 [{label, html}]：每类一张卡，左右滑动切换；无数据的类不出卡。
+  function detailSections(book, item) {
+    var secs = [];
+    if (book.id === 'ielts') {
+      var meaning = '<ul class="lang-meanings">';
+      (item.t || []).forEach(function (line) { meaning += '<li>' + esc(line) + '</li>'; });
+      meaning += '</ul>';
+      if (item.forms) meaning += '<p class="lang-forms">' + esc(item.forms) + '</p>';
+      if (item.ex && item.ex.length) meaning += exListHtml(book, item.ex);
+      secs.push({ label: '释义', html: meaning });
+      var row = root.LangEnrich && root.LangEnrich.words && root.LangEnrich.words[item.w];
+      if (row) {
+        if (row.col) {
+          var col = '';
+          if (row.col.star) col += '<p class="lang-col-meta"><span class="lang-col-star" title="柯林斯词频 ' + row.col.star + ' 星">' + new Array(row.col.star + 1).join('★') + '</span>' +
+            (row.col.exam ? '<i class="lang-col-exam">' + esc(row.col.exam) + '</i>' : '') + '</p>';
+          row.col.senses.forEach(function (s) {
+            col += '<div class="lang-col-sense">' +
+              (s.pos ? '<span class="lang-col-pos">' + esc(s.pos) + '</span>' : '') +
+              (s.zh ? '<b>' + esc(s.zh) + '</b>' : '') +
+              (s.en ? '<p class="lang-col-en">' + esc(s.en) + '</p>' : '') +
+              (s.ex ? exListHtml({ lang: 'en' }, [s.ex]) : '') +
+              '</div>';
+          });
+          col += '<p class="lang-clip-credit">柯林斯释义引自有道词典（柯林斯高阶英汉双解词典）</p>';
+          secs.push({ label: '柯林斯', html: col });
+        }
+        if ((row.med && row.med.length) || (row.vid && row.vid.length)) {
+          var med = '<ul class="lang-exs">';
+          (row.med || []).forEach(function (m) {
+            med += '<li class="lang-ex">' +
+              '<p class="lang-ex-line"><span class="lang-ex-text">' + esc(m.en) + '</span>' +
+              '<button type="button" class="lang-speak" data-clip="' + esc(m.au) + '" data-clip-text="' + esc(m.en) + '" aria-label="播放原声音频">' +
+              '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4Z"/>' +
+              '<path d="M16.5 8.5a5 5 0 0 1 0 7M18.8 6a8.4 8.4 0 0 1 0 12"/></svg><i>原声</i></button></p>' +
+              (m.zh ? '<p class="lang-ex-zh">' + esc(m.zh) + '</p>' : '') +
+              (m.src ? '<p class="lang-clip-src">来源：' + esc(m.src) + '</p>' : '') +
+              '</li>';
+          });
+          (row.vid || []).forEach(function (v) {
+            med += '<li class="lang-ex lang-ex-video">' +
+              '<video controls preload="none" playsinline' + (v.poster ? ' poster="' + esc(v.poster) + '"' : '') +
+              ' src="' + esc(v.url) + '"></video>' +
+              '<p class="lang-ex-text">' + esc(v.en) + '</p>' +
+              (v.src ? '<p class="lang-clip-src">片段来源：' + esc(v.src) + '</p>' : '') +
+              '</li>';
+          });
+          med += '</ul><p class="lang-clip-credit">原声来自 VOA 等公开音视频</p>';
+          secs.push({ label: '原声', html: med });
+        }
+        if (row.rt || row.roots) {
+          var rt = '';
+          if (row.rt) {
+            rt += '<p class="lang-roots">';
+            row.rt.forEach(function (c, i) {
+              if (i) rt += '<span class="lang-root-plus">+</span>';
+              rt += '<span class="lang-root-chip"><b>' + esc(c.m) + '</b>' + (c.h ? '<i>' + esc(c.h) + '</i>' : '') + '</span>';
+            });
+            rt += '</p>';
+            if (row.rtt) rt += '<p class="lang-root-meaning">组合助记：' + esc(row.rtt) + '</p>';
+          }
+          if (row.roots) {
+            row.roots.forEach(function (r) {
+              rt += '<p class="lang-root-meaning">含词根 <b>' + esc(r.r) + '</b>：' + esc(r.g) + '</p>';
+            });
+          }
+          rt += '<p class="lang-clip-credit">词根拆解：开源 cigen（MIT）</p>';
+          secs.push({ label: '词根', html: rt });
+        }
+        if (row.mn) {
+          var mn = '';
+          if (row.mn.seg && row.mn.seg.length) {
+            mn += '<p class="lang-roots">';
+            row.mn.seg.forEach(function (s, i) {
+              if (i) mn += '<span class="lang-root-plus">→</span>';
+              mn += '<span class="lang-root-chip"><b>' + esc(s.l) + '</b><i>' + esc(s.a) + '</i></span>';
+            });
+            mn += '</p>';
+          }
+          mn += '<p class="lang-mn-story">' + esc(row.mn.story) + '</p>';
+          secs.push({ label: '助记', html: mn });
+        }
+        if ((row.rel && row.rel.length) || row.et) {
+          var rel = '';
+          if (row.rel && row.rel.length) {
+            rel += '<h4 class="lang-pane-h">同根词（' + row.rel.length + '）</h4><ul class="lang-rel">';
+            row.rel.forEach(function (r) {
+              rel += '<li><b>' + esc(r.w) + '</b>' + (r.pos ? '<i>' + esc(r.pos) + '</i>' : '') + '<span>' + esc(r.t) + '</span></li>';
+            });
+            rel += '</ul>';
+          }
+          if (row.et) rel += '<h4 class="lang-pane-h">词源</h4><p class="lang-etym">' + esc(row.et) + '</p>';
+          secs.push({ label: '同根·词源', html: rel });
+        }
       }
-      if (row.roots) {
-        row.roots.forEach(function (r) {
-          html += '<p class="lang-root-meaning">含词根 <b>' + esc(r.r) + '</b>：' + esc(r.g) + '</p>';
-        });
-      }
-      html += '</section>';
+    } else if (book.id === 'n2v') {
+      var m = '<p class="lang-zh-meaning">' + esc(item.zh || (item.en || []).join('；')) + '</p>';
+      if (item.en && item.en.length) m += '<p class="lang-en-meaning">' + esc(item.en.join('; ')) + '</p>';
+      if (item.alt && item.alt.length) m += '<p class="lang-alt">另写法：' + esc(item.alt.join('、')) + '</p>';
+      secs.push({ label: '释义', html: m });
+      if (item.ex && item.ex.length) secs.push({ label: '例句', html: exListHtml(book, item.ex) });
+    } else if (book.id === 'n2k') {
+      var k = '';
+      if (item.on && item.on.length) k += '<p class="lang-yomi"><b>音读</b>' + esc(item.on.join('・')) + '</p>';
+      if (item.kun && item.kun.length) k += '<p class="lang-yomi"><b>训读</b>' + esc(item.kun.join('・')) + '</p>';
+      k += '<p class="lang-zh-meaning">' + esc(item.zh || (item.en || []).join('；')) + '</p>';
+      if (item.words && item.words.length) k += '<p class="lang-alt">例词：' + esc(item.words.join('、')) + '</p>';
+      secs.push({ label: '释义', html: k });
+    } else {
+      var g = '<p class="lang-zh-meaning">' + esc(item.zh || item.en) + '</p>';
+      if (item.formation) g += '<p class="lang-formation"><b>接续</b>' + esc(item.formation) + '</p>';
+      secs.push({ label: '释义', html: g });
+      if (item.ex && item.ex.length) secs.push({ label: '例句', html: exListHtml(book, item.ex) });
+      if (item.notesZh || item.notes) secs.push({ label: '备注', html: '<p class="lang-notes">' + esc(item.notesZh || item.notes) + '</p>' });
     }
-    if (row.mn) {
-      html += '<section class="lang-sec"><h4>助记</h4>';
-      if (row.mn.seg && row.mn.seg.length) {
-        html += '<p class="lang-roots">';
-        row.mn.seg.forEach(function (s, i) {
-          if (i) html += '<span class="lang-root-plus">→</span>';
-          html += '<span class="lang-root-chip"><b>' + esc(s.l) + '</b><i>' + esc(s.a) + '</i></span>';
-        });
-        html += '</p>';
-      }
-      html += '<p class="lang-mn-story">' + esc(row.mn.story) + '</p></section>';
-    }
-    if (row.rel && row.rel.length) {
-      html += '<details class="lang-details"><summary>同根词（' + row.rel.length + '）</summary><ul class="lang-rel">';
-      row.rel.forEach(function (r) {
-        html += '<li><b>' + esc(r.w) + '</b>' + (r.pos ? '<i>' + esc(r.pos) + '</i>' : '') + '<span>' + esc(r.t) + '</span></li>';
-      });
-      html += '</ul></details>';
-    }
-    if (row.et) {
-      html += '<details class="lang-details"><summary>词源</summary><p class="lang-etym">' + esc(row.et) + '</p></details>';
-    }
-    html += '<p class="lang-clip-credit">柯林斯释义引自有道词典（柯林斯高阶英汉双解词典）· 原声来自 VOA 等 · 词根拆解：开源 cigen（MIT）</p>';
-    return html;
+    return secs;
   }
 
   /* ---------------- 随身听 ---------------- */
@@ -1477,6 +1588,7 @@ window.LangStudy = (function () {
       '  </div>' +
       '  <p class="lang-credit">基础 / 进阶模式中文释义与例句译文由系统语音朗读；单词与例句发音来自有道公开接口，失败自动回退系统语音。空格播放/暂停，← → 切词。</p>' +
       '</div>';
+    body().dataset.view = 'listen';
     body().innerHTML = html;
     wireBack();
     body().querySelectorAll('[data-lmode]').forEach(function (btn) {

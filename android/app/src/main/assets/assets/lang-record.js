@@ -28,11 +28,20 @@
     return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
   }
 
+  const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+  // 纯算术校验（含闰年）：不构造 Date。几千张卡片逐行解析 / 每次保存规范化
+  // 都要过这里，Date 分配曾是语言进度读写最大的单项开销。
+  // y<100 拒收：与旧 Date 实现对齐（new Date(50,…) 落到 1950，旧版判非法）。
   function validDay(text) {
     if (!DATE_RE.test(text)) return false;
-    const parts = text.split('-').map(Number);
-    const d = new Date(parts[0], parts[1] - 1, parts[2]);
-    return d.getFullYear() === parts[0] && d.getMonth() === parts[1] - 1 && d.getDate() === parts[2];
+    const y = Number(text.slice(0, 4));
+    const m = Number(text.slice(5, 7));
+    const d = Number(text.slice(8, 10));
+    if (y < 100 || m < 1 || m > 12 || d < 1) return false;
+    let max = MONTH_DAYS[m - 1];
+    if (m === 2 && ((y % 4 === 0 && y % 100 !== 0) || y % 400 === 0)) max = 29;
+    return d <= max;
   }
 
   function clampDaily(value, fallback) {
@@ -52,11 +61,21 @@
   }
 
   // 卡片记录形态：{ ef, reps, iv, due }；due 为 'YYYY-MM-DD'。
+  // 已规范形态（本模块解析 / SM-2 产出的卡片）直接复用原对象：
+  // 每次保存都要全量规范化几千张卡，逐张重建对象是无谓的分配。
   function normalizeCard(raw) {
-    if (!raw || typeof raw !== 'object' || !validDay(String(raw.due || ''))) return null;
-    const reps = Math.max(0, Math.min(999, Math.round(Number(raw.reps) || 0)));
-    const iv = Math.max(0, Math.min(36500, Math.round(Number(raw.iv) || 0)));
-    return { ef: clampEf(raw.ef), reps: reps, iv: iv, due: raw.due };
+    if (!raw || typeof raw !== 'object') return null;
+    const ef = raw.ef; const reps = raw.reps; const iv = raw.iv; const due = raw.due;
+    if (typeof ef === 'number' && ef >= 1.3 && ef <= 3 && ef === Math.round(ef * 100) / 100 &&
+        Number.isInteger(reps) && reps >= 0 && reps <= 999 &&
+        Number.isInteger(iv) && iv >= 0 && iv <= 36500 &&
+        typeof due === 'string' && validDay(due)) {
+      return raw;
+    }
+    if (!validDay(String(due || ''))) return null;
+    const nreps = Math.max(0, Math.min(999, Math.round(Number(reps) || 0)));
+    const niv = Math.max(0, Math.min(36500, Math.round(Number(iv) || 0)));
+    return { ef: clampEf(ef), reps: nreps, iv: niv, due: due };
   }
 
   function normalizeData(raw) {
@@ -137,19 +156,31 @@
     let book = null;
     const seen = {};
     (lines || []).forEach(function (line) {
-      let match = /^###\s*(ielts|n2v|n2k|n2g)\s*$/.exec(line);
-      if (match) { book = match[1]; return; }
-      // 未知子标题：终止当前书目归属，后续行不得误并入上一本书。
-      if (/^#{2,3}\s/.test(line)) { book = null; return; }
-      match = /^-\s*每日新词：\s*(.+?)\s*$/.exec(line);
-      if (match) {
-        match[1].split('·').forEach(function (bit) {
-          const kv = /^\s*(ielts|n2v|n2k|n2g)\s*=\s*(\d{1,3})\s*$/.exec(bit);
-          if (kv) data.daily[kv[1]] = clampDaily(kv[2], DEFAULT_DAILY[kv[1]]);
-        });
+      // 廉价门槛：卡片行（占绝大多数）以「-」开头且不含标题/打卡标记，
+      // 不必逐行跑 4 条正则。几千张卡的导入曾在这里花掉大半时间。
+      const first = line.charCodeAt(0);
+      if (first === 35) {
+        const match = /^###\s*(ielts|n2v|n2k|n2g)\s*$/.exec(line);
+        if (match) { book = match[1]; return; }
+        // 未知子标题：终止当前书目归属，后续行不得误并入上一本书。
+        if (/^#{2,3}\s/.test(line)) { book = null; return; }
         return;
       }
-      match = /^-\s*打卡：\s*(\d{4}-\d{2}-\d{2})\s*·\s*(.+?)\s*$/.exec(line);
+      if (first !== 45) return;
+      let match = null;
+      if (line.indexOf('每日新词：') !== -1) {
+        match = /^-\s*每日新词：\s*(.+?)\s*$/.exec(line);
+        if (match) {
+          match[1].split('·').forEach(function (bit) {
+            const kv = /^\s*(ielts|n2v|n2k|n2g)\s*=\s*(\d{1,3})\s*$/.exec(bit);
+            if (kv) data.daily[kv[1]] = clampDaily(kv[2], DEFAULT_DAILY[kv[1]]);
+          });
+          return;
+        }
+      }
+      if (line.indexOf('打卡：') !== -1) {
+        match = /^-\s*打卡：\s*(\d{4}-\d{2}-\d{2})\s*·\s*(.+?)\s*$/.exec(line);
+      }
       if (match && validDay(match[1])) {
         const day = match[1];
         match[2].split('·').forEach(function (bit) {
@@ -165,7 +196,7 @@
       }
       if (!book) return;
       // 卡片行：最后四段是 EF · reps · iv · due，其余拼回 id（id 理论上不含 ' · '，防御性处理）。
-      if (line.charAt(0) !== '-') return;
+      // due 合法性由 normalizeCard 统一校验，这里不再重复 validDay。
       const bits = line.slice(1).trim().split(' · ');
       if (bits.length < 5) return;
       const due = bits[bits.length - 1];
@@ -173,7 +204,7 @@
       const reps = Number(bits[bits.length - 3]);
       const ef = Number(bits[bits.length - 4]);
       const id = bits.slice(0, bits.length - 4).join(' · ');
-      if (!id || !validDay(due) || !Number.isFinite(iv) || !Number.isFinite(reps) || !Number.isFinite(ef)) return;
+      if (!id || !Number.isFinite(iv) || !Number.isFinite(reps) || !Number.isFinite(ef)) return;
       const card = normalizeCard({ ef: ef, reps: reps, iv: iv, due: due });
       if (!card) return;
       if (!data.cards[book]) { data.cards[book] = {}; seen[book] = {}; }

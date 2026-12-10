@@ -4200,7 +4200,20 @@
     };
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
-      const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+      // 廉价门槛：围栏行必以 ` / ~ 开头，setext 横线行必以 - / = 开头
+      //（缩进按空格 / Tab 跳过）。其余 JS \s 空白（NBSP、全角空格等）开头
+      // 的行仍进围栏正则通道，判定语义与旧版 \s* 完全一致；横线正则只认
+      // [ \t] 缩进，稀有空白行必不匹配。正文行两条正则都不必跑——MB 级
+      // 文件这里曾是最大热点。
+      let c0 = 0; let ci = 0;
+      while (ci < line.length && ((c0 = line.charCodeAt(ci)) === 32 || c0 === 9)) ci += 1;
+      const maybeFence = c0 === 96 || c0 === 126 ||
+        (c0 >= 10 && c0 <= 13) || c0 === 0xa0 || c0 === 0x1680 ||
+        (c0 >= 0x2000 && c0 <= 0x200a) || c0 === 0x2028 || c0 === 0x2029 ||
+        c0 === 0x202f || c0 === 0x205f || c0 === 0x3000 || c0 === 0xfeff;
+      const maybeRule = c0 === 45 || c0 === 61;
+      if (!maybeFence && !maybeRule) { out.push(line); continue; }
+      const fenceMatch = maybeFence ? /^\s*(`{3,}|~{3,})/.exec(line) : null;
       if (fenceMatch) {
         const ch = fenceMatch[1].charAt(0);
         if (!fenceChar) fenceChar = ch;
@@ -4209,7 +4222,7 @@
         continue;
       }
       if (fenceChar) { out.push(line); continue; }
-      const u = /^([ \t]*)(-+|=+)[ \t]*$/.exec(line);
+      const u = maybeRule ? /^([ \t]*)(-+|=+)[ \t]*$/.exec(line) : null;
       const prev = out.length ? out[out.length - 1] : '';
       if (!u || !prev.trim()) { out.push(line); continue; }
       const indent = indentOf(line);

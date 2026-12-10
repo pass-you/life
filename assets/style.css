@@ -10266,6 +10266,7 @@ body.modal-open {
 @media (prefers-reduced-motion: reduce) {
   .lang-card.is-enter { animation: none; }
   .lang-progress-fill { transition: none; }
+  .lang-swipe-track { transition: none !important; }
 }
 
 .lang-card-front {
@@ -10292,23 +10293,157 @@ body.modal-open {
 }
 
 .lang-front-hint {
-  margin-top: 10px;
+  margin: 0 0 4px;
   font-size: 12px;
+  text-align: center;
   color: var(--muted);
 }
 
-.lang-card-answer {
-  margin-top: 20px;
-  padding-top: 18px;
-  border-top: 1px dashed var(--line);
+.lang-front-hint b {
+  color: var(--accent-ink);
+  font-size: 14px;
 }
 
-.lang-answer-head {
+/* 详情卡：词头固定 + 分类内容左右滑动（不背式卡片），整卡撑满视口不再无限长 */
+
+.lang-body[data-view="detail"] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.lang-detail {
+  flex: 1;
+  min-height: 0;
+  /* 父级是 column flex：margin:0 auto 会关掉 stretch，宽度退回 max-content
+     被滑动轨道（N 张卡并排）撑到 640px。显式 100% 锁回容器宽。 */
+  width: 100%;
+}
+
+.lang-detail .lang-detail-hint {
+  margin: 0;
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: var(--accent-ghost);
+  text-align: center;
+}
+
+.lang-detail .lang-detail-hint.is-warn {
+  background: rgba(194, 85, 79, 0.08);
+}
+
+.lang-detail-card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 20px 0 0;
+  overflow: hidden;
+}
+
+.lang-detail-head {
+  flex: none;
+  padding: 0 22px;
+  text-align: center;
+}
+
+.lang-detail-sub {
   display: flex;
   align-items: center;
+  justify-content: center;
   flex-wrap: wrap;
   gap: 10px;
-  margin-bottom: 10px;
+  margin-top: 8px;
+}
+
+.lang-tabs {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 0 22px 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.lang-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.lang-tab {
+  flex: none;
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.lang-tab.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.lang-swipe {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: pan-y;
+}
+
+.lang-swipe-track {
+  display: flex;
+  height: 100%;
+}
+
+.lang-pane {
+  flex: 0 0 100%;
+  min-width: 0;
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.lang-pane-inner {
+  padding: 14px 22px 20px;
+}
+
+.lang-pane-inner > .lang-exs:first-child,
+.lang-pane-inner > .lang-meanings:first-child {
+  margin-top: 0;
+}
+
+.lang-pane-h {
+  margin: 14px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-ink);
+}
+
+.lang-pane-h:first-child {
+  margin-top: 0;
+}
+
+.lang-col-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+
+.lang-detail .lang-reveal {
+  flex: none;
+  margin-top: 0;
+}
+
+.lang-quiz .lang-card-front {
+  padding: 14px 0 4px;
 }
 
 .lang-phonetic,
@@ -10475,22 +10610,6 @@ body.modal-open {
 
 /* ---- 词卡增强：柯林斯 / 原声例句 / 词根词缀 / 助记 ---- */
 
-.lang-sec {
-  margin-top: 16px;
-  padding-top: 12px;
-  border-top: 1px dashed var(--line);
-}
-
-.lang-sec h4 {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0 0 8px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--accent-ink);
-}
-
 .lang-col-star {
   color: #e8a33d;
   font-size: 12px;
@@ -10531,10 +10650,6 @@ body.modal-open {
   font-size: 13px;
   line-height: 1.7;
   color: var(--muted);
-}
-
-.lang-sec .lang-exs {
-  margin-top: 8px;
 }
 
 .lang-clip-src {
@@ -10603,17 +10718,6 @@ body.modal-open {
   background: var(--accent-ghost);
   font-size: 13px;
   line-height: 1.7;
-}
-
-.lang-details {
-  margin-top: 10px;
-}
-
-.lang-details summary {
-  cursor: pointer;
-  font-size: 13px;
-  color: var(--accent-ink);
-  user-select: none;
 }
 
 .lang-rel {
@@ -11175,6 +11279,21 @@ body.modal-open {
 
   .lang-card {
     padding: 20px 16px;
+  }
+
+  .lang-detail-card {
+    padding-top: 16px;
+  }
+
+  .lang-detail-head,
+  .lang-pane-inner {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  .lang-tabs {
+    padding-left: 16px;
+    padding-right: 16px;
   }
 
   .lang-key-hint {
