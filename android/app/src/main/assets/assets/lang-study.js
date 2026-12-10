@@ -12,6 +12,9 @@
  *   lang-ielts.js（ECDICT 雅思标签 5040 词，MIT）
  *   lang-n2-vocab.js / lang-n2-kanji.js / lang-n2-grammar.js（OpenJLPT，CC BY-SA 4.0）
  * 中文释义层由 ECDICT 原生中文 + OpenJLPT 英文释义机器翻译生成，例句中文同理。
+ * 增强内容（assets/lang-enrich.js，构建期生成、懒加载）：柯林斯双解（星级+释义+例句）、
+ * 影视/广播原声例句（VOA 等真实音频直链 + mp4 影视片段）、词根词缀拆解（cigen，MIT，
+ * 经 ECDICT 交叉校验）、谐音助记、同根词、词源。运行时零接口依赖，音视频走原始直链。
  *
  * 记忆算法：SM-2（Anki 同源），存储格式与旧版一致（lang-record.js，格式版本 21）：
  *   新词学会 → reps=1 iv=1 明天到期；复习一次答对 q=4 间隔拉长；
@@ -123,6 +126,10 @@ window.LangStudy = (function () {
     return loading[book.id];
   }
 
+  // 词卡增强数据：与词书同一套懒加载机制；加载失败不影响基本学习循环。
+  var ENRICH_BOOK = { id: 'enrich', file: 'assets/lang-enrich.js', global: 'LangEnrich' };
+  function loadEnrich() { return loadBook(ENRICH_BOOK); }
+
   function bookItems(book, data) {
     if (book.id === 'ielts') return data.words;
     if (book.id === 'n2v') return data.vocab;
@@ -227,6 +234,7 @@ window.LangStudy = (function () {
   function stopAllAudio() {
     if (audioEl) { audioEl.pause(); audioEl = null; }
     stopListenAudio();
+    if (overlay) overlay.querySelectorAll('video').forEach(function (v) { try { v.pause(); } catch (err) { /* ignore */ } });
     try { if (root.speechSynthesis) root.speechSynthesis.cancel(); } catch (err) { /* ignore */ }
   }
 
@@ -377,7 +385,8 @@ window.LangStudy = (function () {
     });
     html += '</div>' +
       '<p class="lang-credit">学习方式：看词选义 · 答错重现 · 连续答对 3 次学会 · 每组 ' + GROUP_SIZE + ' 词学完拼写自测（雅思）· 随身听三模式。' +
-      '词库：ECDICT（MIT）· OpenJLPT（CC BY-SA 4.0，含 JMdict / KANJIDIC2 / Tatoeba）。' +
+      '雅思词卡含柯林斯双解、影视/广播原声例句、词根词缀与助记。' +
+      '词库：ECDICT（MIT）· OpenJLPT（CC BY-SA 4.0，含 JMdict / KANJIDIC2 / Tatoeba）· 柯林斯释义引自有道词典 · 词根拆解 cigen（MIT）。' +
       'N2 中文释义与例句译文为机器翻译，仅供学习参考。记忆算法：SM-2 间隔重复。</p>';
     body().innerHTML = html;
 
@@ -453,7 +462,11 @@ window.LangStudy = (function () {
   function startBook(book) {
     var btn = overlay.querySelector('[data-book="' + book.id + '"] [data-start]');
     if (btn) { btn.disabled = true; btn.textContent = '加载词书…'; }
-    loadBook(book).then(function (data) {
+    Promise.all([
+      loadBook(book),
+      book.id === 'ielts' ? loadEnrich().catch(function () { return null; }) : Promise.resolve(null)
+    ]).then(function (loaded) {
+      var data = loaded[0];
       if (!overlay) return;
       var items = bookItems(book, data);
       var prog = getData();
@@ -564,6 +577,7 @@ window.LangStudy = (function () {
   }
 
   function showQuiz(kind, entry) {
+    pauseCardVideos();
     var book = session.book;
     var item = entry.item;
     session.phase = 'quiz';
@@ -707,6 +721,7 @@ window.LangStudy = (function () {
   /* ---------------- 学习卡（首次曝光 / 答错回看） ---------------- */
 
   function showDetail(mode, entry) {
+    pauseCardVideos();
     session.phase = 'detail';
     session.detail = { mode: mode, entry: entry };
     var book = session.book;
@@ -762,6 +777,7 @@ window.LangStudy = (function () {
   }
 
   function renderSpell() {
+    pauseCardVideos();
     session.phase = 'spell';
     var sp = session.spell;
     var item = sp.list[sp.index];
@@ -860,6 +876,7 @@ window.LangStudy = (function () {
   /* ---------------- 组完成 / 全部完成 ---------------- */
 
   function showGroupDone() {
+    pauseCardVideos();
     session.phase = 'groupDone';
     var last = session.groupIndex + 1 >= session.groups.length;
     var spellLine = session.book.id === 'ielts'
@@ -886,6 +903,7 @@ window.LangStudy = (function () {
   }
 
   function renderDone() {
+    pauseCardVideos();
     view = 'done';
     var s = session;
     var streak = streakDays(getData().days || {});
@@ -911,11 +929,34 @@ window.LangStudy = (function () {
 
   /* ---------------- 学习卡内容 ---------------- */
 
+  // 原声例句：播 VOA 等真实音频直链；失败回退词典发音朗读整句。
+  function playClip(url, fallbackText) {
+    try {
+      if (audioEl) { audioEl.pause(); }
+      if (overlay) overlay.querySelectorAll('video').forEach(function (v) { try { v.pause(); } catch (err) { /* ignore */ } });
+      try { if (root.speechSynthesis) root.speechSynthesis.cancel(); } catch (err) { /* ignore */ }
+      audioEl = new Audio(url);
+      audioEl.play().catch(function () { if (fallbackText) speak(fallbackText, 'en'); });
+      audioEl.onerror = function () { if (fallbackText) speak(fallbackText, 'en'); };
+    } catch (err) { if (fallbackText) speak(fallbackText, 'en'); }
+  }
+
+
+  // innerHTML 换卡不会停掉已移除的 <video>：渲染新卡前统一暂停。
+  function pauseCardVideos() {
+    if (overlay) overlay.querySelectorAll('video').forEach(function (v) { try { v.pause(); } catch (err) { /* ignore */ } });
+  }
   function wireAudio(scope) {
     scope.querySelectorAll('[data-speak]').forEach(function (btn) {
       btn.addEventListener('click', function (ev) {
         ev.stopPropagation();
         speak(btn.dataset.speak, btn.dataset.lang || 'en', btn.dataset.accent || prefs.accent);
+      });
+    });
+    scope.querySelectorAll('[data-clip]').forEach(function (btn) {
+      btn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        playClip(btn.dataset.clip, btn.dataset.clipText || '');
       });
     });
   }
@@ -957,6 +998,7 @@ window.LangStudy = (function () {
         item.ex.forEach(function (ex) { html += exampleHtml(book, ex); });
         html += '</ul>';
       }
+      html += enrichHtml(item.w);
     } else if (book.id === 'n2v') {
       html += '<div class="lang-answer-head">' +
         '<span class="lang-reading">' + esc(item.r) + '</span>' +
@@ -992,6 +1034,95 @@ window.LangStudy = (function () {
         html += '<p class="lang-notes">' + esc(item.notesZh || item.notes) + '</p>';
       }
     }
+    return html;
+  }
+
+  /* ---------------- 增强内容：柯林斯 / 原声 / 词根词缀 / 助记 ---------------- */
+
+  function enrichHtml(word) {
+    var data = root.LangEnrich;
+    var row = data && data.words && data.words[word];
+    if (!row) return '';
+    var html = '';
+    if (row.col) {
+      var stars = row.col.star
+        ? '<span class="lang-col-star" title="柯林斯词频 ' + row.col.star + ' 星">' + new Array(row.col.star + 1).join('★') + '</span>'
+        : '';
+      html += '<section class="lang-sec"><h4>柯林斯双解' + stars +
+        (row.col.exam ? '<i class="lang-col-exam">' + esc(row.col.exam) + '</i>' : '') + '</h4>';
+      row.col.senses.forEach(function (s) {
+        html += '<div class="lang-col-sense">' +
+          (s.pos ? '<span class="lang-col-pos">' + esc(s.pos) + '</span>' : '') +
+          (s.zh ? '<b>' + esc(s.zh) + '</b>' : '') +
+          (s.en ? '<p class="lang-col-en">' + esc(s.en) + '</p>' : '') +
+          (s.ex ? '<ul class="lang-exs">' + exampleHtml({ lang: 'en' }, s.ex) + '</ul>' : '') +
+          '</div>';
+      });
+      html += '</section>';
+    }
+    if ((row.med && row.med.length) || (row.vid && row.vid.length)) {
+      html += '<section class="lang-sec"><h4>原声例句</h4><ul class="lang-exs">';
+      (row.med || []).forEach(function (m) {
+        html += '<li class="lang-ex">' +
+          '<p class="lang-ex-line"><span class="lang-ex-text">' + esc(m.en) + '</span>' +
+          '<button type="button" class="lang-speak" data-clip="' + esc(m.au) + '" data-clip-text="' + esc(m.en) + '" aria-label="播放原声音频">' +
+          '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4Z"/>' +
+          '<path d="M16.5 8.5a5 5 0 0 1 0 7M18.8 6a8.4 8.4 0 0 1 0 12"/></svg><i>原声</i></button></p>' +
+          (m.zh ? '<p class="lang-ex-zh">' + esc(m.zh) + '</p>' : '') +
+          (m.src ? '<p class="lang-clip-src">来源：' + esc(m.src) + '</p>' : '') +
+          '</li>';
+      });
+      (row.vid || []).forEach(function (v) {
+        html += '<li class="lang-ex lang-ex-video">' +
+          '<video controls preload="none" playsinline' + (v.poster ? ' poster="' + esc(v.poster) + '"' : '') +
+          ' src="' + esc(v.url) + '"></video>' +
+          '<p class="lang-ex-text">' + esc(v.en) + '</p>' +
+          (v.src ? '<p class="lang-clip-src">片段来源：' + esc(v.src) + '</p>' : '') +
+          '</li>';
+      });
+      html += '</ul></section>';
+    }
+    if (row.rt || row.roots) {
+      html += '<section class="lang-sec"><h4>词根词缀</h4>';
+      if (row.rt) {
+        html += '<p class="lang-roots">';
+        row.rt.forEach(function (c, i) {
+          if (i) html += '<span class="lang-root-plus">+</span>';
+          html += '<span class="lang-root-chip"><b>' + esc(c.m) + '</b>' + (c.h ? '<i>' + esc(c.h) + '</i>' : '') + '</span>';
+        });
+        html += '</p>';
+        if (row.rtt) html += '<p class="lang-root-meaning">组合助记：' + esc(row.rtt) + '</p>';
+      }
+      if (row.roots) {
+        row.roots.forEach(function (r) {
+          html += '<p class="lang-root-meaning">含词根 <b>' + esc(r.r) + '</b>：' + esc(r.g) + '</p>';
+        });
+      }
+      html += '</section>';
+    }
+    if (row.mn) {
+      html += '<section class="lang-sec"><h4>助记</h4>';
+      if (row.mn.seg && row.mn.seg.length) {
+        html += '<p class="lang-roots">';
+        row.mn.seg.forEach(function (s, i) {
+          if (i) html += '<span class="lang-root-plus">→</span>';
+          html += '<span class="lang-root-chip"><b>' + esc(s.l) + '</b><i>' + esc(s.a) + '</i></span>';
+        });
+        html += '</p>';
+      }
+      html += '<p class="lang-mn-story">' + esc(row.mn.story) + '</p></section>';
+    }
+    if (row.rel && row.rel.length) {
+      html += '<details class="lang-details"><summary>同根词（' + row.rel.length + '）</summary><ul class="lang-rel">';
+      row.rel.forEach(function (r) {
+        html += '<li><b>' + esc(r.w) + '</b>' + (r.pos ? '<i>' + esc(r.pos) + '</i>' : '') + '<span>' + esc(r.t) + '</span></li>';
+      });
+      html += '</ul></details>';
+    }
+    if (row.et) {
+      html += '<details class="lang-details"><summary>词源</summary><p class="lang-etym">' + esc(row.et) + '</p></details>';
+    }
+    html += '<p class="lang-clip-credit">柯林斯释义引自有道词典（柯林斯高阶英汉双解词典）· 原声来自 VOA 等 · 词根拆解：开源 cigen（MIT）</p>';
     return html;
   }
 

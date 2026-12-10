@@ -1,9 +1,9 @@
-/* 三端通用「快捷选项框」：所有文本输入框右下角常驻小按钮，点开弹出
+/* 三端通用「快捷选项框」：所有多行文本输入框右下角常驻小按钮，点开弹出
  * 插入图片 / 语法 两个入口；「语法」展开二级选项卡，收录本应用支持的
  * 全部 Markdown 语法（加粗 / 斜体 / 列表 / 标题 / 表格 / 公式……），
  * 顶部搜索框可按名称、英文别名或语法符号快捷过滤。
  *
- * - 普通 textarea / 单行文本 input：MutationObserver 自动发现（含动态弹层），
+ * - 普通 textarea：MutationObserver 自动发现（含动态弹层），
  *   选区包裹语法或行首前缀 / 块级模板插入，写回走原生 input 事件，
  *   应用原有保存链路不变。
  * - Vditor 富文本框：由 app.js 调 attachVditor 传入插入/图片钩子，
@@ -621,22 +621,19 @@
     return { close: ctl.close };
   }
 
-  /* ---------------- 自动发现普通输入框 ---------------- */
+  /* ---------------- 自动发现多行文本框 ---------------- */
 
-  const SKIP_TYPES = { hidden: 1, file: 1, checkbox: 1, radio: 1, password: 1, number: 1, range: 1, color: 1, date: 1, submit: 1, button: 1 };
+  // 只挂多行正文框（textarea）：单行输入框（搜索框、记账物品名、菜名、
+  // Key / 仓库等短字段）不渲染 Markdown，插入语法没有意义，还遮挡输入
+  // 内容，一律不挂。Vditor 富文本记录框走 attachVditor，不受影响。
   function eligible(node) {
     if (!node || node.nodeType !== 1 || node.dataset.quickSkip) return false;
-    if (node.tagName === 'TEXTAREA') return true;
-    if (node.tagName === 'INPUT') {
-      const type = (node.getAttribute('type') || 'text').toLowerCase();
-      return !SKIP_TYPES[type];
-    }
-    return false;
+    return node.tagName === 'TEXTAREA';
   }
   function scan(rootNode) {
     if (!rootNode || rootNode.nodeType !== 1) return;
     if (eligible(rootNode)) attachPlain(rootNode);
-    const list = rootNode.querySelectorAll ? rootNode.querySelectorAll('textarea, input') : [];
+    const list = rootNode.querySelectorAll ? rootNode.querySelectorAll('textarea') : [];
     for (let i = 0; i < list.length; i += 1) if (eligible(list[i])) attachPlain(list[i]);
   }
   function start() {

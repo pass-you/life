@@ -10473,6 +10473,193 @@ body.modal-open {
   color: var(--muted);
 }
 
+/* ---- 词卡增强：柯林斯 / 原声例句 / 词根词缀 / 助记 ---- */
+
+.lang-sec {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--line);
+}
+
+.lang-sec h4 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-ink);
+}
+
+.lang-col-star {
+  color: #e8a33d;
+  font-size: 12px;
+  letter-spacing: 1px;
+}
+
+.lang-col-exam {
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--accent-ghost);
+  color: var(--accent-ink);
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.lang-col-sense {
+  margin: 8px 0;
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.lang-col-pos {
+  margin-right: 6px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--accent-ghost);
+  color: var(--accent-ink);
+  font-size: 11px;
+}
+
+.lang-col-sense b {
+  font-weight: 600;
+}
+
+.lang-col-en {
+  margin: 2px 0 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.lang-sec .lang-exs {
+  margin-top: 8px;
+}
+
+.lang-clip-src {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.lang-ex-video video {
+  display: block;
+  width: 100%;
+  max-height: 240px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: #000;
+}
+
+.lang-roots {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.lang-root-plus {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.lang-root-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid var(--accent-line);
+  border-radius: 8px;
+  background: var(--accent-ghost);
+}
+
+.lang-root-chip b {
+  color: var(--accent-ink);
+  font-size: 14px;
+}
+
+.lang-root-chip i {
+  font-style: normal;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.lang-root-meaning {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.lang-root-meaning b {
+  color: var(--accent-ink);
+}
+
+.lang-mn-story {
+  margin: 6px 0 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--accent-ghost);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.lang-details {
+  margin-top: 10px;
+}
+
+.lang-details summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--accent-ink);
+  user-select: none;
+}
+
+.lang-rel {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lang-rel li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 4px 0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.lang-rel li b {
+  flex: none;
+}
+
+.lang-rel li i {
+  flex: none;
+  font-style: normal;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.lang-rel li span {
+  color: var(--muted);
+}
+
+.lang-etym {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.8;
+  color: var(--muted);
+}
+
+.lang-clip-credit {
+  margin: 12px 0 0;
+  font-size: 10px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
 .lang-reveal {
   display: block;
   width: 100%;
