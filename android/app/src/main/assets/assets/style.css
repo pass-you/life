@@ -10789,6 +10789,134 @@ body.modal-open {
   cursor: default;
 }
 
+/* 看词想义：3 秒倒计时 → 认识 / 模糊 / 不认识 */
+
+.lang-recall-skip {
+  display: block;
+  width: 100%;
+  margin-top: 18px;
+  padding: 10px;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.lang-recall-skip:hover {
+  color: var(--accent-ink);
+  border-color: var(--accent-line);
+}
+
+.lang-recall-answer {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px dashed var(--line);
+  text-align: center;
+}
+
+.lang-recall-answer .lang-zh-meaning {
+  margin: 0 0 14px;
+}
+
+.lang-grade {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 10px;
+}
+
+.lang-grade-btn {
+  padding: 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lang-grade-btn:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-ghost);
+}
+
+.lang-grade-btn.is-know {
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+}
+
+.lang-grade-btn.is-fuzzy {
+  color: #b07a2a;
+  border-color: rgba(176, 122, 42, 0.4);
+}
+
+.lang-grade-btn.is-unknown {
+  color: #c2554f;
+  border-color: rgba(194, 85, 79, 0.4);
+}
+
+/* 组成绩：逐词错误次数 / 熟悉度 + 下次复习日期 */
+
+.lang-group-done {
+  max-width: 560px;
+}
+
+.lang-group-list {
+  margin: 14px 0 18px;
+  padding: 0;
+  list-style: none;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.lang-group-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 9px 14px;
+  font-size: 13px;
+}
+
+.lang-group-list li + li {
+  border-top: 1px solid var(--line);
+}
+
+.lang-group-list li b {
+  flex: none;
+  min-width: 72px;
+  font-size: 14px;
+}
+
+.lang-group-meaning {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lang-group-grade {
+  flex: none;
+  font-weight: 600;
+}
+
+.lang-group-grade.is-ok { color: var(--accent-ink); }
+.lang-group-grade.is-mid { color: #b07a2a; }
+.lang-group-grade.is-bad { color: #c2554f; }
+
+.lang-group-due {
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 /* 拼写自测 */
 
 .lang-spell-meaning {

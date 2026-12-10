@@ -1,12 +1,20 @@
 /* 语言学习模块：雅思词汇 + 日语 N2（词汇 / 汉字 / 语法）。
- * 学习方式复刻「不背单词」的核心循环：
- *   新词 10 个一组 → 首次曝光看学习卡（词 + 音标 + 发音 + 释义 + 例句）
- *   → 看词选义四选一，组内轮转；答错立即回学习卡并重新排队，
- *   → 连续答对 3 次才算学会这个词；
- *   每组学完 → 全拼默写（雅思，听音 + 中文提示拼写，可提示 / 跳过）；
- *   复习 → 同样看词选义：一次答对间隔拉长（SM-2），答错重置、当天重现直到答对；
+ * 学习方式复刻「不背单词」的完整循环（流程依据公开产品评测与实测文章核实）：
+ *   新词按组学习（每组 10/15/20 词可选，默认 15）：
+ *     直接出测试题（单词 + 自动发音）——首题为看词选义四选一，
+ *     后续题目随机混入「看词想义」：3 秒倒计时后显示释义，选 认识 / 不认识；
+ *     每次作答后都进入单词详情卡（考义 + 原声例句 + 词根词缀 + 助记…），点「下一个」继续；
+ *     答对连击 +1，答错连击清零；连续答对 4 次才算学会；
+ *     组内重现间隔随连击数逐次拉长（答对后隔 2/4/6 个词再出现，答错隔 1 个词重现）。
+ *   每组学完 → 全拼默写（雅思，听音 + 中文提示一次性拼写，提示给音标，可跳过看答案）
+ *     → 本组成绩页：逐词列出错误次数。
+ *   复习同样按组：题型随机混用看词选义与看词想义（认识 / 模糊 / 不认识）；
+ *     认识 → 间隔拉长（SM-2）；模糊 → 看卡后组内重现，最终间隔小幅拉长；
+ *     不认识 / 选错 → 看卡后组内重现直到答对，间隔重置、次日再现；
+ *     复习组末同样进拼写 → 成绩页逐词列出熟悉度与下次复习日期；
+ *     间隔超过 100 天的词视为已掌握，不再安排复习。
  *   随身听 → 基础（词 + 释义）/ 进阶（词 + 释义 + 例句）/ 速刷（只播词）三模式，
- *   支持暂停 / 上下词 / 倍速 / 循环，词单取本书已学词（无已学词时取未学前 20 个预习）。
+ *     支持暂停 / 上下词 / 倍速 / 循环，词单取本书已学词（无已学词时取未学前 20 个预习）。
  *
  * 词书数据（开源许可，见各数据文件头部）按书拆成独立 JS 懒加载：
  *   lang-ielts.js（ECDICT 雅思标签 5040 词，MIT）
@@ -17,12 +25,12 @@
  * 经 ECDICT 交叉校验）、谐音助记、同根词、词源。运行时零接口依赖，音视频走原始直链。
  *
  * 记忆算法：SM-2（Anki 同源），存储格式与旧版一致（lang-record.js，格式版本 21）：
- *   新词学会 → reps=1 iv=1 明天到期；复习一次答对 q=4 间隔拉长；
- *   复习答错后答对 → 重置再 q=3（明天重现）。旧版三档自评进度可直接续用。
+ *   新词学会 → reps=1 iv=1 明天到期；复习一次答对 q=4 间隔拉长；模糊 q=3 小幅拉长；
+ *   答错后答对 → 重置再 q=3（明天重现）。旧版三档自评进度可直接续用。
  * 进度按「天」粒度写进 MD「## 语言学习」章节，随文件与云端同步。
  *
  * 发音：有道公开发音接口（英语美音/英音、日语），失败回退浏览器 TTS；
- * 随身听中文释义用浏览器 zh-CN TTS。偏好（口音 / 自动发音 / 随身听设置）存本机。
+ * 随身听中文释义用浏览器 zh-CN TTS。偏好（口音 / 自动发音 / 组大小 / 拼写开关 / 随身听）存本机。
  * 主题色全部走 --accent 变量；入口与记账 / 世界同款小圆按钮（app.js 接线）。
  */
 window.LangStudy = (function () {
@@ -39,8 +47,8 @@ window.LangStudy = (function () {
   var loading = {};        // bookId -> Promise
   var lastFocus = null;
 
-  var GROUP_SIZE = 10;     // 不背单词：10 词一组
-  var NEED_STREAK = 3;     // 连续答对 3 次算学会
+  var NEED_STREAK = 4;     // 不背单词：连续答对 4 次学会
+  var MASTER_IV = 100;     // 间隔超过 100 天视为已掌握，不再安排复习
   var PREF_KEY = 'life-lang-prefs';
 
   var BOOKS = [
@@ -53,13 +61,15 @@ window.LangStudy = (function () {
   /* ---------------- 本机偏好 ---------------- */
 
   function loadPrefs() {
-    var def = { accent: 'us', auto: true, listenMode: 'basic', listenSpeed: 1, listenLoop: true };
+    var def = { accent: 'us', auto: true, groupSize: 15, spell: true, listenMode: 'basic', listenSpeed: 1, listenLoop: true };
     try {
       var raw = JSON.parse(localStorage.getItem(PREF_KEY) || 'null');
       if (!raw || typeof raw !== 'object') return def;
       return {
         accent: raw.accent === 'uk' ? 'uk' : 'us',
         auto: raw.auto !== false,
+        groupSize: [10, 15, 20].indexOf(Number(raw.groupSize)) >= 0 ? Number(raw.groupSize) : 15,
+        spell: raw.spell !== false,
         listenMode: /^(basic|adv|fast)$/.test(raw.listenMode) ? raw.listenMode : 'basic',
         listenSpeed: [0.75, 1, 1.25, 1.5].indexOf(Number(raw.listenSpeed)) >= 0 ? Number(raw.listenSpeed) : 1,
         listenLoop: raw.listenLoop !== false
@@ -102,6 +112,12 @@ window.LangStudy = (function () {
       var tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp;
     }
     return arr;
+  }
+
+  function chunk(arr, size) {
+    var out = [];
+    for (var i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+    return out;
   }
 
   /* ---------------- 词书懒加载 ---------------- */
@@ -187,7 +203,8 @@ window.LangStudy = (function () {
     var due = [];
     items.forEach(function (item) {
       var rec = cards[itemId(book, item)];
-      if (rec && rec.due <= t) due.push({ item: item, rec: rec });
+      // 间隔超过 100 天：已掌握，不再安排复习（不背单词同款规则）。
+      if (rec && rec.iv <= MASTER_IV && rec.due <= t) due.push({ item: item, rec: rec });
     });
     due.sort(function (a, b) { return a.rec.due < b.rec.due ? -1 : a.rec.due > b.rec.due ? 1 : 0; });
     return due;
@@ -214,6 +231,7 @@ window.LangStudy = (function () {
     if (!text) return;
     try {
       if (audioEl) { audioEl.pause(); }
+      try { if (root.speechSynthesis) root.speechSynthesis.cancel(); } catch (err) { /* ignore */ }
       audioEl = new Audio(audioUrl(text, lang, accent || prefs.accent));
       audioEl.play().catch(function () { tts(text, lang); });
       audioEl.onerror = function () { tts(text, lang); };
@@ -232,6 +250,7 @@ window.LangStudy = (function () {
   }
 
   function stopAllAudio() {
+    clearRecallTimer();
     if (audioEl) { audioEl.pause(); audioEl = null; }
     stopListenAudio();
     if (overlay) overlay.querySelectorAll('video').forEach(function (v) { try { v.pause(); } catch (err) { /* ignore */ } });
@@ -313,6 +332,20 @@ window.LangStudy = (function () {
     } else if (session.phase === 'quiz') {
       var n = Number(ev.key);
       if (n >= 1 && n <= 4) { ev.preventDefault(); pickOption(n - 1); }
+    } else if (session.phase === 'recall') {
+      if (!session.recall || !session.recall.revealed) {
+        if (ev.key === ' ' || ev.key === 'Enter') { ev.preventDefault(); revealRecall(); }
+      } else {
+        var g = Number(ev.key);
+        if (session.kind === 'review') {
+          if (g === 1) { ev.preventDefault(); pickGrade('know'); }
+          else if (g === 2) { ev.preventDefault(); pickGrade('fuzzy'); }
+          else if (g === 3) { ev.preventDefault(); pickGrade('unknown'); }
+        } else {
+          if (g === 1) { ev.preventDefault(); pickGrade('know'); }
+          else if (g === 2) { ev.preventDefault(); pickGrade('unknown'); }
+        }
+      }
     } else if (session.phase === 'spellResult' || session.phase === 'groupDone') {
       if (ev.key === ' ' || ev.key === 'Enter') { ev.preventDefault(); advanceButton(); }
     }
@@ -362,7 +395,13 @@ window.LangStudy = (function () {
       '    <button type="button" class="lang-pill' + (prefs.accent === 'us' ? ' is-on' : '') + '" data-accent="us" aria-pressed="' + (prefs.accent === 'us') + '">美音</button>' +
       '    <button type="button" class="lang-pill' + (prefs.accent === 'uk' ? ' is-on' : '') + '" data-accent="uk" aria-pressed="' + (prefs.accent === 'uk') + '">英音</button>' +
       '  </span>' +
+      '  <span class="lang-pref-group" role="group" aria-label="每组词数">' +
+      [10, 15, 20].map(function (n) {
+        return '<button type="button" class="lang-pill' + (prefs.groupSize === n ? ' is-on' : '') + '" data-gsize="' + n + '" aria-pressed="' + (prefs.groupSize === n) + '">每组 ' + n + ' 词</button>';
+      }).join('') +
+      '  </span>' +
       '  <label class="lang-pref-check"><input type="checkbox" data-auto' + (prefs.auto ? ' checked' : '') + '> 自动发音</label>' +
+      '  <label class="lang-pref-check"><input type="checkbox" data-spell' + (prefs.spell ? ' checked' : '') + '> 组末拼写测试</label>' +
       '</div>' +
       '<div class="lang-books">';
     BOOKS.forEach(function (book) {
@@ -384,7 +423,7 @@ window.LangStudy = (function () {
         '</section>';
     });
     html += '</div>' +
-      '<p class="lang-credit">学习方式：看词选义 · 答错重现 · 连续答对 3 次学会 · 每组 ' + GROUP_SIZE + ' 词学完拼写自测（雅思）· 随身听三模式。' +
+      '<p class="lang-credit">学习方式：先测试后看卡 · 看词选义 + 看词想义（3 秒倒计时）· 答错清零重现 · 连续答对 ' + NEED_STREAK + ' 次学会 · 组内重现间隔逐次拉长 · 每组学完拼写自测与逐词成绩 · 复习间隔超 ' + MASTER_IV + ' 天视为已掌握 · 随身听三模式。' +
       '雅思词卡含柯林斯双解、影视/广播原声例句、词根词缀与助记。' +
       '词库：ECDICT（MIT）· OpenJLPT（CC BY-SA 4.0，含 JMdict / KANJIDIC2 / Tatoeba）· 柯林斯释义引自有道词典 · 词根拆解 cigen（MIT）。' +
       'N2 中文释义与例句译文为机器翻译，仅供学习参考。记忆算法：SM-2 间隔重复。</p>';
@@ -401,8 +440,23 @@ window.LangStudy = (function () {
         });
       });
     });
+    body().querySelectorAll('[data-gsize]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        prefs.groupSize = Number(btn.dataset.gsize);
+        savePrefs();
+        body().querySelectorAll('[data-gsize]').forEach(function (b) {
+          var on = Number(b.dataset.gsize) === prefs.groupSize;
+          b.classList.toggle('is-on', on);
+          b.setAttribute('aria-pressed', String(on));
+        });
+      });
+    });
     body().querySelector('[data-auto]').addEventListener('change', function (ev) {
       prefs.auto = ev.target.checked;
+      savePrefs();
+    });
+    body().querySelector('[data-spell]').addEventListener('change', function (ev) {
+      prefs.spell = ev.target.checked;
       savePrefs();
     });
 
@@ -438,12 +492,17 @@ window.LangStudy = (function () {
       var items = bookItems(book, data);
       var cards = getData().cards[book.id] || {};
       var learned = 0;
-      items.forEach(function (item) { if (cards[itemId(book, item)]) learned += 1; });
+      var mastered = 0;
+      items.forEach(function (item) {
+        var rec = cards[itemId(book, item)];
+        if (rec) { learned += 1; if (rec.iv > MASTER_IV) mastered += 1; }
+      });
       var due = dueCards(book, items, cards).length;
       var remain = items.length - learned;
       el.querySelector('[data-book-count]').textContent = learned + ' / ' + items.length;
       el.querySelector('[data-book-meta]').innerHTML =
-        '待复习 <b class="' + (due ? 'lang-due-hot' : '') + '">' + due + '</b> · 未学 ' + remain;
+        '待复习 <b class="' + (due ? 'lang-due-hot' : '') + '">' + due + '</b> · 未学 ' + remain +
+        (mastered ? ' · 已掌握 ' + mastered : '');
       var btn = el.querySelector('[data-start]');
       btn.textContent = due ? '复习 ' + due + ' + 学新词' : remain ? '学新词' : '全部到期复习已完成';
       btn.disabled = !due && !remain;
@@ -483,18 +542,19 @@ window.LangStudy = (function () {
         renderHome();
         return;
       }
-      var groups = [];
-      for (var i = 0; i < fresh.length; i += GROUP_SIZE) groups.push(fresh.slice(i, i + GROUP_SIZE));
       session = {
         book: book,
         items: items,
+        gen: (session ? session.gen + 1 : 1),
         phase: 'quiz',
-        reviewQueue: due.map(function (d) { return { item: d.item, rec: d.rec, failed: false }; }),
-        reviewTotal: due.length,
-        groups: groups,
+        kind: 'review',
+        reviewGroups: chunk(due, prefs.groupSize),
+        reviewIndex: 0,
+        groups: chunk(fresh, prefs.groupSize),
         groupIndex: 0,
         group: null,
         newTotal: fresh.length,
+        reviewTotal: due.length,
         done: 0,
         newDone: 0,
         revDone: 0,
@@ -503,12 +563,14 @@ window.LangStudy = (function () {
         spellMiss: 0,
         total: due.length + fresh.length,
         quiz: null,
+        recall: null,
         detail: null,
         spell: null
       };
       view = 'study';
-      if (session.reviewQueue.length) nextReview();
-      else startGroup(0);
+      if (session.reviewGroups.length) startReviewGroup(0);
+      else if (session.groups.length) startLearnGroup(0);
+      else renderDone();
     }).catch(function (err) {
       notice(err.message, true);
       renderHome();
@@ -527,8 +589,8 @@ window.LangStudy = (function () {
     var pct = session.total ? Math.round(session.done / session.total * 100) : 0;
     var label;
     if (session.phase === 'spell' || session.phase === 'spellResult') label = '拼写自测';
-    else if (session.reviewQueue.length || session.revDone < session.reviewTotal) label = '复习';
-    else label = '第 ' + (session.groupIndex + 1) + ' / ' + session.groups.length + ' 组';
+    else if (session.kind === 'review') label = '复习 第 ' + (session.reviewIndex + 1) + ' / ' + session.reviewGroups.length + ' 组';
+    else label = '新词 第 ' + (session.groupIndex + 1) + ' / ' + session.groups.length + ' 组';
     return '<div class="lang-progress"><span class="lang-progress-track">' +
       '<span class="lang-progress-fill" style="width:' + pct + '%"></span></span>' +
       '<span class="lang-progress-num">' + session.done + ' / ' + session.total + ' · ' + label + '</span></div>';
@@ -553,7 +615,14 @@ window.LangStudy = (function () {
     cardEl.classList.add('is-enter');
   }
 
-  /* ---------------- 看词选义（复习 + 新词共用） ---------------- */
+  // 组内重排：答对后隔 gap 个词再出现（间隔随连击拉长），答错很快重现。
+  function requeue(entry, gap) {
+    var queue = session.group.queue;
+    var at = Math.min(gap, queue.length);
+    queue.splice(at, 0, entry.queueIdx);
+  }
+
+  /* ---------------- 看词选义（学习 + 复习共用） ---------------- */
 
   function quizOptions(book, item) {
     var correct = meaningOf(book, item);
@@ -576,27 +645,35 @@ window.LangStudy = (function () {
     return order;
   }
 
-  function showQuiz(kind, entry) {
+  function wordFrontHtml(book, item) {
+    var word = wordOf(book, item);
+    return '<div class="lang-card-front">' +
+      '  <div class="lang-word' + (book.lang === 'ja' ? ' lang-ja' : '') + (book.id === 'n2k' ? ' lang-kanji' : '') + (book.id === 'n2g' ? ' lang-pattern' : '') + '">' + esc(word) + '</div>' +
+      '  <div class="lang-quiz-speak">' + speakerBtn(word, book.lang, prefs.accent) + '</div>' +
+      '</div>';
+  }
+
+  function showQuiz(entry) {
     pauseCardVideos();
+    clearRecallTimer();
     var book = session.book;
     var item = entry.item;
     session.phase = 'quiz';
-    session.quiz = { kind: kind, entry: entry, options: quizOptions(book, item), locked: false };
-    var word = wordOf(book, item);
+    session.quiz = { entry: entry, options: quizOptions(book, item), locked: false };
+    var hint = session.kind === 'learn'
+      ? '选出正确的释义（连续答对 ' + NEED_STREAK + ' 次学会 · 当前 ' + entry.streak + '）'
+      : '选出正确的释义';
     var html =
       '<div class="lang-session">' + sessionTop() + progressHtml() +
       '  <div class="lang-card lang-quiz" data-lang-card>' +
-      '    <div class="lang-card-front">' +
-      '      <div class="lang-word' + (book.lang === 'ja' ? ' lang-ja' : '') + (book.id === 'n2k' ? ' lang-kanji' : '') + (book.id === 'n2g' ? ' lang-pattern' : '') + '">' + esc(word) + '</div>' +
-      '      <div class="lang-quiz-speak">' + speakerBtn(word, book.lang, prefs.accent) + '</div>' +
-      '      <div class="lang-front-hint">选出正确的释义' + (kind === 'learn' ? '（连续答对 ' + NEED_STREAK + ' 次学会 · 当前 ' + entry.streak + '）' : '') + '</div>' +
-      '    </div>' +
+      wordFrontHtml(book, item) +
+      '    <p class="lang-front-hint">' + hint + '</p>' +
       '    <div class="lang-options" role="group" aria-label="释义选项">';
     session.quiz.options.forEach(function (opt, i) {
       html += '<button type="button" class="lang-option" data-opt="' + i + '"><i>' + (i + 1) + '</i><span>' + esc(opt.text) + '</span></button>';
     });
     html += '    </div>' +
-      (kind === 'review' ? '    <button type="button" class="lang-unknown" data-unknown>不认识</button>' : '') +
+      (session.kind === 'review' ? '    <button type="button" class="lang-unknown" data-unknown>不认识</button>' : '') +
       '  </div>' +
       '</div>';
     body().innerHTML = html;
@@ -608,7 +685,7 @@ window.LangStudy = (function () {
     var unknown = body().querySelector('[data-unknown]');
     if (unknown) unknown.addEventListener('click', function () { pickOption(-1); });
     enterAnim();
-    if (prefs.auto) speak(word, book.lang, prefs.accent);
+    if (prefs.auto) speak(wordOf(book, item), book.lang, prefs.accent);
   }
 
   function pickOption(index) {
@@ -626,50 +703,157 @@ window.LangStudy = (function () {
     var unknown = body().querySelector('[data-unknown]');
     if (unknown) unknown.disabled = true;
     var s = session;
+    var gen = s.gen;
     setTimeout(function () {
-      if (session !== s) return;
-      if (quiz.kind === 'review') resolveReview(quiz.entry, correct);
+      // 会话已切换 / 返回 / 关闭：丢弃过期回调，避免污染新会话。
+      if (session !== s || session.gen !== gen || session.phase !== 'quiz') return;
+      if (session.kind === 'review') resolveReview(quiz.entry, correct ? 'know' : 'unknown');
       else resolveLearn(quiz.entry, correct);
     }, correct ? 420 : 900);
   }
 
-  /* ---------------- 复习 ---------------- */
+  /* ---------------- 看词想义（3 秒倒计时 → 认识 / 模糊 / 不认识） ---------------- */
 
-  function nextReview() {
-    if (!session.reviewQueue.length) {
-      if (session.groups.length) startGroup(0);
-      else renderDone();
-      return;
-    }
-    showQuiz('review', session.reviewQueue[0]);
+  var recallTimer = null;   // 独立句柄：会话置空后仍能停掉残留倒计时
+
+  function clearRecallTimer() {
+    if (recallTimer) { clearInterval(recallTimer); recallTimer = null; }
+    if (session && session.recall) session.recall.timer = null;
   }
 
-  function resolveReview(entry, correct) {
+  function showRecall(entry) {
+    pauseCardVideos();
+    clearRecallTimer();
     var book = session.book;
-    if (correct) {
-      session.reviewQueue.shift();
+    var item = entry.item;
+    session.phase = 'recall';
+    session.recall = { entry: entry, revealed: false, left: 3, timer: null, locked: false };
+    var html =
+      '<div class="lang-session">' + sessionTop() + progressHtml() +
+      '  <div class="lang-card lang-quiz" data-lang-card>' +
+      wordFrontHtml(book, item) +
+      '    <p class="lang-front-hint">先想词义，<b data-recall-left>3</b> 秒后显示释义</p>' +
+      '    <button type="button" class="lang-recall-skip" data-recall-skip>想好了？点按立即显示<span class="lang-key-hint">空格</span></button>' +
+      '    <div class="lang-recall-answer" data-recall-answer hidden></div>' +
+      '  </div>' +
+      '</div>';
+    body().innerHTML = html;
+    wireBack();
+    wireAudio(body());
+    body().querySelector('[data-recall-skip]').addEventListener('click', revealRecall);
+    var s = session;
+    var gen = s.gen;
+    recallTimer = setInterval(function () {
+      if (session !== s || session.gen !== gen || session.phase !== 'recall' || !session.recall) { clearRecallTimer(); return; }
+      session.recall.left -= 1;
+      if (session.recall.left <= 0) { revealRecall(); return; }
+      var el = body().querySelector('[data-recall-left]');
+      if (el) el.textContent = session.recall.left;
+    }, 1000);
+    session.recall.timer = recallTimer;
+    enterAnim();
+    if (prefs.auto) speak(wordOf(book, item), book.lang, prefs.accent);
+  }
+
+  function revealRecall() {
+    if (!session || session.phase !== 'recall' || !session.recall || session.recall.revealed) return;
+    clearRecallTimer();
+    session.recall.revealed = true;
+    var book = session.book;
+    var entry = session.recall.entry;
+    var skip = body().querySelector('[data-recall-skip]');
+    if (skip) skip.remove();
+    var hintEl = body().querySelector('.lang-front-hint');
+    if (hintEl) hintEl.textContent = session.kind === 'learn'
+      ? '想对了吗？（连续答对 ' + NEED_STREAK + ' 次学会 · 当前 ' + entry.streak + '）'
+      : '想对了吗？如实选择';
+    var box = body().querySelector('[data-recall-answer]');
+    var grades = session.kind === 'review'
+      ? [{ id: 'know', label: '认识', key: '1' }, { id: 'fuzzy', label: '模糊', key: '2' }, { id: 'unknown', label: '不认识', key: '3' }]
+      : [{ id: 'know', label: '认识', key: '1' }, { id: 'unknown', label: '不认识', key: '2' }];
+    var html = '<p class="lang-zh-meaning">' + esc(meaningOf(book, entry.item)) + '</p>' +
+      '<div class="lang-grade" role="group" aria-label="掌握程度">';
+    grades.forEach(function (g) {
+      html += '<button type="button" class="lang-grade-btn is-' + g.id + '" data-grade="' + g.id + '">' + g.label + '<span class="lang-key-hint">' + g.key + '</span></button>';
+    });
+    html += '</div>';
+    box.innerHTML = html;
+    box.hidden = false;
+    box.querySelectorAll('[data-grade]').forEach(function (btn) {
+      btn.addEventListener('click', function () { pickGrade(btn.dataset.grade); });
+    });
+  }
+
+  function pickGrade(grade) {
+    if (!session || session.phase !== 'recall' || !session.recall || !session.recall.revealed || session.recall.locked) return;
+    session.recall.locked = true;
+    var entry = session.recall.entry;
+    if (session.kind === 'review') resolveReview(entry, grade);
+    else resolveLearn(entry, grade === 'know');
+  }
+
+  /* ---------------- 复习 ---------------- */
+
+  function startReviewGroup(index) {
+    session.kind = 'review';
+    session.reviewIndex = index;
+    var list = session.reviewGroups[index];
+    session.group = {
+      entries: list.map(function (d, i) {
+        return { item: d.item, rec: d.rec, queueIdx: i, streak: 0, tests: 0, errors: 0, failed: false, fuzzy: false, done: false, result: null };
+      }),
+      queue: list.map(function (_, i) { return i; })
+    };
+    nextReview();
+  }
+
+  function nextReview() {
+    if (!session.group.queue.length) {
+      if (session.book.id === 'ielts' && prefs.spell) startSpell();
+      else showGroupDone();
+      return;
+    }
+    var entry = session.group.entries[session.group.queue.shift()];
+    // 题型随机混用：看词选义 / 看词想义。
+    if (Math.random() < 0.5) showRecall(entry);
+    else showQuiz(entry);
+  }
+
+  function resolveReview(entry, grade) {
+    var book = session.book;
+    if (grade === 'know') {
       var cards = getData().cards[book.id];
-      // 一次答对 q=4 间隔拉长；答错过 → 重置后 q=3，明天重现。
-      cards[itemId(book, entry.item)] = entry.failed ? sm2(sm2(entry.rec, 1), 3) : sm2(entry.rec, 4);
+      // 一次答对 q=4 间隔拉长；模糊过 q=3 小幅拉长；答错过 → 重置后 q=3，明天重现。
+      var next = entry.failed ? sm2(sm2(entry.rec, 1), 3) : entry.fuzzy ? sm2(entry.rec, 3) : sm2(entry.rec, 4);
+      cards[itemId(book, entry.item)] = next;
+      entry.done = true;
+      entry.result = {
+        label: entry.failed ? '曾答错' : entry.fuzzy ? '模糊' : '熟悉',
+        due: next.iv > MASTER_IV ? '已掌握' : next.due
+      };
       bumpDay(book, 'r');
       session.revDone += 1;
       session.done += 1;
       if (onChange) onChange();
       nextReview();
     } else {
-      entry.failed = true;
+      if (grade === 'fuzzy') entry.fuzzy = true;
+      else { entry.failed = true; entry.errors += 1; }
       session.again += 1;
-      showDetail('reviewWrong', entry);
+      showDetail(grade === 'fuzzy' ? 'reviewFuzzy' : 'reviewWrong', entry);
     }
   }
 
-  /* ---------------- 新词：组内轮转 ---------------- */
+  /* ---------------- 新词：先测试后看卡，组内轮转 ---------------- */
 
-  function startGroup(index) {
+  function startLearnGroup(index) {
+    session.kind = 'learn';
     session.groupIndex = index;
     var items = session.groups[index];
     session.group = {
-      entries: items.map(function (item) { return { item: item, streak: 0, seen: false, done: false }; }),
+      entries: items.map(function (item, i) {
+        return { item: item, queueIdx: i, streak: 0, tests: 0, errors: 0, done: false };
+      }),
       queue: items.map(function (_, i) { return i; })
     };
     nextLearn();
@@ -678,25 +862,20 @@ window.LangStudy = (function () {
   function nextLearn() {
     var group = session.group;
     if (!group.queue.length) {
-      // 全组学会 → 雅思进拼写自测，其余直接组完成。
-      if (session.book.id === 'ielts') startSpell();
+      // 全组学会 → 雅思进拼写自测，其余直接组成绩。
+      if (session.book.id === 'ielts' && prefs.spell) startSpell();
       else showGroupDone();
       return;
     }
-    var idx = group.queue.shift();
-    var entry = group.entries[idx];
-    entry.queueIdx = idx;
-    if (!entry.seen) {
-      entry.seen = true;
-      showDetail('new', entry);
-    } else {
-      showQuiz('learn', entry);
-    }
+    var entry = group.entries[group.queue.shift()];
+    // 首题固定看词选义；之后随机混入看词想义。
+    if (entry.tests === 0 || Math.random() < 0.5) showQuiz(entry);
+    else showRecall(entry);
   }
 
   function resolveLearn(entry, correct) {
     var book = session.book;
-    var group = session.group;
+    entry.tests += 1;
     if (correct) {
       entry.streak += 1;
       if (entry.streak >= NEED_STREAK) {
@@ -708,38 +887,49 @@ window.LangStudy = (function () {
         session.done += 1;
         if (onChange) onChange();
       } else {
-        group.queue.push(entry.queueIdx);
+        // 重现间隔随连击拉长：答对第 1/2/3 次后分别隔 2/4/6 个词再出现。
+        requeue(entry, entry.streak * 2);
       }
-      nextLearn();
+      showDetail('learnRight', entry);
     } else {
       entry.streak = 0;
+      entry.errors += 1;
       session.again += 1;
-      showDetail('wrong', entry);
+      requeue(entry, 1);
+      showDetail('learnWrong', entry);
     }
   }
 
-  /* ---------------- 学习卡（首次曝光 / 答错回看） ---------------- */
+  /* ---------------- 单词详情卡（每次作答后 / 答错回看） ---------------- */
 
   function showDetail(mode, entry) {
     pauseCardVideos();
+    clearRecallTimer();
     session.phase = 'detail';
     session.detail = { mode: mode, entry: entry };
     var book = session.book;
     var item = entry.item;
-    var word = wordOf(book, item);
-    var hint = mode === 'new' ? '新词 · 先记住它，马上开始测试'
-      : mode === 'wrong' ? '答错了 · 再看一遍，这个词会重新出现'
-      : '没记住 · 再看一遍，稍后重新测试';
+    var hint, warn;
+    if (mode === 'learnRight') {
+      hint = entry.done ? '✓ 学会这个词 · 明天开始复习' : '✓ 答对了 · 连对 ' + entry.streak + ' / ' + NEED_STREAK + '，稍后还会再测';
+      warn = false;
+    } else if (mode === 'learnWrong') {
+      hint = '✗ 答错了 · 连对清零，这个词很快会再出现';
+      warn = true;
+    } else if (mode === 'reviewFuzzy') {
+      hint = '有点模糊 · 再看一遍，稍后重新测试';
+      warn = true;
+    } else {
+      hint = '没记住 · 再看一遍，稍后重新测试';
+      warn = true;
+    }
     var html =
       '<div class="lang-session">' + sessionTop() + progressHtml() +
       '  <div class="lang-card" data-lang-card>' +
-      '    <p class="lang-detail-hint' + (mode === 'new' ? '' : ' is-warn') + '">' + hint + '</p>' +
-      '    <div class="lang-card-front">' +
-      '      <div class="lang-word' + (book.lang === 'ja' ? ' lang-ja' : '') + (book.id === 'n2k' ? ' lang-kanji' : '') + (book.id === 'n2g' ? ' lang-pattern' : '') + '">' + esc(word) + '</div>' +
-      '    </div>' +
+      '    <p class="lang-detail-hint' + (warn ? ' is-warn' : '') + '">' + hint + '</p>' +
+      wordFrontHtml(book, item) +
       '    <div class="lang-card-answer">' + cardAnswer(book, item) + '</div>' +
-      '    <button type="button" class="btn lang-reveal" data-detail-go>' +
-      (mode === 'new' ? '记住了，开始测试' : '记住了，继续') + '<span class="lang-key-hint">空格</span></button>' +
+      '    <button type="button" class="btn lang-reveal" data-detail-go>下一个<span class="lang-key-hint">空格</span></button>' +
       '  </div>' +
       '</div>';
     body().innerHTML = html;
@@ -747,54 +937,53 @@ window.LangStudy = (function () {
     wireAudio(body());
     body().querySelector('[data-detail-go]').addEventListener('click', detailContinue);
     enterAnim();
-    if (prefs.auto) speak(word, book.lang, prefs.accent);
+    if (prefs.auto) speak(wordOf(book, item), book.lang, prefs.accent);
   }
 
   function detailContinue() {
     if (!session || session.phase !== 'detail' || !session.detail) return;
     var d = session.detail;
     session.detail = null;
-    if (d.mode === 'reviewWrong') {
-      // 答错的复习词挪到队尾，稍后重现。
-      session.reviewQueue.shift();
-      session.reviewQueue.push(d.entry);
+    if (session.kind === 'review') {
+      // 模糊 / 答错的复习词隔 2 个词重现，直到答对。
+      requeue(d.entry, 2);
       nextReview();
     } else {
-      session.group.queue.push(d.entry.queueIdx);
       nextLearn();
     }
   }
 
-  /* ---------------- 拼写自测（雅思，每组学完） ---------------- */
+  /* ---------------- 拼写自测（雅思，每组学完 / 复习完） ---------------- */
 
   function startSpell() {
     session.spell = {
-      list: session.group.entries.map(function (e) { return e.item; }),
+      entries: session.group.entries.slice(),
       index: 0,
-      hintLen: 0
+      hintShown: false
     };
     renderSpell();
   }
 
   function renderSpell() {
     pauseCardVideos();
+    clearRecallTimer();
     session.phase = 'spell';
     var sp = session.spell;
-    var item = sp.list[sp.index];
-    sp.hintLen = 0;
+    var item = sp.entries[sp.index].item;
+    sp.hintShown = false;
     var html =
       '<div class="lang-session">' + sessionTop() + progressHtml() +
       '  <div class="lang-card lang-spell" data-lang-card>' +
-      '    <p class="lang-detail-hint">拼写自测 · 第 ' + (sp.index + 1) + ' / ' + sp.list.length + ' 词（本组刚学）</p>' +
+      '    <p class="lang-detail-hint">拼写自测 · 第 ' + (sp.index + 1) + ' / ' + sp.entries.length + ' 词（本组' + (session.kind === 'review' ? '刚复习' : '刚学') + '）</p>' +
       '    <div class="lang-spell-meaning">' + esc(meaningOf(session.book, item)) + '</div>' +
       '    <div class="lang-quiz-speak">' + speakerBtn(item.w, 'en', prefs.accent) + '</div>' +
-      '    <p class="lang-spell-hint" data-spell-hint aria-live="polite">' + spellMask(item.w, 0) + '</p>' +
+      '    <p class="lang-spell-hint" data-spell-hint aria-live="polite">' + spellMask(item.w) + '</p>' +
       '    <form class="lang-spell-form" data-spell-form>' +
-      '      <input type="text" class="lang-spell-input" data-spell-input autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="拼写单词" placeholder="听发音，拼出单词">' +
+      '      <input type="text" class="lang-spell-input" data-spell-input autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="拼写单词" placeholder="听发音，一次性拼出单词">' +
       '      <button type="submit" class="btn lang-start">提交</button>' +
       '    </form>' +
       '    <div class="lang-spell-tools">' +
-      '      <button type="button" class="lang-unknown" data-spell-tip>提示一个字母</button>' +
+      '      <button type="button" class="lang-unknown" data-spell-tip>提示（音标）</button>' +
       '      <button type="button" class="lang-unknown" data-spell-skip>不会，看答案</button>' +
       '    </div>' +
       '  </div>' +
@@ -809,8 +998,10 @@ window.LangStudy = (function () {
     });
     body().querySelector('[data-spell-tip]').addEventListener('click', function () {
       var sp2 = session.spell;
-      if (sp2.hintLen < sp2.list[sp2.index].w.length) sp2.hintLen += 1;
-      body().querySelector('[data-spell-hint]').textContent = spellMask(sp2.list[sp2.index].w, sp2.hintLen);
+      if (sp2.hintShown) return;
+      sp2.hintShown = true;
+      var it = sp2.entries[sp2.index].item;
+      body().querySelector('[data-spell-hint]').textContent = it.p ? '/' + it.p + '/' : spellMask(it.w);
       input.focus();
     });
     body().querySelector('[data-spell-skip]').addEventListener('click', function () { spellResult(false, true); });
@@ -819,12 +1010,12 @@ window.LangStudy = (function () {
     input.focus();
   }
 
-  function spellMask(word, hintLen) {
+  // 字母数提示：连字符 / 空格 / 撇号原样显示，其余下划线。
+  function spellMask(word) {
     var out = '';
     for (var i = 0; i < word.length; i += 1) {
       var ch = word.charAt(i);
-      if (i < hintLen || ch === '-' || ch === ' ' || ch === '\'') out += ch;
-      else out += '_';
+      out += (ch === '-' || ch === ' ' || ch === '\'') ? ch : '_';
       if (i < word.length - 1) out += ' ';
     }
     return out;
@@ -832,7 +1023,7 @@ window.LangStudy = (function () {
 
   function checkSpell(value) {
     if (!session || session.phase !== 'spell') return;
-    var item = session.spell.list[session.spell.index];
+    var item = session.spell.entries[session.spell.index].item;
     var ok = String(value).trim().toLowerCase() === item.w.toLowerCase();
     spellResult(ok, false);
   }
@@ -840,9 +1031,10 @@ window.LangStudy = (function () {
   function spellResult(ok, skipped) {
     session.phase = 'spellResult';
     var sp = session.spell;
-    var item = sp.list[sp.index];
+    var entry = sp.entries[sp.index];
+    var item = entry.item;
     if (ok) session.spellDone += 1;
-    else session.spellMiss += 1;
+    else { session.spellMiss += 1; entry.errors += 1; }
     var card = body().querySelector('[data-lang-card]');
     var form = card.querySelector('[data-spell-form]');
     var tools = card.querySelector('.lang-spell-tools');
@@ -855,7 +1047,7 @@ window.LangStudy = (function () {
       '<b>' + esc(item.w) + '</b>' +
       (item.p ? '<span class="lang-phonetic">/' + esc(item.p) + '/</span>' : '') +
       '<button type="button" class="btn lang-reveal" data-spell-next>' +
-      (sp.index + 1 < sp.list.length ? '下一个' : '完成本组') + '<span class="lang-key-hint">空格</span></button>';
+      (sp.index + 1 < sp.entries.length ? '下一个' : '本组成绩') + '<span class="lang-key-hint">空格</span></button>';
     card.appendChild(box);
     body().querySelector('[data-spell-next]').addEventListener('click', spellNext);
     if (!ok) speak(item.w, 'en', prefs.accent);
@@ -864,7 +1056,7 @@ window.LangStudy = (function () {
   function spellNext() {
     if (!session || session.phase !== 'spellResult') return;
     session.spell.index += 1;
-    if (session.spell.index < session.spell.list.length) renderSpell();
+    if (session.spell.index < session.spell.entries.length) renderSpell();
     else showGroupDone();
   }
 
@@ -873,22 +1065,45 @@ window.LangStudy = (function () {
     if (btn) btn.click();
   }
 
-  /* ---------------- 组完成 / 全部完成 ---------------- */
+  /* ---------------- 组成绩 / 全部完成 ---------------- */
 
   function showGroupDone() {
     pauseCardVideos();
+    clearRecallTimer();
     session.phase = 'groupDone';
-    var last = session.groupIndex + 1 >= session.groups.length;
-    var spellLine = session.book.id === 'ielts'
+    var book = session.book;
+    var isReview = session.kind === 'review';
+    var entries = session.group.entries;
+    var moreAfter = isReview
+      ? session.reviewIndex + 1 < session.reviewGroups.length || session.groups.length > 0
+      : session.groupIndex + 1 < session.groups.length;
+    var title = (isReview ? '复习' : '学习') + ' 第 ' + (isReview ? session.reviewIndex + 1 : session.groupIndex + 1) + ' 组完成';
+    var spellLine = session.book.id === 'ielts' && prefs.spell
       ? '<p class="lang-done-stats">拼写自测：对 <b>' + session.spellDone + '</b> · 错 <b>' + session.spellMiss + '</b></p>' : '';
+    var rows = '';
+    entries.forEach(function (entry) {
+      var word = wordOf(book, entry.item);
+      var right;
+      if (isReview) {
+        var r = entry.result || { label: '—', due: '—' };
+        right = '<span class="lang-group-grade is-' + (r.label === '熟悉' ? 'ok' : r.label === '模糊' ? 'mid' : 'bad') + '">' + r.label + '</span>' +
+          '<span class="lang-group-due">' + (r.due === '已掌握' ? '已掌握' : '下次 ' + r.due) + '</span>';
+      } else {
+        right = entry.errors
+          ? '<span class="lang-group-grade is-bad">错 ' + entry.errors + ' 次</span>'
+          : '<span class="lang-group-grade is-ok">✓ 全对</span>';
+      }
+      rows += '<li><b>' + esc(word) + '</b><span class="lang-group-meaning">' + esc(meaningOf(book, entry.item)) + '</span>' + right + '</li>';
+    });
     body().innerHTML =
       '<div class="lang-session">' + sessionTop() + progressHtml() +
-      '  <div class="lang-done">' +
+      '  <div class="lang-done lang-group-done">' +
       '    <div class="lang-done-mark">✓</div>' +
-      '    <h3>第 ' + (session.groupIndex + 1) + ' 组完成</h3>' +
-      '    <p class="lang-done-stats">本组 ' + session.groups[session.groupIndex].length + ' 词全部学会</p>' + spellLine +
+      '    <h3>' + title + '</h3>' +
+      '    <p class="lang-done-stats">本组 ' + entries.length + ' 词' + (isReview ? '全部复习完成' : '全部学会') + '</p>' + spellLine +
+      '    <ul class="lang-group-list">' + rows + '</ul>' +
       '    <div class="lang-done-actions">' +
-      '      <button type="button" class="btn lang-start" data-group-next>' + (last ? '查看今日总结' : '继续下一组') + '<span class="lang-key-hint">空格</span></button>' +
+      '      <button type="button" class="btn lang-start" data-group-next>' + (moreAfter ? '继续下一组' : '查看今日总结') + '<span class="lang-key-hint">空格</span></button>' +
       '    </div>' +
       '  </div>' +
       '</div>';
@@ -897,13 +1112,21 @@ window.LangStudy = (function () {
       // 拼写计数按组清零，避免累计到下一组。
       session.spellDone = 0;
       session.spellMiss = 0;
-      if (last) renderDone();
-      else startGroup(session.groupIndex + 1);
+      if (isReview) {
+        if (session.reviewIndex + 1 < session.reviewGroups.length) startReviewGroup(session.reviewIndex + 1);
+        else if (session.groups.length) startLearnGroup(0);
+        else renderDone();
+      } else {
+        if (session.groupIndex + 1 < session.groups.length) startLearnGroup(session.groupIndex + 1);
+        else renderDone();
+      }
     });
+    enterAnim();
   }
 
   function renderDone() {
     pauseCardVideos();
+    clearRecallTimer();
     view = 'done';
     var s = session;
     var streak = streakDays(getData().days || {});
