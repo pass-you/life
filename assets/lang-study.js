@@ -1,15 +1,25 @@
-/* 语言学习模块：雅思词汇 + 日语 N2（词汇 / 汉字 / 语法），SM-2 间隔重复。
+/* 语言学习模块：雅思词汇 + 日语 N2（词汇 / 汉字 / 语法）。
+ * 学习方式复刻「不背单词」的核心循环：
+ *   新词 10 个一组 → 首次曝光看学习卡（词 + 音标 + 发音 + 释义 + 例句）
+ *   → 看词选义四选一，组内轮转；答错立即回学习卡并重新排队，
+ *   → 连续答对 3 次才算学会这个词；
+ *   每组学完 → 全拼默写（雅思，听音 + 中文提示拼写，可提示 / 跳过）；
+ *   复习 → 同样看词选义：一次答对间隔拉长（SM-2），答错重置、当天重现直到答对；
+ *   随身听 → 基础（词 + 释义）/ 进阶（词 + 释义 + 例句）/ 速刷（只播词）三模式，
+ *   支持暂停 / 上下词 / 倍速 / 循环，词单取本书已学词（无已学词时取未学前 20 个预习）。
  *
  * 词书数据（开源许可，见各数据文件头部）按书拆成独立 JS 懒加载：
  *   lang-ielts.js（ECDICT 雅思标签 5040 词，MIT）
  *   lang-n2-vocab.js / lang-n2-kanji.js / lang-n2-grammar.js（OpenJLPT，CC BY-SA 4.0）
  * 中文释义层由 ECDICT 原生中文 + OpenJLPT 英文释义机器翻译生成，例句中文同理。
  *
- * 记忆算法：SM-2（Anki 同源）。三档自评：认识 q=4 / 模糊 q=3 / 不认识 q=1。
- * 答对间隔逐次拉长（1 天 → 6 天 → 间隔×EF），答错当天重现（本session内插回队尾）。
- * 进度按「天」粒度写进 MD「## 语言学习」章节（lang-record.js），随文件与云端同步。
+ * 记忆算法：SM-2（Anki 同源），存储格式与旧版一致（lang-record.js，格式版本 21）：
+ *   新词学会 → reps=1 iv=1 明天到期；复习一次答对 q=4 间隔拉长；
+ *   复习答错后答对 → 重置再 q=3（明天重现）。旧版三档自评进度可直接续用。
+ * 进度按「天」粒度写进 MD「## 语言学习」章节，随文件与云端同步。
  *
- * 发音：有道公开发音接口（英语美音/英音、日语），失败回退浏览器 TTS。
+ * 发音：有道公开发音接口（英语美音/英音、日语），失败回退浏览器 TTS；
+ * 随身听中文释义用浏览器 zh-CN TTS。偏好（口音 / 自动发音 / 随身听设置）存本机。
  * 主题色全部走 --accent 变量；入口与记账 / 世界同款小圆按钮（app.js 接线）。
  */
 window.LangStudy = (function () {
@@ -20,11 +30,15 @@ window.LangStudy = (function () {
   var onChange = null;     // 进度变化 → markDirty
   var overlay = null;
   var session = null;      // 学习会话
-  var view = 'home';       // home | study | done
-  var activeBook = null;
+  var listen = null;       // 随身听会话
+  var view = 'home';       // home | study | listen | done
   var audioEl = null;
   var loading = {};        // bookId -> Promise
   var lastFocus = null;
+
+  var GROUP_SIZE = 10;     // 不背单词：10 词一组
+  var NEED_STREAK = 3;     // 连续答对 3 次算学会
+  var PREF_KEY = 'life-lang-prefs';
 
   var BOOKS = [
     { id: 'ielts', name: '雅思词汇', sub: 'IELTS · ECDICT', file: 'assets/lang-ielts.js', global: 'LangIelts', lang: 'en' },
@@ -32,6 +46,29 @@ window.LangStudy = (function () {
     { id: 'n2k', name: 'N2 汉字', sub: 'JLPT N2 · KANJIDIC2', file: 'assets/lang-n2-kanji.js', global: 'LangN2Kanji', lang: 'ja' },
     { id: 'n2g', name: 'N2 语法', sub: 'JLPT N2 · 123 个语法点', file: 'assets/lang-n2-grammar.js', global: 'LangN2Grammar', lang: 'ja' }
   ];
+
+  /* ---------------- 本机偏好 ---------------- */
+
+  function loadPrefs() {
+    var def = { accent: 'us', auto: true, listenMode: 'basic', listenSpeed: 1, listenLoop: true };
+    try {
+      var raw = JSON.parse(localStorage.getItem(PREF_KEY) || 'null');
+      if (!raw || typeof raw !== 'object') return def;
+      return {
+        accent: raw.accent === 'uk' ? 'uk' : 'us',
+        auto: raw.auto !== false,
+        listenMode: /^(basic|adv|fast)$/.test(raw.listenMode) ? raw.listenMode : 'basic',
+        listenSpeed: [0.75, 1, 1.25, 1.5].indexOf(Number(raw.listenSpeed)) >= 0 ? Number(raw.listenSpeed) : 1,
+        listenLoop: raw.listenLoop !== false
+      };
+    } catch (err) { return def; }
+  }
+
+  var prefs = loadPrefs();
+
+  function savePrefs() {
+    try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch (err) { /* 隐私模式等静默 */ }
+  }
 
   function bookById(id) {
     for (var i = 0; i < BOOKS.length; i += 1) if (BOOKS[i].id === id) return BOOKS[i];
@@ -54,6 +91,14 @@ window.LangStudy = (function () {
 
   function notice(text, bad) {
     if (root.LifeQuickNotice) root.LifeQuickNotice(text, bad);
+  }
+
+  function shuffle(arr) {
+    for (var i = arr.length - 1; i > 0; i -= 1) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp;
+    }
+    return arr;
   }
 
   /* ---------------- 词书懒加载 ---------------- */
@@ -91,9 +136,25 @@ window.LangStudy = (function () {
     return item.id;
   }
 
-  /* ---------------- SM-2 ---------------- */
+  function wordOf(book, item) {
+    if (book.id === 'ielts') return item.w;
+    if (book.id === 'n2v') return item.w;
+    if (book.id === 'n2k') return item.ch;
+    return String(item.pattern).replace(/[〜～]/g, '');
+  }
 
-  // q: 4 认识 / 3 模糊 / 1 不认识。返回新卡片记录（due 为日期字符串）。
+  // 选项 / 随身听用的简短中文义。
+  function meaningOf(book, item) {
+    var text;
+    if (book.id === 'ielts') text = (item.t && item.t[0]) || '';
+    else text = item.zh || (item.en ? (Array.isArray(item.en) ? item.en.join('; ') : item.en) : '');
+    text = String(text).replace(/\s+/g, ' ').trim();
+    if (text.length > 28) text = text.slice(0, 27) + '…';
+    return text || '（无释义）';
+  }
+
+  /* ---------------- SM-2（存储格式与旧版一致） ---------------- */
+
   function sm2(card, q) {
     var ef = card ? card.ef : 2.5;
     var reps = card ? card.reps : 0;
@@ -121,7 +182,6 @@ window.LangStudy = (function () {
       var rec = cards[itemId(book, item)];
       if (rec && rec.due <= t) due.push({ item: item, rec: rec });
     });
-    // 到期最久的先复习
     due.sort(function (a, b) { return a.rec.due < b.rec.due ? -1 : a.rec.due > b.rec.due ? 1 : 0; });
     return due;
   }
@@ -136,17 +196,18 @@ window.LangStudy = (function () {
 
   /* ---------------- 发音 ---------------- */
 
+  function audioUrl(text, lang, accent) {
+    if (lang === 'en') {
+      return 'https://dict.youdao.com/dictvoice?audio=' + encodeURIComponent(text) + '&type=' + (accent === 'uk' ? 1 : 2);
+    }
+    return 'https://dict.youdao.com/dictvoice?audio=' + encodeURIComponent(text) + '&le=jp';
+  }
+
   function speak(text, lang, accent) {
     if (!text) return;
-    var url;
-    if (lang === 'en') {
-      url = 'https://dict.youdao.com/dictvoice?audio=' + encodeURIComponent(text) + '&type=' + (accent === 'uk' ? 1 : 2);
-    } else {
-      url = 'https://dict.youdao.com/dictvoice?audio=' + encodeURIComponent(text) + '&le=jp';
-    }
     try {
       if (audioEl) { audioEl.pause(); }
-      audioEl = new Audio(url);
+      audioEl = new Audio(audioUrl(text, lang, accent || prefs.accent));
       audioEl.play().catch(function () { tts(text, lang); });
       audioEl.onerror = function () { tts(text, lang); };
     } catch (err) { tts(text, lang); }
@@ -156,11 +217,17 @@ window.LangStudy = (function () {
     try {
       if (!root.speechSynthesis) return;
       var utter = new SpeechSynthesisUtterance(text);
-      utter.lang = lang === 'ja' ? 'ja-JP' : 'en-US';
+      utter.lang = lang === 'ja' ? 'ja-JP' : lang === 'zh' ? 'zh-CN' : 'en-US';
       utter.rate = 0.9;
       root.speechSynthesis.cancel();
       root.speechSynthesis.speak(utter);
     } catch (err) { /* 无 TTS 环境静默 */ }
+  }
+
+  function stopAllAudio() {
+    if (audioEl) { audioEl.pause(); audioEl = null; }
+    stopListenAudio();
+    try { if (root.speechSynthesis) root.speechSynthesis.cancel(); } catch (err) { /* ignore */ }
   }
 
   /* ---------------- 打开 / 关闭 ---------------- */
@@ -199,8 +266,8 @@ window.LangStudy = (function () {
 
   function close() {
     if (!overlay) return;
-    if (audioEl) { audioEl.pause(); audioEl = null; }
-    try { if (root.speechSynthesis) root.speechSynthesis.cancel(); } catch (err) { /* ignore */ }
+    stopAllAudio();
+    listen = null;
     document.removeEventListener('keydown', onKey);
     window.removeEventListener('hashchange', close);
     overlay.remove();
@@ -211,20 +278,35 @@ window.LangStudy = (function () {
     lastFocus = null;
   }
 
+  function goHome() {
+    stopAllAudio();
+    listen = null;
+    session = null;
+    renderHome();
+  }
+
   function onKey(ev) {
     if (ev.key === 'Escape') {
       ev.stopPropagation();
-      if (view === 'study') { renderHome(); view = 'home'; }
+      if (view === 'study' || view === 'listen' || view === 'done') goHome();
       else close();
       return;
     }
-    if (view !== 'study' || !session) return;
     if (ev.target && /^(INPUT|TEXTAREA|SELECT)$/.test(ev.target.tagName)) return;
-    if (ev.key === ' ' || ev.key === 'Enter') {
-      if (!session.revealed) { ev.preventDefault(); reveal(); }
-    } else if (session.revealed && (ev.key === '1' || ev.key === '2' || ev.key === '3')) {
-      ev.preventDefault();
-      grade(ev.key === '1' ? 1 : ev.key === '2' ? 3 : 4);
+    if (view === 'listen' && listen) {
+      if (ev.key === ' ') { ev.preventDefault(); toggleListen(); }
+      else if (ev.key === 'ArrowLeft') { ev.preventDefault(); listenSkip(-1); }
+      else if (ev.key === 'ArrowRight') { ev.preventDefault(); listenSkip(1); }
+      return;
+    }
+    if (view !== 'study' || !session) return;
+    if (session.phase === 'detail') {
+      if (ev.key === ' ' || ev.key === 'Enter') { ev.preventDefault(); detailContinue(); }
+    } else if (session.phase === 'quiz') {
+      var n = Number(ev.key);
+      if (n >= 1 && n <= 4) { ev.preventDefault(); pickOption(n - 1); }
+    } else if (session.phase === 'spellResult' || session.phase === 'groupDone') {
+      if (ev.key === ' ' || ev.key === 'Enter') { ev.preventDefault(); advanceButton(); }
     }
   }
 
@@ -235,7 +317,6 @@ window.LangStudy = (function () {
   function streakDays(days) {
     var streak = 0;
     var cursor = Date.now();
-    // 今天没学不打断连续：从昨天起算
     if (!days[root.LangRecord.dayKey(cursor)]) cursor -= 86400000;
     while (days[root.LangRecord.dayKey(cursor)]) {
       streak += 1;
@@ -244,7 +325,6 @@ window.LangStudy = (function () {
     return streak;
   }
 
-  // 一天的打卡记录按书分账：{ ielts:{n,r}, n2v:{n,r}, … }；汇总全部书目。
   function dayTotal(rec) {
     var total = 0;
     if (!rec) return 0;
@@ -265,10 +345,17 @@ window.LangStudy = (function () {
     var html =
       '<div class="lang-stats">' +
       '  <div class="lang-stat"><b>' + streak + '</b><span>连续打卡（天）</span></div>' +
-      '  <div class="lang-stat"><b>' + todayCount + '</b><span>今日已学（张）</span></div>' +
-      '  <div class="lang-stat"><b>' + totalLearned + '</b><span>累计学词（张）</span></div>' +
+      '  <div class="lang-stat"><b>' + todayCount + '</b><span>今日已学（词）</span></div>' +
+      '  <div class="lang-stat"><b>' + totalLearned + '</b><span>累计学会（词）</span></div>' +
       '</div>' +
       '<div class="lang-heat" aria-label="最近 30 天打卡记录">' + heatStrip(days) + '</div>' +
+      '<div class="lang-prefs">' +
+      '  <span class="lang-pref-group" role="group" aria-label="英语发音口音">' +
+      '    <button type="button" class="lang-pill' + (prefs.accent === 'us' ? ' is-on' : '') + '" data-accent="us" aria-pressed="' + (prefs.accent === 'us') + '">美音</button>' +
+      '    <button type="button" class="lang-pill' + (prefs.accent === 'uk' ? ' is-on' : '') + '" data-accent="uk" aria-pressed="' + (prefs.accent === 'uk') + '">英音</button>' +
+      '  </span>' +
+      '  <label class="lang-pref-check"><input type="checkbox" data-auto' + (prefs.auto ? ' checked' : '') + '> 自动发音</label>' +
+      '</div>' +
       '<div class="lang-books">';
     BOOKS.forEach(function (book) {
       html +=
@@ -281,14 +368,34 @@ window.LangStudy = (function () {
         '  <div class="lang-book-actions">' +
         '    <label class="lang-daily">每日新词 <input type="number" min="0" max="200" step="5" data-daily value="' +
              (data.daily[book.id] != null ? data.daily[book.id] : root.LangRecord.DEFAULT_DAILY[book.id]) + '"></label>' +
-        '    <button type="button" class="btn lang-start" data-start>开始学习</button>' +
+        '    <span class="lang-book-btns">' +
+        '      <button type="button" class="btn lang-listen-btn" data-listen-open title="随身听：循环播放单词">♪ 随身听</button>' +
+        '      <button type="button" class="btn lang-start" data-start>开始学习</button>' +
+        '    </span>' +
         '  </div>' +
         '</section>';
     });
     html += '</div>' +
-      '<p class="lang-credit">词库：ECDICT（MIT）· OpenJLPT（CC BY-SA 4.0，含 JMdict / KANJIDIC2 / Tatoeba）。' +
+      '<p class="lang-credit">学习方式：看词选义 · 答错重现 · 连续答对 3 次学会 · 每组 ' + GROUP_SIZE + ' 词学完拼写自测（雅思）· 随身听三模式。' +
+      '词库：ECDICT（MIT）· OpenJLPT（CC BY-SA 4.0，含 JMdict / KANJIDIC2 / Tatoeba）。' +
       'N2 中文释义与例句译文为机器翻译，仅供学习参考。记忆算法：SM-2 间隔重复。</p>';
     body().innerHTML = html;
+
+    body().querySelectorAll('[data-accent]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        prefs.accent = btn.dataset.accent;
+        savePrefs();
+        body().querySelectorAll('[data-accent]').forEach(function (b) {
+          var on = b.dataset.accent === prefs.accent;
+          b.classList.toggle('is-on', on);
+          b.setAttribute('aria-pressed', String(on));
+        });
+      });
+    });
+    body().querySelector('[data-auto]').addEventListener('change', function (ev) {
+      prefs.auto = ev.target.checked;
+      savePrefs();
+    });
 
     body().querySelectorAll('.lang-book').forEach(function (el) {
       var book = bookById(el.dataset.book);
@@ -300,6 +407,7 @@ window.LangStudy = (function () {
         if (onChange) onChange();
       });
       el.querySelector('[data-start]').addEventListener('click', function () { startBook(book); });
+      el.querySelector('[data-listen-open]').addEventListener('click', function () { openListen(book); });
       refreshBookRow(book, el);
     });
   }
@@ -310,7 +418,7 @@ window.LangStudy = (function () {
       var key = root.LangRecord.dayKey(Date.now() - i * 86400000);
       var count = dayTotal(days[key]);
       var level = count === 0 ? 0 : count < 20 ? 1 : count < 50 ? 2 : 3;
-      html += '<span class="lang-heat-cell is-l' + level + '" title="' + key + ' · ' + count + ' 张"></span>';
+      html += '<span class="lang-heat-cell is-l' + level + '" title="' + key + ' · ' + count + ' 词"></span>';
     }
     return html;
   }
@@ -328,7 +436,7 @@ window.LangStudy = (function () {
       el.querySelector('[data-book-meta]').innerHTML =
         '待复习 <b class="' + (due ? 'lang-due-hot' : '') + '">' + due + '</b> · 未学 ' + remain;
       var btn = el.querySelector('[data-start]');
-      btn.textContent = due ? '复习 ' + due + ' 张 + 学新词' : remain ? '学新词' : '全部到期复习已完成';
+      btn.textContent = due ? '复习 ' + due + ' + 学新词' : remain ? '学新词' : '全部到期复习已完成';
       btn.disabled = !due && !remain;
     }).catch(function (err) {
       if (!overlay || !el.isConnected) return;
@@ -353,121 +461,471 @@ window.LangStudy = (function () {
       var cards = prog.cards[book.id];
       var due = dueCards(book, items, cards);
       var quota = prog.daily[book.id] != null ? prog.daily[book.id] : root.LangRecord.DEFAULT_DAILY[book.id];
-      // 今日已学新词按本书计入配额（各书独立，互不挤占）
       var dayRec = prog.days[today()] || {};
       var bookRec = dayRec[book.id] || { n: 0 };
       var newQuota = Math.max(0, quota - (bookRec.n || 0));
       var fresh = newItems(book, items, cards).slice(0, newQuota);
-      var queue = due.map(function (d) { return { book: book, item: d.item, isNew: false }; });
-      fresh.forEach(function (item) { queue.push({ book: book, item: item, isNew: true }); });
-      if (!queue.length) {
+      if (!due.length && !fresh.length) {
         notice('这本书今天没有待复习或新词任务', false);
         renderHome();
         return;
       }
-      activeBook = book;
+      var groups = [];
+      for (var i = 0; i < fresh.length; i += GROUP_SIZE) groups.push(fresh.slice(i, i + GROUP_SIZE));
       session = {
-        queue: queue,
-        total: queue.length,
+        book: book,
+        items: items,
+        phase: 'quiz',
+        reviewQueue: due.map(function (d) { return { item: d.item, rec: d.rec, failed: false }; }),
+        reviewTotal: due.length,
+        groups: groups,
+        groupIndex: 0,
+        group: null,
+        newTotal: fresh.length,
         done: 0,
         newDone: 0,
         revDone: 0,
         again: 0,
-        revealed: false,
-        current: null
+        spellDone: 0,
+        spellMiss: 0,
+        total: due.length + fresh.length,
+        quiz: null,
+        detail: null,
+        spell: null
       };
       view = 'study';
-      nextCard();
+      if (session.reviewQueue.length) nextReview();
+      else startGroup(0);
     }).catch(function (err) {
       notice(err.message, true);
       renderHome();
     });
   }
 
-  function nextCard() {
-    if (!session) return;
-    if (!session.queue.length) { renderDone(); return; }
-    session.current = session.queue.shift();
-    session.revealed = false;
-    renderCard();
+  function bumpDay(book, field) {
+    var prog = getData();
+    var day = today();
+    if (!prog.days[day]) prog.days[day] = {};
+    if (!prog.days[day][book.id]) prog.days[day][book.id] = { n: 0, r: 0 };
+    prog.days[day][book.id][field] += 1;
   }
 
   function progressHtml() {
     var pct = session.total ? Math.round(session.done / session.total * 100) : 0;
+    var label;
+    if (session.phase === 'spell' || session.phase === 'spellResult') label = '拼写自测';
+    else if (session.reviewQueue.length || session.revDone < session.reviewTotal) label = '复习';
+    else label = '第 ' + (session.groupIndex + 1) + ' / ' + session.groups.length + ' 组';
     return '<div class="lang-progress"><span class="lang-progress-track">' +
       '<span class="lang-progress-fill" style="width:' + pct + '%"></span></span>' +
-      '<span class="lang-progress-num">' + session.done + ' / ' + session.total + '</span></div>';
+      '<span class="lang-progress-num">' + session.done + ' / ' + session.total + ' · ' + label + '</span></div>';
   }
 
-  function renderCard() {
-    var entry = session.current;
-    var book = entry.book;
+  function sessionTop() {
+    return '<div class="lang-session-top">' +
+      '  <button type="button" class="lang-back" data-lang-back>‹ 返回</button>' +
+      '  <span class="lang-session-book">' + esc(session.book.name) + '</span>' +
+      '</div>';
+  }
+
+  function wireBack() {
+    body().querySelector('[data-lang-back]').addEventListener('click', goHome);
+  }
+
+  function enterAnim() {
+    var cardEl = body().querySelector('[data-lang-card]');
+    if (!cardEl) return;
+    cardEl.classList.remove('is-enter');
+    void cardEl.offsetWidth;
+    cardEl.classList.add('is-enter');
+  }
+
+  /* ---------------- 看词选义（复习 + 新词共用） ---------------- */
+
+  function quizOptions(book, item) {
+    var correct = meaningOf(book, item);
+    var opts = [correct];
+    var seen = {};
+    seen[correct] = true;
+    var items = session.items;
+    var guard = 0;
+    while (opts.length < 4 && guard < 200) {
+      guard += 1;
+      var other = items[Math.floor(Math.random() * items.length)];
+      if (itemId(book, other) === itemId(book, item)) continue;
+      var text = meaningOf(book, other);
+      if (seen[text]) continue;
+      seen[text] = true;
+      opts.push(text);
+    }
+    // 词书太小等极端情况：不足 4 个就用现有选项。
+    var order = shuffle(opts.map(function (text, i) { return { text: text, correct: i === 0 }; }));
+    return order;
+  }
+
+  function showQuiz(kind, entry) {
+    var book = session.book;
     var item = entry.item;
-    var front = cardFront(book, item);
+    session.phase = 'quiz';
+    session.quiz = { kind: kind, entry: entry, options: quizOptions(book, item), locked: false };
+    var word = wordOf(book, item);
     var html =
-      '<div class="lang-session">' +
-      '  <div class="lang-session-top">' +
-      '    <button type="button" class="lang-back" data-lang-back>‹ 返回</button>' +
-      '    <span class="lang-session-book">' + esc(book.name) + (entry.isNew ? ' · 新词' : ' · 复习') + '</span>' +
+      '<div class="lang-session">' + sessionTop() + progressHtml() +
+      '  <div class="lang-card lang-quiz" data-lang-card>' +
+      '    <div class="lang-card-front">' +
+      '      <div class="lang-word' + (book.lang === 'ja' ? ' lang-ja' : '') + (book.id === 'n2k' ? ' lang-kanji' : '') + (book.id === 'n2g' ? ' lang-pattern' : '') + '">' + esc(word) + '</div>' +
+      '      <div class="lang-quiz-speak">' + speakerBtn(word, book.lang, prefs.accent) + '</div>' +
+      '      <div class="lang-front-hint">选出正确的释义' + (kind === 'learn' ? '（连续答对 ' + NEED_STREAK + ' 次学会 · 当前 ' + entry.streak + '）' : '') + '</div>' +
+      '    </div>' +
+      '    <div class="lang-options" role="group" aria-label="释义选项">';
+    session.quiz.options.forEach(function (opt, i) {
+      html += '<button type="button" class="lang-option" data-opt="' + i + '"><i>' + (i + 1) + '</i><span>' + esc(opt.text) + '</span></button>';
+    });
+    html += '    </div>' +
+      (kind === 'review' ? '    <button type="button" class="lang-unknown" data-unknown>不认识</button>' : '') +
       '  </div>' +
-      progressHtml() +
+      '</div>';
+    body().innerHTML = html;
+    wireBack();
+    wireAudio(body());
+    body().querySelectorAll('[data-opt]').forEach(function (btn) {
+      btn.addEventListener('click', function () { pickOption(Number(btn.dataset.opt)); });
+    });
+    var unknown = body().querySelector('[data-unknown]');
+    if (unknown) unknown.addEventListener('click', function () { pickOption(-1); });
+    enterAnim();
+    if (prefs.auto) speak(word, book.lang, prefs.accent);
+  }
+
+  function pickOption(index) {
+    if (!session || session.phase !== 'quiz' || !session.quiz || session.quiz.locked) return;
+    var quiz = session.quiz;
+    var opt = index >= 0 ? quiz.options[index] : null;
+    var correct = !!(opt && opt.correct);
+    quiz.locked = true;
+    var btns = body().querySelectorAll('[data-opt]');
+    btns.forEach(function (btn, i) {
+      btn.disabled = true;
+      if (quiz.options[i].correct) btn.classList.add('is-right');
+    });
+    if (!correct && index >= 0) btns[index].classList.add('is-wrong');
+    var unknown = body().querySelector('[data-unknown]');
+    if (unknown) unknown.disabled = true;
+    var s = session;
+    setTimeout(function () {
+      if (session !== s) return;
+      if (quiz.kind === 'review') resolveReview(quiz.entry, correct);
+      else resolveLearn(quiz.entry, correct);
+    }, correct ? 420 : 900);
+  }
+
+  /* ---------------- 复习 ---------------- */
+
+  function nextReview() {
+    if (!session.reviewQueue.length) {
+      if (session.groups.length) startGroup(0);
+      else renderDone();
+      return;
+    }
+    showQuiz('review', session.reviewQueue[0]);
+  }
+
+  function resolveReview(entry, correct) {
+    var book = session.book;
+    if (correct) {
+      session.reviewQueue.shift();
+      var cards = getData().cards[book.id];
+      // 一次答对 q=4 间隔拉长；答错过 → 重置后 q=3，明天重现。
+      cards[itemId(book, entry.item)] = entry.failed ? sm2(sm2(entry.rec, 1), 3) : sm2(entry.rec, 4);
+      bumpDay(book, 'r');
+      session.revDone += 1;
+      session.done += 1;
+      if (onChange) onChange();
+      nextReview();
+    } else {
+      entry.failed = true;
+      session.again += 1;
+      showDetail('reviewWrong', entry);
+    }
+  }
+
+  /* ---------------- 新词：组内轮转 ---------------- */
+
+  function startGroup(index) {
+    session.groupIndex = index;
+    var items = session.groups[index];
+    session.group = {
+      entries: items.map(function (item) { return { item: item, streak: 0, seen: false, done: false }; }),
+      queue: items.map(function (_, i) { return i; })
+    };
+    nextLearn();
+  }
+
+  function nextLearn() {
+    var group = session.group;
+    if (!group.queue.length) {
+      // 全组学会 → 雅思进拼写自测，其余直接组完成。
+      if (session.book.id === 'ielts') startSpell();
+      else showGroupDone();
+      return;
+    }
+    var idx = group.queue.shift();
+    var entry = group.entries[idx];
+    entry.queueIdx = idx;
+    if (!entry.seen) {
+      entry.seen = true;
+      showDetail('new', entry);
+    } else {
+      showQuiz('learn', entry);
+    }
+  }
+
+  function resolveLearn(entry, correct) {
+    var book = session.book;
+    var group = session.group;
+    if (correct) {
+      entry.streak += 1;
+      if (entry.streak >= NEED_STREAK) {
+        entry.done = true;
+        var cards = getData().cards[book.id];
+        cards[itemId(book, entry.item)] = { ef: 2.5, reps: 1, iv: 1, due: root.LangRecord.dayKey(Date.now() + 86400000) };
+        bumpDay(book, 'n');
+        session.newDone += 1;
+        session.done += 1;
+        if (onChange) onChange();
+      } else {
+        group.queue.push(entry.queueIdx);
+      }
+      nextLearn();
+    } else {
+      entry.streak = 0;
+      session.again += 1;
+      showDetail('wrong', entry);
+    }
+  }
+
+  /* ---------------- 学习卡（首次曝光 / 答错回看） ---------------- */
+
+  function showDetail(mode, entry) {
+    session.phase = 'detail';
+    session.detail = { mode: mode, entry: entry };
+    var book = session.book;
+    var item = entry.item;
+    var word = wordOf(book, item);
+    var hint = mode === 'new' ? '新词 · 先记住它，马上开始测试'
+      : mode === 'wrong' ? '答错了 · 再看一遍，这个词会重新出现'
+      : '没记住 · 再看一遍，稍后重新测试';
+    var html =
+      '<div class="lang-session">' + sessionTop() + progressHtml() +
       '  <div class="lang-card" data-lang-card>' +
-      '    <div class="lang-card-front">' + front + '</div>' +
-      '    <div class="lang-card-answer" data-answer hidden></div>' +
-      '    <button type="button" class="btn lang-reveal" data-reveal>显示答案<span class="lang-key-hint">空格</span></button>' +
-      '    <div class="lang-grades" data-grades hidden>' +
-      '      <button type="button" class="lang-grade is-again" data-grade="1">不认识<span>1 · 马上重现</span></button>' +
-      '      <button type="button" class="lang-grade is-hard" data-grade="3">模糊<span>2 · 尽快复习</span></button>' +
-      '      <button type="button" class="lang-grade is-good" data-grade="4">认识<span>3 · 间隔拉长</span></button>' +
+      '    <p class="lang-detail-hint' + (mode === 'new' ? '' : ' is-warn') + '">' + hint + '</p>' +
+      '    <div class="lang-card-front">' +
+      '      <div class="lang-word' + (book.lang === 'ja' ? ' lang-ja' : '') + (book.id === 'n2k' ? ' lang-kanji' : '') + (book.id === 'n2g' ? ' lang-pattern' : '') + '">' + esc(word) + '</div>' +
+      '    </div>' +
+      '    <div class="lang-card-answer">' + cardAnswer(book, item) + '</div>' +
+      '    <button type="button" class="btn lang-reveal" data-detail-go>' +
+      (mode === 'new' ? '记住了，开始测试' : '记住了，继续') + '<span class="lang-key-hint">空格</span></button>' +
+      '  </div>' +
+      '</div>';
+    body().innerHTML = html;
+    wireBack();
+    wireAudio(body());
+    body().querySelector('[data-detail-go]').addEventListener('click', detailContinue);
+    enterAnim();
+    if (prefs.auto) speak(word, book.lang, prefs.accent);
+  }
+
+  function detailContinue() {
+    if (!session || session.phase !== 'detail' || !session.detail) return;
+    var d = session.detail;
+    session.detail = null;
+    if (d.mode === 'reviewWrong') {
+      // 答错的复习词挪到队尾，稍后重现。
+      session.reviewQueue.shift();
+      session.reviewQueue.push(d.entry);
+      nextReview();
+    } else {
+      session.group.queue.push(d.entry.queueIdx);
+      nextLearn();
+    }
+  }
+
+  /* ---------------- 拼写自测（雅思，每组学完） ---------------- */
+
+  function startSpell() {
+    session.spell = {
+      list: session.group.entries.map(function (e) { return e.item; }),
+      index: 0,
+      hintLen: 0
+    };
+    renderSpell();
+  }
+
+  function renderSpell() {
+    session.phase = 'spell';
+    var sp = session.spell;
+    var item = sp.list[sp.index];
+    sp.hintLen = 0;
+    var html =
+      '<div class="lang-session">' + sessionTop() + progressHtml() +
+      '  <div class="lang-card lang-spell" data-lang-card>' +
+      '    <p class="lang-detail-hint">拼写自测 · 第 ' + (sp.index + 1) + ' / ' + sp.list.length + ' 词（本组刚学）</p>' +
+      '    <div class="lang-spell-meaning">' + esc(meaningOf(session.book, item)) + '</div>' +
+      '    <div class="lang-quiz-speak">' + speakerBtn(item.w, 'en', prefs.accent) + '</div>' +
+      '    <p class="lang-spell-hint" data-spell-hint aria-live="polite">' + spellMask(item.w, 0) + '</p>' +
+      '    <form class="lang-spell-form" data-spell-form>' +
+      '      <input type="text" class="lang-spell-input" data-spell-input autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="拼写单词" placeholder="听发音，拼出单词">' +
+      '      <button type="submit" class="btn lang-start">提交</button>' +
+      '    </form>' +
+      '    <div class="lang-spell-tools">' +
+      '      <button type="button" class="lang-unknown" data-spell-tip>提示一个字母</button>' +
+      '      <button type="button" class="lang-unknown" data-spell-skip>不会，看答案</button>' +
       '    </div>' +
       '  </div>' +
       '</div>';
     body().innerHTML = html;
-    body().querySelector('[data-lang-back]').addEventListener('click', function () { renderHome(); });
-    body().querySelector('[data-reveal]').addEventListener('click', reveal);
-    body().querySelectorAll('[data-grade]').forEach(function (btn) {
-      btn.addEventListener('click', function () { grade(Number(btn.dataset.grade)); });
-    });
+    wireBack();
     wireAudio(body());
-    var cardEl = body().querySelector('[data-lang-card]');
-    cardEl.classList.remove('is-enter');
-    // 强制 reflow 后加类触发入场动画（仅 opacity/transform，合成器完成）
-    void cardEl.offsetWidth;
-    cardEl.classList.add('is-enter');
+    var input = body().querySelector('[data-spell-input]');
+    body().querySelector('[data-spell-form]').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      checkSpell(input.value);
+    });
+    body().querySelector('[data-spell-tip]').addEventListener('click', function () {
+      var sp2 = session.spell;
+      if (sp2.hintLen < sp2.list[sp2.index].w.length) sp2.hintLen += 1;
+      body().querySelector('[data-spell-hint]').textContent = spellMask(sp2.list[sp2.index].w, sp2.hintLen);
+      input.focus();
+    });
+    body().querySelector('[data-spell-skip]').addEventListener('click', function () { spellResult(false, true); });
+    enterAnim();
+    if (prefs.auto) speak(item.w, 'en', prefs.accent);
+    input.focus();
   }
+
+  function spellMask(word, hintLen) {
+    var out = '';
+    for (var i = 0; i < word.length; i += 1) {
+      var ch = word.charAt(i);
+      if (i < hintLen || ch === '-' || ch === ' ' || ch === '\'') out += ch;
+      else out += '_';
+      if (i < word.length - 1) out += ' ';
+    }
+    return out;
+  }
+
+  function checkSpell(value) {
+    if (!session || session.phase !== 'spell') return;
+    var item = session.spell.list[session.spell.index];
+    var ok = String(value).trim().toLowerCase() === item.w.toLowerCase();
+    spellResult(ok, false);
+  }
+
+  function spellResult(ok, skipped) {
+    session.phase = 'spellResult';
+    var sp = session.spell;
+    var item = sp.list[sp.index];
+    if (ok) session.spellDone += 1;
+    else session.spellMiss += 1;
+    var card = body().querySelector('[data-lang-card]');
+    var form = card.querySelector('[data-spell-form]');
+    var tools = card.querySelector('.lang-spell-tools');
+    if (form) form.remove();
+    if (tools) tools.remove();
+    var box = document.createElement('div');
+    box.className = 'lang-spell-verdict' + (ok ? ' is-ok' : ' is-bad');
+    box.innerHTML =
+      '<p>' + (ok ? '✓ 拼写正确' : skipped ? '答案' : '✗ 拼写不对，正确拼写') + '</p>' +
+      '<b>' + esc(item.w) + '</b>' +
+      (item.p ? '<span class="lang-phonetic">/' + esc(item.p) + '/</span>' : '') +
+      '<button type="button" class="btn lang-reveal" data-spell-next>' +
+      (sp.index + 1 < sp.list.length ? '下一个' : '完成本组') + '<span class="lang-key-hint">空格</span></button>';
+    card.appendChild(box);
+    body().querySelector('[data-spell-next]').addEventListener('click', spellNext);
+    if (!ok) speak(item.w, 'en', prefs.accent);
+  }
+
+  function spellNext() {
+    if (!session || session.phase !== 'spellResult') return;
+    session.spell.index += 1;
+    if (session.spell.index < session.spell.list.length) renderSpell();
+    else showGroupDone();
+  }
+
+  function advanceButton() {
+    var btn = body().querySelector('[data-spell-next]') || body().querySelector('[data-group-next]');
+    if (btn) btn.click();
+  }
+
+  /* ---------------- 组完成 / 全部完成 ---------------- */
+
+  function showGroupDone() {
+    session.phase = 'groupDone';
+    var last = session.groupIndex + 1 >= session.groups.length;
+    var spellLine = session.book.id === 'ielts'
+      ? '<p class="lang-done-stats">拼写自测：对 <b>' + session.spellDone + '</b> · 错 <b>' + session.spellMiss + '</b></p>' : '';
+    body().innerHTML =
+      '<div class="lang-session">' + sessionTop() + progressHtml() +
+      '  <div class="lang-done">' +
+      '    <div class="lang-done-mark">✓</div>' +
+      '    <h3>第 ' + (session.groupIndex + 1) + ' 组完成</h3>' +
+      '    <p class="lang-done-stats">本组 ' + session.groups[session.groupIndex].length + ' 词全部学会</p>' + spellLine +
+      '    <div class="lang-done-actions">' +
+      '      <button type="button" class="btn lang-start" data-group-next>' + (last ? '查看今日总结' : '继续下一组') + '<span class="lang-key-hint">空格</span></button>' +
+      '    </div>' +
+      '  </div>' +
+      '</div>';
+    wireBack();
+    body().querySelector('[data-group-next]').addEventListener('click', function () {
+      // 拼写计数按组清零，避免累计到下一组。
+      session.spellDone = 0;
+      session.spellMiss = 0;
+      if (last) renderDone();
+      else startGroup(session.groupIndex + 1);
+    });
+  }
+
+  function renderDone() {
+    view = 'done';
+    var s = session;
+    var streak = streakDays(getData().days || {});
+    body().innerHTML =
+      '<div class="lang-done">' +
+      '  <div class="lang-done-mark">✓</div>' +
+      '  <h3>今日任务完成</h3>' +
+      '  <p class="lang-done-stats">新学 <b>' + s.newDone + '</b> 词 · 复习 <b>' + s.revDone + '</b> 词' +
+      (s.again ? ' · 答错重现 <b>' + s.again + '</b> 次' : '') + '</p>' +
+      '  <p class="lang-done-streak">已连续打卡 ' + streak + ' 天</p>' +
+      '  <div class="lang-done-actions">' +
+      '    <button type="button" class="btn" data-done-listen>♪ 随身听巩固</button>' +
+      '    <button type="button" class="btn" data-done-home>返回书目</button>' +
+      '    <button type="button" class="btn lang-start" data-done-close>完成</button>' +
+      '  </div>' +
+      '</div>';
+    var book = s.book;
+    body().querySelector('[data-done-listen]').addEventListener('click', function () { openListen(book); });
+    body().querySelector('[data-done-home]').addEventListener('click', goHome);
+    body().querySelector('[data-done-close]').addEventListener('click', close);
+    session = null;
+  }
+
+  /* ---------------- 学习卡内容 ---------------- */
 
   function wireAudio(scope) {
     scope.querySelectorAll('[data-speak]').forEach(function (btn) {
       btn.addEventListener('click', function (ev) {
         ev.stopPropagation();
-        speak(btn.dataset.speak, btn.dataset.lang || 'en', btn.dataset.accent || 'us');
+        speak(btn.dataset.speak, btn.dataset.lang || 'en', btn.dataset.accent || prefs.accent);
       });
     });
   }
 
   function speakerBtn(text, lang, accent, label) {
     return '<button type="button" class="lang-speak" data-speak="' + esc(text) + '" data-lang="' + lang +
-      '" data-accent="' + (accent || 'us') + '" aria-label="播放发音' + (label ? '（' + label + '）' : '') + '">' +
+      '" data-accent="' + (accent || prefs.accent) + '" aria-label="播放发音' + (label ? '（' + label + '）' : '') + '">' +
       '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4Z"/>' +
       '<path d="M16.5 8.5a5 5 0 0 1 0 7M18.8 6a8.4 8.4 0 0 1 0 12"/></svg>' +
       (label ? '<i>' + esc(label) + '</i>' : '') + '</button>';
-  }
-
-  function cardFront(book, item) {
-    if (book.id === 'ielts') {
-      return '<div class="lang-word">' + esc(item.w) + '</div>' +
-        '<div class="lang-front-hint">先回忆词义与读音，再显示答案</div>';
-    }
-    if (book.id === 'n2v') {
-      return '<div class="lang-word lang-ja">' + esc(item.w) + '</div>' +
-        '<div class="lang-front-hint">先回忆读音与词义</div>';
-    }
-    if (book.id === 'n2k') {
-      return '<div class="lang-word lang-kanji">' + esc(item.ch) + '</div>' +
-        '<div class="lang-front-hint">先回忆音读 / 训读与含义</div>';
-    }
-    return '<div class="lang-word lang-ja lang-pattern">' + esc(item.pattern) + '</div>' +
-      '<div class="lang-front-hint">先回忆接续与含义</div>';
   }
 
   function exampleHtml(book, ex) {
@@ -537,68 +995,271 @@ window.LangStudy = (function () {
     return html;
   }
 
-  function reveal() {
-    if (!session || session.revealed) return;
-    session.revealed = true;
-    var answer = body().querySelector('[data-answer]');
-    answer.innerHTML = cardAnswer(session.current.book, session.current.item);
-    answer.hidden = false;
-    body().querySelector('[data-reveal]').hidden = true;
-    body().querySelector('[data-grades]').hidden = false;
-    wireAudio(answer);
-    // 展开答案后自动读一遍单词（例句发音手动点）
-    var book = session.current.book;
-    var item = session.current.item;
-    if (book.id === 'ielts') speak(item.w, 'en', 'us');
-    else if (book.id === 'n2v') speak(item.w, 'ja');
-    else if (book.id === 'n2k') speak(item.ch, 'ja');
-  }
+  /* ---------------- 随身听 ---------------- */
 
-  function grade(q) {
-    if (!session || !session.revealed) return;
-    var entry = session.current;
-    var book = entry.book;
-    var prog = getData();
-    var cards = prog.cards[book.id];
-    var id = itemId(book, entry.item);
-    var prev = cards[id] || null;
-    var next = sm2(prev, q);
-    cards[id] = next;
-    var day = today();
-    if (!prog.days[day]) prog.days[day] = {};
-    if (!prog.days[day][book.id]) prog.days[day][book.id] = { n: 0, r: 0 };
-    if (entry.isNew) { prog.days[day][book.id].n += 1; session.newDone += 1; }
-    else { prog.days[day][book.id].r += 1; session.revDone += 1; }
-    // 新词第一次就答错：仍算学过（有记录），但今天内重现
-    if (q < 3) {
-      session.again += 1;
-      session.queue.push({ book: book, item: entry.item, isNew: false });
-      session.total += 1;
+  var activeAudio = null;
+  var activeAudioFin = null;
+
+  function stopListenAudio() {
+    if (activeAudio) {
+      try { activeAudio.pause(); } catch (err) { /* ignore */ }
+      activeAudio = null;
     }
-    session.done += 1;
-    if (onChange) onChange();
-    nextCard();
+    if (activeAudioFin) { var fin = activeAudioFin; activeAudioFin = null; fin(false); }
   }
 
-  function renderDone() {
-    view = 'done';
-    var s = session;
-    var streak = streakDays(getData().days || {});
-    body().innerHTML =
-      '<div class="lang-done">' +
-      '  <div class="lang-done-mark">✓</div>' +
-      '  <h3>今日任务完成</h3>' +
-      '  <p class="lang-done-stats">新学 <b>' + s.newDone + '</b> 张 · 复习 <b>' + s.revDone + '</b> 张' +
-      (s.again ? ' · 重现 <b>' + s.again + '</b> 次' : '') + '</p>' +
-      '  <p class="lang-done-streak">已连续打卡 ' + streak + ' 天</p>' +
-      '  <div class="lang-done-actions">' +
-      '    <button type="button" class="btn" data-done-home>返回书目</button>' +
-      '    <button type="button" class="btn lang-start" data-done-close>完成</button>' +
+  // 播一段音频，结束 / 失败 / 被打断都 resolve；随身听用。
+  function playUrl(url, rate) {
+    return new Promise(function (resolve) {
+      var a;
+      try { a = new Audio(url); } catch (err) { resolve(false); return; }
+      var done = false;
+      function fin(ok) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (activeAudio === a) { activeAudio = null; activeAudioFin = null; }
+        try { a.pause(); } catch (err) { /* ignore */ }
+        resolve(ok);
+      }
+      var timer = setTimeout(function () { fin(false); }, 20000);
+      a.onended = function () { fin(true); };
+      a.onerror = function () { fin(false); };
+      try { a.playbackRate = rate || 1; } catch (err) { /* ignore */ }
+      activeAudio = a;
+      activeAudioFin = fin;
+      a.play().catch(function () { fin(false); });
+    });
+  }
+
+  function ttsPlay(text, lang, rate) {
+    return new Promise(function (resolve) {
+      if (!root.speechSynthesis || !text) { resolve(false); return; }
+      var u = new SpeechSynthesisUtterance(text);
+      u.lang = lang === 'ja' ? 'ja-JP' : lang === 'zh' ? 'zh-CN' : 'en-US';
+      u.rate = rate || 1;
+      var done = false;
+      function fin() {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(true);
+      }
+      var timer = setTimeout(fin, 20000);
+      u.onend = fin;
+      u.onerror = fin;
+      try { root.speechSynthesis.speak(u); } catch (err) { fin(); }
+    });
+  }
+
+  function wordAudioSeg(word, lang) {
+    return function (rate) {
+      return playUrl(audioUrl(word, lang, prefs.accent), rate).then(function (ok) {
+        if (!ok) return ttsPlay(word, lang === 'ja' ? 'ja' : 'en', rate);
+      });
+    };
+  }
+
+  function openListen(book) {
+    var btn = overlay.querySelector('[data-book="' + book.id + '"] [data-listen-open]');
+    if (btn) { btn.disabled = true; }
+    loadBook(book).then(function (data) {
+      if (btn) btn.disabled = false;
+      if (!overlay) return;
+      var items = bookItems(book, data);
+      var cards = getData().cards[book.id] || {};
+      var learned = items.filter(function (item) { return !!cards[itemId(book, item)]; });
+      var preview = !learned.length;
+      var playlist = preview ? items.slice(0, 20) : learned;
+      if (!playlist.length) { notice('这本书还没有可播放的词', false); return; }
+      stopAllAudio();
+      session = null;
+      listen = {
+        book: book,
+        items: playlist,
+        preview: preview,
+        index: 0,
+        playing: false,
+        gen: 0
+      };
+      view = 'listen';
+      renderListen();
+    }).catch(function (err) {
+      if (btn) btn.disabled = false;
+      notice(err.message, true);
+    });
+  }
+
+  function renderListen() {
+    var book = listen.book;
+    var modes = [
+      { id: 'basic', name: '基础', desc: '单词 + 释义' },
+      { id: 'adv', name: '进阶', desc: '单词 + 释义 + 例句' },
+      { id: 'fast', name: '速刷', desc: '只播单词' }
+    ];
+    var html =
+      '<div class="lang-session">' +
+      '  <div class="lang-session-top">' +
+      '    <button type="button" class="lang-back" data-lang-back>‹ 返回</button>' +
+      '    <span class="lang-session-book">' + esc(book.name) + ' · 随身听 · ' + (listen.preview ? '预习未学前 20 词' : '复习已学 ' + listen.items.length + ' 词') + '</span>' +
       '  </div>' +
+      '  <div class="lang-listen-modes" role="group" aria-label="随身听模式">';
+    modes.forEach(function (m) {
+      html += '<button type="button" class="lang-pill lang-listen-mode' + (prefs.listenMode === m.id ? ' is-on' : '') +
+        '" data-lmode="' + m.id + '" aria-pressed="' + (prefs.listenMode === m.id) + '"><b>' + m.name + '</b><span>' + m.desc + '</span></button>';
+    });
+    html += '  </div>' +
+      '  <div class="lang-card lang-listen-card" data-lang-card><div data-listen-word></div></div>' +
+      '  <div class="lang-listen-controls">' +
+      '    <button type="button" class="lang-listen-ctl" data-lprev aria-label="上一个">⏮</button>' +
+      '    <button type="button" class="lang-listen-ctl is-main" data-ltoggle aria-label="播放">▶</button>' +
+      '    <button type="button" class="lang-listen-ctl" data-lnext aria-label="下一个">⏭</button>' +
+      '    <label class="lang-listen-speed">倍速 <select data-lspeed aria-label="播放倍速">' +
+      [0.75, 1, 1.25, 1.5].map(function (v) {
+        return '<option value="' + v + '"' + (prefs.listenSpeed === v ? ' selected' : '') + '>' + v + '×</option>';
+      }).join('') + '</select></label>' +
+      '    <label class="lang-pref-check"><input type="checkbox" data-lloop' + (prefs.listenLoop ? ' checked' : '') + '> 循环</label>' +
+      '    <span class="lang-listen-pos" data-lpos></span>' +
+      '  </div>' +
+      '  <p class="lang-credit">基础 / 进阶模式中文释义与例句译文由系统语音朗读；单词与例句发音来自有道公开接口，失败自动回退系统语音。空格播放/暂停，← → 切词。</p>' +
       '</div>';
-    body().querySelector('[data-done-home]').addEventListener('click', renderHome);
-    body().querySelector('[data-done-close]').addEventListener('click', close);
-    session = null;
+    body().innerHTML = html;
+    wireBack();
+    body().querySelectorAll('[data-lmode]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        prefs.listenMode = btn.dataset.lmode;
+        savePrefs();
+        body().querySelectorAll('[data-lmode]').forEach(function (b) {
+          var on = b.dataset.lmode === prefs.listenMode;
+          b.classList.toggle('is-on', on);
+          b.setAttribute('aria-pressed', String(on));
+        });
+        restartListenWord();
+      });
+    });
+    body().querySelector('[data-ltoggle]').addEventListener('click', toggleListen);
+    body().querySelector('[data-lprev]').addEventListener('click', function () { listenSkip(-1); });
+    body().querySelector('[data-lnext]').addEventListener('click', function () { listenSkip(1); });
+    body().querySelector('[data-lspeed]').addEventListener('change', function (ev) {
+      prefs.listenSpeed = Number(ev.target.value) || 1;
+      savePrefs();
+      restartListenWord();
+    });
+    body().querySelector('[data-lloop]').addEventListener('change', function (ev) {
+      prefs.listenLoop = ev.target.checked;
+      savePrefs();
+    });
+    renderListenWord();
+    enterAnim();
+  }
+
+  function renderListenWord() {
+    if (!listen || view !== 'listen') return;
+    var book = listen.book;
+    var item = listen.items[listen.index];
+    var word = wordOf(book, item);
+    var html =
+      '<div class="lang-card-front">' +
+      '  <div class="lang-word' + (book.lang === 'ja' ? ' lang-ja' : '') + (book.id === 'n2k' ? ' lang-kanji' : '') + (book.id === 'n2g' ? ' lang-pattern' : '') + '">' + esc(word) + '</div>' +
+      (book.id === 'ielts' && item.p ? '<div class="lang-phonetic">/' + esc(item.p) + '/</div>' : '') +
+      (book.id === 'n2v' ? '<div class="lang-reading">' + esc(item.r) + '</div>' : '') +
+      '  <div class="lang-quiz-speak">' + speakerBtn(word, book.lang, prefs.accent) + '</div>' +
+      '</div>' +
+      '<p class="lang-zh-meaning">' + esc(meaningOf(book, item)) + '</p>';
+    if (prefs.listenMode === 'adv' && item.ex && item.ex.length) {
+      html += '<ul class="lang-exs">' + exampleHtml(book, item.ex[0]) + '</ul>';
+    }
+    var box = body().querySelector('[data-listen-word]');
+    box.innerHTML = html;
+    wireAudio(box);
+    body().querySelector('[data-lpos]').textContent = (listen.index + 1) + ' / ' + listen.items.length;
+  }
+
+  function listenSegments(item) {
+    var book = listen.book;
+    var word = wordOf(book, item);
+    var zh = meaningOf(book, item);
+    var segs = [wordAudioSeg(word, book.lang)];
+    if (prefs.listenMode === 'fast') return segs;
+    segs.push(function (rate) { return ttsPlay(zh, 'zh', rate); });
+    if (prefs.listenMode === 'adv' && item.ex && item.ex.length) {
+      var ex = item.ex[0];
+      var exText = book.lang === 'en' ? ex.en : ex.ja;
+      segs.push(wordAudioSeg(exText, book.lang));
+      if (ex.zh) segs.push(function (rate) { return ttsPlay(ex.zh, 'zh', rate); });
+    }
+    return segs;
+  }
+
+  function listenStep(gen) {
+    if (!listen || gen !== listen.gen || !listen.playing) return;
+    var item = listen.items[listen.index];
+    renderListenWord();
+    var rate = prefs.listenSpeed;
+    var chain = Promise.resolve();
+    listenSegments(item).forEach(function (seg) {
+      chain = chain.then(function () {
+        if (!listen || gen !== listen.gen || !listen.playing) return undefined;
+        return seg(rate);
+      });
+    });
+    chain.then(function () {
+      if (!listen || gen !== listen.gen || !listen.playing) return;
+      var gap = prefs.listenMode === 'fast' ? 300 : 700;
+      setTimeout(function () {
+        if (!listen || gen !== listen.gen || !listen.playing) return;
+        if (listen.index + 1 >= listen.items.length) {
+          if (prefs.listenLoop) listen.index = 0;
+          else {
+            listen.playing = false;
+            updateListenToggle();
+            notice('随身听播放完成', false);
+            return;
+          }
+        } else {
+          listen.index += 1;
+        }
+        listenStep(gen);
+      }, gap / rate);
+    });
+  }
+
+  function updateListenToggle() {
+    if (!overlay || view !== 'listen') return;
+    var btn = body().querySelector('[data-ltoggle]');
+    if (!btn) return;
+    btn.textContent = listen && listen.playing ? '⏸' : '▶';
+    btn.setAttribute('aria-label', listen && listen.playing ? '暂停' : '播放');
+  }
+
+  function toggleListen() {
+    if (!listen) return;
+    if (listen.playing) {
+      listen.playing = false;
+      listen.gen += 1;
+      stopListenAudio();
+      try { if (root.speechSynthesis) root.speechSynthesis.cancel(); } catch (err) { /* ignore */ }
+    } else {
+      listen.playing = true;
+      listen.gen += 1;
+      listenStep(listen.gen);
+    }
+    updateListenToggle();
+  }
+
+  function restartListenWord() {
+    if (!listen || !listen.playing) { renderListenWord(); return; }
+    listen.gen += 1;
+    stopListenAudio();
+    try { if (root.speechSynthesis) root.speechSynthesis.cancel(); } catch (err) { /* ignore */ }
+    listenStep(listen.gen);
+  }
+
+  function listenSkip(delta) {
+    if (!listen) return;
+    var n = listen.items.length;
+    listen.index = (listen.index + delta + n) % n;
+    restartListenWord();
   }
 
   return {
