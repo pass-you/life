@@ -6,6 +6,18 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 互联：照片（33+ 媒体权限 / ≤32 存储读）、短信、电话状态、麦克风/摄像头（页面 getUserMedia）。
+         全部运行时申请；≤P 接收文件写公共 Downloads 需存储写权限（Q+ 由 MediaStore 自有项豁免）。 -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
     <application
         android:allowBackup="true"
         android:enableOnBackInvokedCallback="true"
@@ -40,6 +52,15 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/cast_accessibility" />
+        </service>
+        <service
+            android:name=".CastNotifyListener"
+            android:exported="false"
+            android:label="@string/cast_notify_listener_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
         </service>
         <provider
             android:name="androidx.core.content.FileProvider"

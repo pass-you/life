@@ -201,7 +201,7 @@ python serve.py --host 0.0.0.0  # 允许局域网访问
 - 只需要 Python 3.8+，不需要安装任何包。
 - 「找电影」不走这个服务：浏览器直接请求片源，所以页面用 `file://` 打开、用别的静态端口打开、或托管在 GitHub Pages 上都能用；服务没启动只影响它自己托管页面这件事。
 - 「音乐」的在线曲库同样不走这个服务：浏览器直连 `itunes.apple.com`，`file://`、任意静态端口、GitHub Pages 上都能用；打开日页面时也会在空闲时段预热音乐首屏。**本地音乐库**在 serve.py / 桌面版 / 安卓 App 里走各自的音频通道；serve.py 另起一个局域网只读音乐服务（默认端口 8766，`--no-lan` 关闭、`--lan-port` 换端口），凭配对码供其他设备拉取音频，绝不暴露日记与图片。
-- 「投屏」依赖本地服务或桌面版内置的投屏枢纽（`cast_hub.py`）：本机页面走主站端口回环 + Origin 校验，手机凭 6 位配对码走局域网端口（默认 8766，与音乐互取同端口不同路径）；电脑屏幕采集需要 Pillow（`pip install pillow`，桌面安装包已内置），无 Pillow 时投屏面板如实提示、手机投电脑不受影响。
+- 「互联」依赖本地服务或桌面版内置的枢纽（`cast_hub.py`）：本机页面走主站端口回环 + Origin 校验，手机凭 6 位配对码走局域网端口（默认 8766，与音乐互取同端口不同路径）；电脑屏幕采集需要 Pillow（`pip install pillow`，桌面安装包已内置），无 Pillow 时投屏面板如实提示、手机投电脑不受影响。电脑系统声音采集走 Windows WASAPI 环回（标准库 ctypes，无需额外依赖），无声卡 / 格式不符时面板如实提示并可改用页面「共享屏幕音频」兜底；剪贴板读写走 Win32 剪贴板 API。安卓端通知同步需用户在系统设置授予「通知使用权」，短信 / 来电 / 照片 / 麦克风 / 摄像头按需运行时授权；Android 10+ 剪贴板同步仅 App 前台生效。
 - 打开日页面时会在空闲时段**预热**找电影的首屏（预热的正是稍后全屏页会随机落到的那一页），点胶片按钮时列表已在内存里，不用等接口往返。
 - 找电影**不再依赖** `serve.py`：片源直连 TMDB，所以页面放在 GitHub Pages 等远端 https 站点、或用 `file://` 直接打开时，找电影一样能用。
 - 不填 Key 也能用（Cinemeta 英文全量片库）。想要中文片名 / 简介，就填一次免费的 TMDB API Key：在 www.themoviedb.org 注册后进「设置 → API」，复制「API Key (v3 auth)」粘进右上角的「Key」面板即可。Key 同时存在浏览器 localStorage 和日历 MD 文件的头部行（`- TMDB Key：…`），换浏览器或清理站点数据后，只要导入同一个 MD 就会自动恢复；Key 失效时仍会自动退回英文片库，不会变成死路。文件头部是明文 Key，分享或公开该文件前请先清除 Key。
@@ -214,7 +214,7 @@ python serve.py --host 0.0.0.0  # 允许局域网访问
 ```
 index.html             页面骨架（顶栏、设置入口、状态提示条、主题色、页脚）
 serve.py               本地服务：静态托管 + 本机停止接口（不代理任何第三方数据）
-cast_hub.py            投屏枢纽：WebSocket 中继 + 配对鉴权 + 电脑采帧（Pillow）+ 输入注入（SendInput），serve.py 与桌面版共用
+cast_hub.py            互联枢纽：WebSocket 中继 + 配对鉴权 + 电脑采帧（Pillow）+ 输入注入（SendInput）+ 剪贴板 / 文件 / 照片 RPC / 事件 / WASAPI 环回音频，serve.py 与桌面版共用
 assets/style.css       全部样式与响应式布局
 assets/app.js          路由、日历计算、Markdown 读写、文件同步、主题色
 assets/github-sync.js  GitHub 私有仓库同步（PAT、探测、拉取、推送、正文摘要）
@@ -230,7 +230,7 @@ assets/film-identity.js 同一部片的认定、合并与唯一化（页面与�
 assets/film-record.js  收藏的 MD 行解析 / 生成 ＋ 电影笔记章节块解析 / 生成（导入导出与测试共用）
 assets/plan-record.js  计划（含阶段子计划）的 MD 块解析 / 生成与倒计时文案
 assets/plan-graph.js   计划图谱：对齐 MiCo 知识图谱的力导向引擎与图谱二级页（按需注入，不随启动加载）
-assets/cast.js         投屏面板：配对 / 设备列表 / 帧渲染 / 指针键盘转发（网页与安卓壳共用）
+assets/cast.js         互联面板：投屏 / 剪贴板 / 文件 / 照片 / 通知 / 声音 / 遥控 / 摄像头分页签（网页与安卓壳共用）
 assets/favicon.svg     站点图标
 assets/vendor/         Vditor（IR 编辑器）、marked（回顾解析）与 DOMPurify（安全过滤）；KaTeX 字体只保留 woff2（三端内核均支持，ttf/woff 冗余已裁剪）
 ```

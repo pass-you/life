@@ -1,26 +1,52 @@
-/*! cast.js —— 投屏：手机与电脑互相投屏、互相操作
+/*! cast.js —— 互联：投屏 / 剪贴板 / 文件 / 照片 / 通知 / 声音 / 遥控 / 摄像头
  *
  * 架构（仿 scrcpy / Deskreen 的局域网模型，零外部依赖）：
- *   PC 上的本地服务内置投屏枢纽（cast_hub.py，WebSocket 中继 + 配对码）。
+ *   PC 上的本地服务内置互联枢纽（cast_hub.py，WebSocket 中继 + 配对码）。
  *   - 本机页面：ws://127.0.0.1:<port>/api/cast/hub（hello/ui）
  *   - 安卓 App：凭面板上的 6 位配对码连 ws://<电脑IP>:8766/api/cast/hub
  *   - 电脑屏幕：枢纽 ImageGrab 采帧 → 观看端；手机屏幕：MediaProjection 采帧 → 枢纽 → 页面
  *   - 操作：页面指针/键盘事件 → 枢纽 → 手机无障碍服务；手机触摸 → 枢纽 → SendInput
+ *   - 安卓页面的遥控/声音/摄像头/文件页签：另开一条直连 WS（join 为 phone 角色），
+ *     与 CastService 的屏幕流互不干扰。
  *
  * 入口与记账同款小圆按钮（app.js castEntryMarkup），全屏面板与主题色一致。
  * 浏览器（非壳）里：可观看手机 / 被手机观看需本地服务在跑；
  * 「把本机屏幕投出去」仅桌面壳可用（浏览器无屏幕采集权限，如实提示）。
+ * 协议契约见 cast-v2-contract：新增消息按契约字段收发，旧枢纽无新字段时优雅降级。
  */
 (function () {
   'use strict';
 
   var root = window;
   var session = null;          // 当前打开的面板
-  var uiWs = null;             // 页面 → 枢纽
+  var uiWs = null;             // 页面 → 枢纽（PC/浏览器）
   var state = null;            // 枢纽广播的最新状态
   var reconnectTimer = null;
   var PEERS_KEY = 'life.cast.peers';
+  var REMOTE_BTNS_KEY = 'life.cast.remoteButtons';
+  var REMOTE_SENS_KEY = 'life.cast.remoteSens';
   var FRAME_MAGIC = [0x4c, 0x43, 0x46, 0x31]; // 'LCF1'
+  var LCTX_MAGIC = [0x4c, 0x43, 0x54, 0x58];  // 'LCTX' 文件分片
+  var LCA1_MAGIC = [0x4c, 0x43, 0x41, 0x31];  // 'LCA1' 手机麦克风 16k 单声道
+  var LCA2_MAGIC = [0x4c, 0x43, 0x41, 0x32];  // 'LCA2' 电脑声音 48k 立体声
+  var CHUNK_SIZE = 512 * 1024;
+
+  // 消息/二进制分发与清理注册表：每次 open() 重建，close() 全部释放（无泄漏）。
+  var hubMsgHandlers = [];
+  var hubBinHandlers = [];
+  var phoneMsgHandlers = [];
+  var phoneBinHandlers = [];
+  var cleanups = [];
+
+  // 安卓直连 WS（遥控/声音/摄像头/文件共用一条）。
+  var phoneWs = null;
+  var phoneTimer = null;
+  var phoneJoinedFlag = false;
+  var phoneAllowFlag = false;
+  var phoneFatal = '';
+  var phoneWant = false;
+  var phonePeerKey = '';
+  var connStatusEl = null;
 
   /* ---------------- 工具 ---------------- */
 
@@ -76,6 +102,236 @@
     return null;
   }
 
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  function hexId() {
+    var s = '';
+    for (var i = 0; i < 8; i += 1) s += '0123456789abcdef'[Math.floor(Math.random() * 16)];
+    return s;
+  }
+
+  function magicMatch(bytes, magic) {
+    if (bytes.length < 4) return false;
+    for (var i = 0; i < 4; i += 1) if (bytes[i] !== magic[i]) return false;
+    return true;
+  }
+
+  function fmtSize(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+    return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return '';
+    var n = Number(ts);
+    if (n < 1e12) n *= 1000; // 兼容秒级时间戳
+    var d = new Date(n);
+    function p(x) { return (x < 10 ? '0' : '') + x; }
+    return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+           p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+
+  /* ---------------- 二进制帧 ---------------- */
+
+  // LCTX：4 字节魔数 + 8 字节 ASCII hex id + u32be 序号 + payload（≤512KB）。
+  function lctxFrame(id, seq, payload) {
+    var out = new Uint8Array(16 + payload.length);
+    out.set(LCTX_MAGIC, 0);
+    for (var i = 0; i < 8; i += 1) out[4 + i] = id.charCodeAt(i);
+    new DataView(out.buffer).setUint32(12, seq, false);
+    out.set(payload, 16);
+    return out.buffer;
+  }
+
+  function parseLctx(bytes) {
+    if (bytes.length < 16 || !magicMatch(bytes, LCTX_MAGIC)) return null;
+    var id = '';
+    for (var i = 0; i < 8; i += 1) id += String.fromCharCode(bytes[4 + i]);
+    var seq = ((bytes[12] << 24) | (bytes[13] << 16) | (bytes[14] << 8) | bytes[15]) >>> 0;
+    return { id: id, seq: seq, payload: bytes.subarray(16) };
+  }
+
+  // LCF1：u16be 宽 + u16be 高 + JPEG（摄像头页签直接发在控制连接上）。
+  function lcf1Frame(w, h, jpeg) {
+    var out = new Uint8Array(8 + jpeg.length);
+    out.set(FRAME_MAGIC, 0);
+    out[4] = (w >> 8) & 255; out[5] = w & 255;
+    out[6] = (h >> 8) & 255; out[7] = h & 255;
+    out.set(jpeg, 8);
+    return out.buffer;
+  }
+
+  /* ---------------- 音频 ---------------- */
+
+  // PCM 排队播放器：固定输入采样率/声道，输出按 AudioContext 实际采样率线性重采样。
+  // jitter ~120ms；积压超过 0.6s 时重置时钟，避免延迟越滚越大。
+  function makePcmPlayer(rate, channels) {
+    var ac = null, next = 0;
+    function push(pcm) {
+      if (!ac) return;
+      var frames = Math.floor(pcm.length / 2 / channels);
+      if (!frames) return;
+      var dv = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+      var outRate = ac.sampleRate;
+      var ratio = rate / outRate;
+      var outFrames = Math.max(1, Math.floor(frames / ratio));
+      var buf = ac.createBuffer(channels, outFrames, outRate);
+      for (var c = 0; c < channels; c += 1) {
+        var out = buf.getChannelData(c);
+        for (var i = 0; i < outFrames; i += 1) {
+          var pos = i * ratio;
+          var i0 = Math.floor(pos);
+          var i1 = Math.min(frames - 1, i0 + 1);
+          var frac = pos - i0;
+          var a = dv.getInt16((i0 * channels + c) * 2, true);
+          var b = dv.getInt16((i1 * channels + c) * 2, true);
+          out[i] = (a + (b - a) * frac) / 32768;
+        }
+      }
+      var src = ac.createBufferSource();
+      src.buffer = buf;
+      src.connect(ac.destination);
+      var now = ac.currentTime;
+      if (next < now + 0.02 || next > now + 0.6) next = now + 0.12;
+      src.start(next);
+      next += buf.duration;
+    }
+    return {
+      // 必须在用户手势里调用（浏览器自动播放策略）。
+      start: function () {
+        var AC = root.AudioContext || root.webkitAudioContext;
+        if (!AC) return false;
+        if (!ac) { ac = new AC(); next = 0; }
+        if (ac.state === 'suspended') ac.resume();
+        return true;
+      },
+      push: push,
+      stop: function () {
+        if (ac) { try { ac.close(); } catch (err) { /* ignore */ } ac = null; }
+      }
+    };
+  }
+
+  // 麦克风采样 → 目标采样率 Int16 PCM 帧。ScriptProcessor 输出接零增益节点，
+  // 既保证处理链被调度，又不会把麦克风回放出来。
+  function makePcmSender(stream, targetRate, outChannels, magic, sendBin) {
+    var AC = root.AudioContext || root.webkitAudioContext;
+    var ac = new AC();
+    var inChannels = outChannels === 1 ? 1 : 2;
+    var src = ac.createMediaStreamSource(stream);
+    var proc = ac.createScriptProcessor(4096, inChannels, inChannels);
+    var gain = ac.createGain();
+    gain.gain.value = 0;
+    var pos = 0;
+    var ratio = ac.sampleRate / targetRate;
+    proc.onaudioprocess = function (event) {
+      var n = event.inputBuffer.length;
+      var chans = [];
+      for (var c = 0; c < outChannels; c += 1) {
+        chans.push(event.inputBuffer.getChannelData(Math.min(c, inChannels - 1)));
+      }
+      var samples = [];
+      var i = pos;
+      while (i < n) {
+        var i0 = Math.floor(i);
+        var i1 = Math.min(n - 1, i0 + 1);
+        var f = i - i0;
+        for (var c2 = 0; c2 < outChannels; c2 += 1) {
+          var v = chans[c2][i0] + (chans[c2][i1] - chans[c2][i0]) * f;
+          v = Math.max(-1, Math.min(1, v));
+          samples.push(v < 0 ? v * 32768 : v * 32767);
+        }
+        i += ratio;
+      }
+      pos = i - n;
+      if (!samples.length) return;
+      var pcm = new Int16Array(samples);
+      var frame = new Uint8Array(4 + pcm.length * 2);
+      frame.set(magic, 0);
+      frame.set(new Uint8Array(pcm.buffer), 4);
+      sendBin(frame.buffer);
+    };
+    src.connect(proc);
+    proc.connect(gain);
+    gain.connect(ac.destination);
+    return {
+      stop: function () {
+        try { proc.disconnect(); gain.disconnect(); src.disconnect(); } catch (err) { /* ignore */ }
+        try { ac.close(); } catch (err) { /* ignore */ }
+      }
+    };
+  }
+
+  /* ---------------- 文件发送 ---------------- */
+
+  // sock：{json,bin,alive,buffered}；job：{file,id,progress,sent,fail}。
+  // to='pc' 时等待枢纽 file-accept 再发分片；to='phone' 时枢纽直接中继。
+  async function sendFileChunks(sock, job, to, waitAccept) {
+    var f = job.file;
+    sock.json({ t: 'file-begin', id: job.id, name: f.name, size: f.size,
+                mime: f.type || 'application/octet-stream', to: to });
+    if (waitAccept) {
+      var ok = await waitAccept(job.id);
+      if (!ok) { job.fail('电脑未接收该文件'); return; }
+    }
+    var seq = 0;
+    for (var off = 0; off < f.size; off += CHUNK_SIZE) {
+      if (!sock.alive()) { job.fail('连接已断开'); return; }
+      var end = Math.min(off + CHUNK_SIZE, f.size);
+      var buf = await f.slice(off, end).arrayBuffer();
+      sock.bin(lctxFrame(job.id, seq, new Uint8Array(buf)));
+      seq += 1;
+      job.progress(end, f.size);
+      // 背压：发送缓冲超过 4MB 时等它排空，避免大文件把 WS 撑爆。
+      while (sock.alive() && sock.buffered() > 4 * 1024 * 1024) await sleep(30);
+    }
+    if (!sock.alive()) { job.fail('连接已断开'); return; }
+    sock.json({ t: 'file-end', id: job.id, ok: true });
+    job.sent();
+  }
+
+  // 发送队列行：名称 / 大小 / 进度条 / 状态。
+  function makeSendRow(listEl, file) {
+    var row = document.createElement('div');
+    row.className = 'cast-file-row';
+    row.innerHTML =
+      '<div class="cast-file-head"><span class="cast-file-name">' + esc(file.name) + '</span>' +
+      '<span class="cast-file-size">' + fmtSize(file.size) + '</span></div>' +
+      '<div class="cast-progress"><div class="cast-progress-bar"></div></div>' +
+      '<p class="cast-hint cast-file-status">排队中…</p>';
+    listEl.appendChild(row);
+    var bar = row.querySelector('.cast-progress-bar');
+    var status = row.querySelector('.cast-file-status');
+    var done = false;
+    return {
+      file: file, id: hexId(),
+      progress: function (d, total) {
+        if (done) return;
+        bar.style.width = (total ? Math.round(d / total * 100) : 100) + '%';
+        status.textContent = '发送中 ' + fmtSize(d) + ' / ' + fmtSize(total);
+      },
+      sent: function () {
+        if (done) return;
+        bar.style.width = '100%';
+        status.textContent = '已发送，等待对方确认…';
+      },
+      ok: function () {
+        done = true;
+        bar.style.width = '100%';
+        status.textContent = '已完成';
+        row.classList.add('is-done');
+      },
+      fail: function (why) {
+        done = true;
+        status.textContent = '失败：' + why;
+        row.classList.add('is-fail');
+      }
+    };
+  }
+
   /* ---------------- 枢纽连接（页面侧） ---------------- */
 
   function connectHub(onState, onFrame, onStatus) {
@@ -93,8 +349,11 @@
         var msg;
         try { msg = JSON.parse(event.data); } catch (err) { return; }
         if (msg.t === 'state' || msg.t === 'hello-ack') { state = msg; onState(msg); }
+        hubMsgHandlers.forEach(function (fn) { fn(msg); });
       } else {
-        onFrame(new Uint8Array(event.data));
+        var bytes = new Uint8Array(event.data);
+        onFrame(bytes);
+        hubBinHandlers.forEach(function (fn) { fn(bytes); });
       }
     };
     ws.onclose = function () {
@@ -112,6 +371,101 @@
 
   function sendHub(obj) {
     if (uiWs && uiWs.readyState === 1) uiWs.send(JSON.stringify(obj));
+  }
+  function sendHubBin(buf) {
+    if (uiWs && uiWs.readyState === 1) uiWs.send(buf);
+  }
+
+  /* ---------------- 安卓直连 WS（phone 角色） ---------------- */
+
+  function setConnStatus(text) {
+    if (connStatusEl) connStatusEl.textContent = text;
+  }
+
+  function ensurePhoneWs() {
+    var peer = peers()[0];
+    if (!peer || !peer.address || !peer.code) {
+      setConnStatus('未填写电脑地址 / 配对码：请先到「投屏」页签填写。');
+      return null;
+    }
+    var key = peer.address + '|' + peer.code;
+    if (phoneWs && phonePeerKey !== key) {
+      // 投屏页签里改过地址/配对码：旧连接作废。
+      var old = phoneWs;
+      phoneWs = null;
+      try { old.close(); } catch (err) { /* ignore */ }
+      phoneJoinedFlag = false;
+    }
+    if (phoneWs && (phoneWs.readyState === 0 || phoneWs.readyState === 1)) return phoneWs;
+    phoneFatal = '';
+    phonePeerKey = key;
+    var ws;
+    try { ws = new WebSocket('ws://' + peer.address + '/api/cast/hub'); }
+    catch (err) { setConnStatus('无法连接电脑：' + err.message); return null; }
+    ws.binaryType = 'arraybuffer';
+    phoneWs = ws;
+    setConnStatus('正在连接电脑…');
+    ws.onopen = function () {
+      ws.send(JSON.stringify({ t: 'join', code: peer.code, name: '手机遥控' }));
+    };
+    ws.onmessage = function (event) {
+      if (typeof event.data === 'string') {
+        var msg;
+        try { msg = JSON.parse(event.data); } catch (err) { return; }
+        if (msg.t === 'joined') {
+          phoneJoinedFlag = true;
+          phoneAllowFlag = !!msg.allowControl;
+          setConnStatus('已连接电脑（互联通道）');
+        } else if (msg.t === 'error') {
+          // 配对码错误等致命问题：不再自动重连，提示去投屏页签修正。
+          phoneFatal = msg.error || '连接出错';
+          setConnStatus(phoneFatal + '（请到「投屏」页签核对地址与配对码）');
+          try { ws.close(); } catch (err) { /* ignore */ }
+        } else if (msg.t === 'state') {
+          if (typeof msg.allowControl === 'boolean') phoneAllowFlag = msg.allowControl;
+        } else if (msg.t === 'allow-control') {
+          phoneAllowFlag = !!msg.on;
+        }
+        phoneMsgHandlers.forEach(function (fn) { fn(msg); });
+      } else {
+        var bytes = new Uint8Array(event.data);
+        phoneBinHandlers.forEach(function (fn) { fn(bytes); });
+      }
+    };
+    ws.onclose = function () {
+      if (phoneWs !== ws) return;
+      phoneWs = null;
+      phoneJoinedFlag = false;
+      if (phoneFatal) return;
+      setConnStatus('与电脑断开，3 秒后重连…');
+      clearTimeout(phoneTimer);
+      phoneTimer = setTimeout(function () {
+        if (session && phoneWant) ensurePhoneWs();
+      }, 3000);
+    };
+    ws.onerror = function () { /* onclose 统一处理 */ };
+    return ws;
+  }
+
+  function phoneSend(obj) {
+    if (phoneWs && phoneWs.readyState === 1) phoneWs.send(JSON.stringify(obj));
+  }
+  function phoneSendBin(buf) {
+    if (phoneWs && phoneWs.readyState === 1) phoneWs.send(buf);
+  }
+  function phoneSock() {
+    return {
+      json: phoneSend, bin: phoneSendBin,
+      alive: function () { return !!phoneWs && phoneWs.readyState === 1 && phoneJoinedFlag; },
+      buffered: function () { return phoneWs ? phoneWs.bufferedAmount : 0; }
+    };
+  }
+  function uiSock() {
+    return {
+      json: sendHub, bin: sendHubBin,
+      alive: function () { return !!uiWs && uiWs.readyState === 1; },
+      buffered: function () { return uiWs ? uiWs.bufferedAmount : 0; }
+    };
   }
 
   /* ---------------- 帧渲染 ---------------- */
@@ -175,23 +529,1401 @@
     };
   }
 
+  /* ---------------- 页签内容：剪贴板 ---------------- */
+
+  function buildClipPane(ctx) {
+    var pane = document.createElement('section');
+    pane.className = 'cast-pane';
+    pane.setAttribute('role', 'tabpanel');
+    pane.setAttribute('aria-label', '剪贴板');
+    var isPc = ctx.platform !== 'android';
+    pane.innerHTML =
+      '<section class="cast-card">' +
+      '<h3>最近剪贴板</h3>' +
+      '<div class="cast-clip-text" tabindex="0">还没有收到剪贴板内容。</div>' +
+      '<p class="cast-hint cast-clip-meta"></p>' +
+      '</section>' +
+      (isPc
+        ? '<section class="cast-card"><label class="cast-switch-row">' +
+          '<input type="checkbox" class="cast-clip-sync"><span>同步电脑剪贴板（变化时自动发给手机）</span></label>' +
+          '<p class="cast-hint">开启后电脑复制的文字会自动发到手机；手机复制的文字也会写回电脑剪贴板。</p></section>'
+        : '<section class="cast-card"><p class="cast-hint">剪贴板同步需 App 在前台：安卓 10+ 限制后台读写剪贴板。' +
+          '自动同步由 App 完成，这里可以手动收发。</p></section>') +
+      '<section class="cast-card">' +
+      '<h3>手动发送文本</h3>' +
+      '<textarea class="cast-clip-input" rows="3" placeholder="输入要发到对方的文字…"></textarea>' +
+      '<div class="cast-form-btns"><button type="button" class="btn btn-primary cast-clip-send">发送</button></div>' +
+      '</section>';
+    var textEl = pane.querySelector('.cast-clip-text');
+    var metaEl = pane.querySelector('.cast-clip-meta');
+    var input = pane.querySelector('.cast-clip-input');
+
+    function showClip(msg) {
+      textEl.textContent = msg.text || '（空）';
+      metaEl.textContent = (msg.origin === 'pc' ? '来自电脑' : '来自手机') +
+        (msg.ts ? ' · ' + fmtTime(msg.ts) : '');
+    }
+    (isPc ? ctx.hubMsg : ctx.phoneMsg)(function (msg) {
+      if (msg.t === 'clip') showClip(msg);
+      if (isPc && (msg.t === 'state' || msg.t === 'hello-ack')) {
+        var sync = pane.querySelector('.cast-clip-sync');
+        if (sync && typeof msg.clipSync === 'boolean') sync.checked = msg.clipSync;
+      }
+    });
+
+    if (isPc) {
+      pane.querySelector('.cast-clip-sync').addEventListener('change', function () {
+        ctx.sendHub({ t: 'clip-sync', on: this.checked });
+      });
+    }
+    pane.querySelector('.cast-clip-send').addEventListener('click', function () {
+      var text = input.value;
+      if (!text) { ctx.setStatus('请输入要发送的文字'); return; }
+      if (!isPc && !ctx.ensurePhone()) return;
+      (isPc ? ctx.sendHub : ctx.phoneSend)({ t: 'clip-set', text: text });
+      showClip({ text: text, ts: Date.now(), origin: isPc ? 'pc' : 'phone' });
+      input.value = '';
+      ctx.setStatus('剪贴板文本已发送');
+    });
+    if (!isPc) ctx.onActivate(function () { ctx.ensurePhone(); });
+    return pane;
+  }
+
+  /* ---------------- 页签内容：文件 ---------------- */
+
+  function buildFilesPane(ctx) {
+    var pane = document.createElement('section');
+    pane.className = 'cast-pane';
+    pane.setAttribute('role', 'tabpanel');
+    pane.setAttribute('aria-label', '文件');
+    var isPc = ctx.platform !== 'android';
+    pane.innerHTML =
+      '<section class="cast-card">' +
+      '<h3>发送文件</h3>' +
+      (isPc
+        ? '<div class="cast-drop" tabindex="0" role="button" aria-label="拖拽或选择文件发送到手机">' +
+          '把文件拖到这里，或点击选择（可多选）</div>' +
+          '<p class="cast-hint cast-file-phone-hint"></p>'
+        : '<div class="cast-form-btns"><button type="button" class="btn btn-primary cast-file-pick">选择文件发送到电脑</button></div>' +
+          '<p class="cast-hint">手机收到的文件由 App 保存在系统下载目录；发到电脑的文件保存在电脑「下载/人生日历互传」。</p>') +
+      '<input type="file" class="cast-file-input" multiple hidden>' +
+      '<div class="cast-send-list"></div>' +
+      '</section>' +
+      (isPc
+        ? '<section class="cast-card"><h3>电脑收到的文件</h3>' +
+          '<div class="cast-recv-list"><p class="cast-hint">加载中…</p></div>' +
+          '<div class="cast-form-btns"><button type="button" class="btn cast-files-refresh">刷新列表</button></div></section>'
+        : '');
+    var input = pane.querySelector('.cast-file-input');
+    var sendList = pane.querySelector('.cast-send-list');
+    var queue = [];
+    var sending = false;
+    var jobs = {};
+    var settled = {};       // 已收尾的发送：忽略迟到的重复 file-done
+    var acceptWaiters = {};
+
+    // to='pc'：等枢纽 file-accept 再发分片（10 秒超时视为失败）。
+    function waitAccept(id) {
+      return new Promise(function (resolve) {
+        var timer = setTimeout(function () {
+          if (acceptWaiters[id]) { delete acceptWaiters[id]; resolve(false); }
+        }, 10000);
+        acceptWaiters[id] = function () {
+          clearTimeout(timer);
+          delete acceptWaiters[id];
+          resolve(true);
+        };
+      });
+    }
+
+    async function drain() {
+      if (sending) return;
+      sending = true;
+      while (queue.length) {
+        var job = queue.shift();
+        jobs[job.id] = job;
+        if (isPc) await sendFileChunks(uiSock(), job, 'phone', null);
+        else await sendFileChunks(phoneSock(), job, 'pc', waitAccept);
+        // jobs 保留到对方确认（file-end/file-done）；settled 防重复收尾。
+      }
+      sending = false;
+    }
+
+    function enqueue(fileList) {
+      var files = Array.prototype.slice.call(fileList || []);
+      if (!files.length) return;
+      if (!isPc && !ctx.ensurePhone()) return;
+      if (isPc && (!uiWs || uiWs.readyState !== 1)) { ctx.setStatus('本地服务未连接，无法发送文件'); return; }
+      files.forEach(function (f) { queue.push(makeSendRow(sendList, f)); });
+      drain();
+    }
+
+    input.addEventListener('change', function () {
+      enqueue(input.files);
+      input.value = '';
+    });
+    if (isPc) {
+      var drop = pane.querySelector('.cast-drop');
+      drop.addEventListener('click', function () { input.click(); });
+      drop.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); input.click(); }
+      });
+      ['dragenter', 'dragover'].forEach(function (name) {
+        drop.addEventListener(name, function (event) {
+          event.preventDefault();
+          drop.classList.add('is-over');
+        });
+      });
+      ['dragleave', 'drop'].forEach(function (name) {
+        drop.addEventListener(name, function (event) {
+          event.preventDefault();
+          drop.classList.remove('is-over');
+        });
+      });
+      drop.addEventListener('drop', function (event) {
+        if (event.dataTransfer && event.dataTransfer.files) enqueue(event.dataTransfer.files);
+      });
+      pane.querySelector('.cast-files-refresh').addEventListener('click', refreshRecv);
+    } else {
+      pane.querySelector('.cast-file-pick').addEventListener('click', function () { input.click(); });
+    }
+
+    var recvList = isPc ? pane.querySelector('.cast-recv-list') : null;
+    function refreshRecv() {
+      if (isPc) ctx.sendHub({ t: 'files-list' });
+    }
+    function renderRecv(items) {
+      if (!recvList) return;
+      if (!items || !items.length) {
+        recvList.innerHTML = '<p class="cast-hint">还没有收到文件。手机发来的文件会出现在这里。</p>';
+        return;
+      }
+      var html = '';
+      items.forEach(function (it) {
+        // dir 一并回传：照片子目录里的文件仅凭 name 无法定位（契约只写了 name，见产出说明）。
+        html += '<div class="cast-file-row">' +
+          '<div class="cast-file-head"><span class="cast-file-name">' +
+          (it.dir === 'photos' ? '照片/ ' : '') + esc(it.name) + '</span>' +
+          '<span class="cast-file-size">' + fmtSize(it.size) + '</span></div>' +
+          '<p class="cast-hint">' + fmtTime(it.ts) + '</p>' +
+          '<div class="cast-form-btns">' +
+          '<button type="button" class="btn cast-file-open" data-name="' + esc(it.name) + '" data-dir="' + esc(it.dir || '') + '">打开</button>' +
+          '<button type="button" class="btn cast-file-del" data-name="' + esc(it.name) + '" data-dir="' + esc(it.dir || '') + '">删除</button>' +
+          '</div></div>';
+      });
+      recvList.innerHTML = html;
+      recvList.querySelectorAll('.cast-file-open').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          ctx.sendHub({ t: 'file-open', name: btn.dataset.name, dir: btn.dataset.dir });
+        });
+      });
+      recvList.querySelectorAll('.cast-file-del').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          ctx.sendHub({ t: 'file-delete', name: btn.dataset.name, dir: btn.dataset.dir });
+          setTimeout(refreshRecv, 400);
+        });
+      });
+    }
+
+    (isPc ? ctx.hubMsg : ctx.phoneMsg)(function (msg) {
+      if (msg.t === 'file-accept' && acceptWaiters[msg.id]) acceptWaiters[msg.id]();
+      if (msg.t === 'file-progress' && jobs[msg.id]) jobs[msg.id].progress(msg.done, msg.size);
+      if ((msg.t === 'file-done' || msg.t === 'file-end') && jobs[msg.id] && !settled[msg.id]) {
+        // file-end 转发可能不带 ok 字段：缺省视为成功，只有显式 ok:false 才算失败。
+        if (msg.ok === false) {
+          settled[msg.id] = true;
+          jobs[msg.id].fail(msg.error || '对方未确认');
+          delete jobs[msg.id];
+        } else if (msg.ok === true || msg.t === 'file-end') {
+          settled[msg.id] = true;
+          jobs[msg.id].ok();
+          delete jobs[msg.id];
+        }
+      }
+      if (isPc && msg.t === 'files') renderRecv(msg.items);
+      if (isPc && msg.t === 'file-done') refreshRecv();
+      if (isPc && msg.t === 'file-error') ctx.setStatus(msg.error || '文件操作失败');
+      if (isPc && (msg.t === 'state' || msg.t === 'hello-ack')) {
+        var hint = pane.querySelector('.cast-file-phone-hint');
+        var phones = (msg.clients || []).filter(function (c) { return c.role === 'phone'; });
+        if (hint) hint.textContent = phones.length ? '' : '还没有手机连接：发送的文件需要手机在线接收。';
+      }
+    });
+    ctx.onActivate(function () {
+      if (!isPc) ctx.ensurePhone();
+      refreshRecv();
+    });
+    // 关面板时把未收尾的发送标记为取消，避免行状态永远停在「等待确认」。
+    ctx.onCleanup(function () {
+      Object.keys(jobs).forEach(function (id) { jobs[id].fail('面板已关闭'); });
+      jobs = {};
+      queue.length = 0;
+    });
+    return pane;
+  }
+
+  /* ---------------- 页签内容：照片（仅 PC） ---------------- */
+
+  function buildPhotosPane(ctx) {
+    var pane = document.createElement('section');
+    pane.className = 'cast-pane';
+    pane.setAttribute('role', 'tabpanel');
+    pane.setAttribute('aria-label', '照片');
+    pane.innerHTML =
+      '<section class="cast-card">' +
+      '<h3>手机照片</h3>' +
+      '<p class="cast-hint">浏览与备份需要手机授予媒体/存储权限；未授权时会如实显示错误。</p>' +
+      '<div class="cast-photo-bar">' +
+      '<label class="cast-switch-row"><input type="checkbox" class="cast-photo-all"><span>全选本页</span></label>' +
+      '<button type="button" class="btn btn-primary cast-photo-backup" disabled>备份所选到电脑</button>' +
+      '<span class="cast-hint cast-photo-count"></span>' +
+      '</div>' +
+      '<p class="cast-hint cast-photo-error" role="alert"></p>' +
+      '<div class="cast-grid"></div>' +
+      '<div class="cast-form-btns">' +
+      '<button type="button" class="btn cast-photo-prev">上一页</button>' +
+      '<button type="button" class="btn cast-photo-next">下一页</button>' +
+      '<span class="cast-hint cast-photo-page"></span>' +
+      '</div>' +
+      '</section>';
+    var grid = pane.querySelector('.cast-grid');
+    var errEl = pane.querySelector('.cast-photo-error');
+    var pageEl = pane.querySelector('.cast-photo-page');
+    var countEl = pane.querySelector('.cast-photo-count');
+    var allBox = pane.querySelector('.cast-photo-all');
+    var backupBtn = pane.querySelector('.cast-photo-backup');
+    var prevBtn = pane.querySelector('.cast-photo-prev');
+    var nextBtn = pane.querySelector('.cast-photo-next');
+    var LIMIT = 24;
+    var offset = 0, total = 0, items = [];
+    var selected = {};
+    var loading = false;
+
+    // 原图传输：phone 经 file-begin(to:'ui',req) + LCTX + file-end 把原图拼成 Blob。
+    var transfers = {};
+    var lightbox = null;
+
+    function closeLightbox() {
+      if (!lightbox) return;
+      clearTimeout(lightbox.timer);
+      if (lightbox.url) URL.revokeObjectURL(lightbox.url);
+      lightbox.el.remove();
+      lightbox = null;
+    }
+    ctx.onCleanup(closeLightbox);
+
+    function showBlob(tr) {
+      if (!lightbox || lightbox.req !== tr.req) return;
+      var blob = new Blob(tr.chunks, { type: 'image/jpeg' });
+      if (lightbox.url) URL.revokeObjectURL(lightbox.url);
+      lightbox.url = URL.createObjectURL(blob);
+      var img = lightbox.el.querySelector('img');
+      img.src = lightbox.url;
+      img.hidden = false;
+      lightbox.el.querySelector('.cast-lightbox-status').hidden = true;
+      var dl = lightbox.el.querySelector('.cast-lightbox-dl');
+      dl.href = lightbox.url;
+      dl.download = tr.name || 'photo.jpg';
+      dl.hidden = false;
+      clearTimeout(lightbox.timer);
+    }
+
+    function openLightbox(id, name) {
+      closeLightbox();
+      var el = document.createElement('div');
+      el.className = 'cast-lightbox';
+      el.setAttribute('role', 'dialog');
+      el.setAttribute('aria-modal', 'true');
+      el.setAttribute('aria-label', '照片预览');
+      el.innerHTML =
+        '<div class="cast-lightbox-inner">' +
+        '<p class="cast-lightbox-status">正在获取原图…</p>' +
+        '<img alt="' + esc(name) + '" hidden>' +
+        '<div class="cast-lightbox-bar">' +
+        '<a class="btn cast-lightbox-dl" download hidden>下载</a>' +
+        '<button type="button" class="btn cast-lightbox-close">关闭</button>' +
+        '</div></div>';
+      ctx.overlay.appendChild(el);
+      lightbox = {
+        el: el, req: null, url: '',
+        timer: setTimeout(function () {
+          if (lightbox && lightbox.el === el && el.querySelector('img').hidden) {
+            el.querySelector('.cast-lightbox-status').textContent = '获取原图超时，请重试。';
+          }
+        }, 60000)
+      };
+      el.querySelector('.cast-lightbox-close').addEventListener('click', closeLightbox);
+      el.addEventListener('click', function (event) {
+        if (event.target === el) closeLightbox();
+      });
+      el.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape') { event.stopPropagation(); closeLightbox(); }
+      });
+      el.querySelector('.cast-lightbox-close').focus();
+      ctx.rpc('photo-get', { id: id }, 60000).then(function (res) {
+        if (!lightbox || lightbox.el !== el) return;
+        if (!res.ok) {
+          el.querySelector('.cast-lightbox-status').textContent = res.error || '获取失败';
+          return;
+        }
+        lightbox.req = res.req;
+        // 原图可能先于 phone-result 完成：补查已完成的传输（按 req 留存）。
+        if (doneByReq[res.req]) showBlob(doneByReq[res.req]);
+      });
+    }
+
+    var doneByReq = {};
+    ctx.hubMsg(function (msg) {
+      if (msg.t === 'file-begin' && msg.req) {
+        transfers[msg.id] = { req: msg.req, name: msg.name, chunks: [], done: false };
+      }
+      if ((msg.t === 'file-end' || msg.t === 'file-done') && transfers[msg.id]) {
+        var tr = transfers[msg.id];
+        if (msg.ok === false) {
+          if (lightbox && lightbox.req === tr.req) {
+            lightbox.el.querySelector('.cast-lightbox-status').textContent = msg.error || '传输失败';
+          }
+        } else {
+          tr.done = true;
+          doneByReq[tr.req] = tr;
+          // 只保留最近 6 张原图，避免浏览大量照片时内存无限增长。
+          var reqKeys = Object.keys(doneByReq);
+          while (reqKeys.length > 6) delete doneByReq[reqKeys.shift()];
+          showBlob(tr);
+        }
+        delete transfers[msg.id];
+      }
+    });
+    ctx.hubBin(function (bytes) {
+      var chunk = parseLctx(bytes);
+      if (chunk && transfers[chunk.id]) transfers[chunk.id].chunks.push(chunk.payload);
+    });
+
+    function selectedIds() {
+      return Object.keys(selected).filter(function (id) { return selected[id]; });
+    }
+    function updateBar() {
+      var n = selectedIds().length;
+      backupBtn.disabled = !n;
+      countEl.textContent = n ? '已选 ' + n + ' 张' : '';
+      allBox.checked = items.length > 0 && items.every(function (it) { return selected[it.id]; });
+    }
+
+    function render() {
+      var html = '';
+      items.forEach(function (it) {
+        html += '<div class="cast-photo">' +
+          '<img src="data:image/jpeg;base64,' + esc(it.thumb) + '" alt="' + esc(it.name) + '" ' +
+          'data-id="' + esc(it.id) + '" tabindex="0" role="button" aria-label="查看 ' + esc(it.name) + '">' +
+          '<input type="checkbox" class="cast-photo-check" data-id="' + esc(it.id) + '"' +
+          (selected[it.id] ? ' checked' : '') + ' aria-label="选择 ' + esc(it.name) + '">' +
+          '</div>';
+      });
+      grid.innerHTML = html || '<p class="cast-hint">没有照片。</p>';
+      grid.querySelectorAll('img').forEach(function (img) {
+        function view() {
+          var it = items.filter(function (x) { return String(x.id) === img.dataset.id; })[0];
+          openLightbox(img.dataset.id, it ? it.name : 'photo.jpg');
+        }
+        img.addEventListener('click', view);
+        img.addEventListener('keydown', function (event) {
+          if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); view(); }
+        });
+      });
+      grid.querySelectorAll('.cast-photo-check').forEach(function (box) {
+        box.addEventListener('change', function () {
+          selected[box.dataset.id] = box.checked;
+          updateBar();
+        });
+      });
+      pageEl.textContent = total
+        ? '第 ' + (offset + 1) + '–' + Math.min(offset + LIMIT, total) + ' 张 / 共 ' + total + ' 张'
+        : '';
+      prevBtn.disabled = offset <= 0;
+      nextBtn.disabled = offset + LIMIT >= total;
+      updateBar();
+    }
+
+    async function load() {
+      if (loading) return;
+      loading = true;
+      errEl.textContent = '';
+      var res = await ctx.rpc('photos-list', { offset: offset, limit: LIMIT });
+      loading = false;
+      if (!res.ok) {
+        errEl.textContent = res.error || '读取手机照片失败';
+        grid.innerHTML = '';
+        pageEl.textContent = '';
+        return;
+      }
+      var data = res.data || {};
+      total = data.total || 0;
+      items = data.items || [];
+      render();
+    }
+
+    prevBtn.addEventListener('click', function () {
+      offset = Math.max(0, offset - LIMIT);
+      load();
+    });
+    nextBtn.addEventListener('click', function () {
+      offset += LIMIT;
+      load();
+    });
+    allBox.addEventListener('change', function () {
+      items.forEach(function (it) { selected[it.id] = allBox.checked; });
+      render();
+    });
+    backupBtn.addEventListener('click', async function () {
+      var ids = selectedIds();
+      if (!ids.length) return;
+      backupBtn.disabled = true;
+      var res = await ctx.rpc('photos-backup', { ids: ids }, 60000);
+      backupBtn.disabled = false;
+      if (!res.ok) { errEl.textContent = res.error || '备份失败'; return; }
+      errEl.textContent = '';
+      ctx.setStatus('已请求备份 ' + ((res.data && res.data.count) || ids.length) + ' 张照片，完成后见「文件」页签');
+    });
+    ctx.onActivate(function () {
+      if (!items.length && !errEl.textContent) load();
+    });
+    return pane;
+  }
+
+  /* ---------------- 页签内容：通知 / 短信 / 来电（仅 PC） ---------------- */
+
+  function buildEventsPane(ctx) {
+    var pane = document.createElement('section');
+    pane.className = 'cast-pane';
+    pane.setAttribute('role', 'tabpanel');
+    pane.setAttribute('aria-label', '通知');
+    var FLAGS = [['notify', '通知'], ['sms', '短信'], ['call', '来电'], ['clip', '剪贴板'], ['photos', '照片']];
+    var switchesHtml = FLAGS.map(function (f) {
+      return '<label class="cast-switch-row"><input type="checkbox" class="cast-flag" data-flag="' + f[0] + '">' +
+        '<span>' + f[1] + '</span></label>';
+    }).join('');
+    pane.innerHTML =
+      '<section class="cast-card">' +
+      '<h3>同步开关</h3>' +
+      '<div class="cast-flag-grid">' + switchesHtml + '</div>' +
+      '<p class="cast-hint cast-flag-hint" role="status"></p>' +
+      '<p class="cast-hint">通知需要在手机系统设置授予「通知使用权」；短信/电话/照片需运行时权限。' +
+      '授权入口在手机 App 的投屏页签。短信发送 ok 仅表示已提交系统；安卓 12+ 来电号码可能显示为「未知号码」。</p>' +
+      '</section>' +
+      '<section class="cast-card cast-call-card" hidden>' +
+      '<h3>来电</h3><p class="cast-call-state"></p></section>' +
+      '<section class="cast-card">' +
+      '<div class="cast-photo-bar"><h3>时间线</h3>' +
+      '<button type="button" class="btn cast-events-clear">清空</button></div>' +
+      '<div class="cast-events-list"><p class="cast-hint">还没有事件。手机开启同步后，通知/短信会出现在这里。</p></div>' +
+      '</section>';
+    var listEl = pane.querySelector('.cast-events-list');
+    var hintEl = pane.querySelector('.cast-flag-hint');
+    var callCard = pane.querySelector('.cast-call-card');
+    var callState = pane.querySelector('.cast-call-state');
+    var caps = {};
+    var hasItems = false;
+
+    function phoneCaps(msg) {
+      var merged = {};
+      (msg.clients || []).forEach(function (c) {
+        if (c.role === 'phone' && c.caps) {
+          Object.keys(c.caps).forEach(function (k) { merged[k] = c.caps[k]; });
+        }
+      });
+      return merged;
+    }
+
+    function updateFlags() {
+      pane.querySelectorAll('.cast-flag').forEach(function (box) {
+        box.checked = !!caps[box.dataset.flag];
+      });
+      var pending = [];
+      [['notify', '通知'], ['sms', '短信'], ['call', '来电'], ['photos', '照片']].forEach(function (f) {
+        if (caps[f[0]] && !caps[f[0] + 'Ready']) pending.push(f[1]);
+      });
+      hintEl.textContent = pending.length
+        ? '「' + pending.join('、') + '」已开启但尚未授权：请在手机 App 的投屏页签点「去授权」完成授权。'
+        : '';
+    }
+
+    pane.querySelectorAll('.cast-flag').forEach(function (box) {
+      box.addEventListener('change', async function () {
+        var f = box.dataset.flag;
+        var args = {};
+        args[f] = box.checked;
+        var res = await ctx.rpc('set-flags', args);
+        if (!res.ok) {
+          ctx.setStatus(res.error || '设置失败');
+          box.checked = !!caps[f];
+        }
+      });
+    });
+
+    function eventNode(ev) {
+      var node = document.createElement('div');
+      node.className = 'cast-event';
+      if (ev.kind === 'notify') {
+        var actions = '';
+        (ev.actions || []).forEach(function (a) {
+          actions += '<button type="button" class="btn cast-notify-action" data-idx="' + esc(a.idx) + '">' +
+            esc(a.title) + '</button>';
+        });
+        if (ev.canOpen) actions += '<button type="button" class="btn cast-notify-open">打开</button>';
+        if (ev.canDismiss) actions += '<button type="button" class="btn cast-notify-dismiss">清除</button>';
+        node.innerHTML =
+          '<div class="cast-event-head"><strong>' + esc(ev.app || ev.pkg || '通知') + '</strong>' +
+          '<span class="cast-event-time">' + fmtTime(ev.ts) + '</span></div>' +
+          (ev.title ? '<p class="cast-event-title">' + esc(ev.title) + '</p>' : '') +
+          (ev.text ? '<p class="cast-event-text">' + esc(ev.text) + '</p>' : '') +
+          (actions ? '<div class="cast-event-actions">' + actions + '</div>' : '');
+        node.querySelectorAll('.cast-notify-action').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            ctx.rpc('notify-action', { key: ev.key, idx: Number(btn.dataset.idx) }).then(function (res) {
+              if (!res.ok) ctx.setStatus(res.error || '操作失败');
+            });
+          });
+        });
+        var openBtn = node.querySelector('.cast-notify-open');
+        if (openBtn) openBtn.addEventListener('click', function () {
+          ctx.rpc('notify-open', { key: ev.key }).then(function (res) {
+            if (!res.ok) ctx.setStatus(res.error || '打开失败');
+          });
+        });
+        var dismissBtn = node.querySelector('.cast-notify-dismiss');
+        if (dismissBtn) dismissBtn.addEventListener('click', function () {
+          ctx.rpc('notify-dismiss', { key: ev.key }).then(function (res) {
+            if (!res.ok) ctx.setStatus(res.error || '清除失败');
+            else node.remove();
+          });
+        });
+      } else if (ev.kind === 'sms') {
+        var canSend = !!caps.smsSend;
+        node.innerHTML =
+          '<div class="cast-event-head"><strong>' + esc(ev.addr || '未知号码') + '</strong>' +
+          '<span class="cast-event-time">' + (ev.dir === 'out' ? '发送 · ' : '收到 · ') + fmtTime(ev.ts) + '</span></div>' +
+          '<p class="cast-event-text">' + esc(ev.body || '') + '</p>' +
+          '<div class="cast-reply-row">' +
+          '<input type="text" class="cast-reply-input" placeholder="回复短信…"' +
+          (canSend ? '' : ' disabled title="手机未开启短信发送（需 SEND_SMS 权限与开关）"') + '>' +
+          '<button type="button" class="btn cast-reply-send"' + (canSend ? '' : ' disabled') + '>发送</button>' +
+          '</div>';
+        var replyInput = node.querySelector('.cast-reply-input');
+        function sendReply() {
+          var text = replyInput.value.trim();
+          if (!text) return;
+          ctx.rpc('sms-send', { to: ev.addr, text: text }).then(function (res) {
+            if (!res.ok) { ctx.setStatus(res.error || '短信发送失败'); return; }
+            replyInput.value = '';
+            ctx.setStatus('短信已提交系统发送');
+          });
+        }
+        node.querySelector('.cast-reply-send').addEventListener('click', sendReply);
+        replyInput.addEventListener('keydown', function (event) {
+          if (event.key === 'Enter') sendReply();
+        });
+      }
+      return node;
+    }
+
+    function renderAll(items) {
+      listEl.innerHTML = '';
+      hasItems = false;
+      (items || []).forEach(function (ev) {
+        if (ev.kind === 'call') { showCall(ev); return; }
+        listEl.appendChild(eventNode(ev));
+        hasItems = true;
+      });
+      if (!hasItems) {
+        listEl.innerHTML = '<p class="cast-hint">还没有事件。手机开启同步后，通知/短信会出现在这里。</p>';
+      }
+    }
+
+    function showCall(ev) {
+      callCard.hidden = false;
+      var label = ev.state === 'ringing' ? '来电响铃' : ev.state === 'offhook' ? '通话中' : '通话结束';
+      callState.textContent = label + ' · ' + (ev.number || '未知号码') + ' · ' + fmtTime(ev.ts);
+    }
+
+    ctx.hubMsg(function (msg) {
+      if (msg.t === 'events') renderAll(msg.items);
+      if (msg.t === 'event') {
+        if (msg.kind === 'call') { showCall(msg); return; }
+        if (!hasItems) { listEl.innerHTML = ''; hasItems = true; }
+        listEl.prepend(eventNode(msg));
+        while (listEl.children.length > 300) listEl.lastChild.remove();
+      }
+      if (msg.t === 'state' || msg.t === 'hello-ack') {
+        caps = phoneCaps(msg);
+        updateFlags();
+      }
+    });
+    // 页签懒创建：激活时套用已缓存的最新 state，回填同步开关（否则已开启的开关显示未勾）。
+    ctx.onActivate(function () {
+      if (state) { caps = phoneCaps(state); updateFlags(); }
+    });
+    pane.querySelector('.cast-events-clear').addEventListener('click', function () {
+      ctx.sendHub({ t: 'events-clear' });
+    });
+    return pane;
+  }
+
+  /* ---------------- 页签内容：声音 ---------------- */
+
+  function buildAudioPane(ctx) {
+    var pane = document.createElement('section');
+    pane.className = 'cast-pane';
+    pane.setAttribute('role', 'tabpanel');
+    pane.setAttribute('aria-label', '声音');
+    var isPc = ctx.platform !== 'android';
+
+    if (isPc) {
+      pane.innerHTML =
+        '<section class="cast-card">' +
+        '<h3>听手机麦克风</h3>' +
+        '<label class="cast-switch-row"><input type="checkbox" class="cast-mic-watch">' +
+        '<span>实时收听手机麦克风（16kHz）</span></label>' +
+        '<p class="cast-hint">需要手机 App 或手机页面在线；声音只在互联面板内可听，不做系统级虚拟麦克风。</p>' +
+        '</section>' +
+        '<section class="cast-card">' +
+        '<h3>把电脑声音投给手机</h3>' +
+        '<p class="cast-hint">推荐：在手机「声音」页签打开「听电脑声音」，电脑端自动采集系统声音，无需本页操作。</p>' +
+        '<p class="cast-hint cast-audio-pc-state"></p>' +
+        '<div class="cast-form-btns">' +
+        '<button type="button" class="btn cast-share-start">用本页分享电脑声音（兜底）</button>' +
+        '<button type="button" class="btn cast-share-stop" hidden>停止分享</button>' +
+        '</div>' +
+        '<p class="cast-hint">兜底方式会弹出系统「共享屏幕」选择器：请选一个屏幕并勾选「共享音频」。' +
+        '声音以页面播放方式送到手机，不做系统级虚拟音箱。</p>' +
+        '</section>';
+      var micBox = pane.querySelector('.cast-mic-watch');
+      var player16 = makePcmPlayer(16000, 1);
+      var shareSender = null, shareStream = null;
+      var startBtn = pane.querySelector('.cast-share-start');
+      var stopBtn = pane.querySelector('.cast-share-stop');
+
+      micBox.addEventListener('change', function () {
+        if (micBox.checked) {
+          // audio-watch 每连接只有一个槽位：与页面分享互斥，先停分享。
+          if (shareStream) stopShare();
+          if (!player16.start()) {
+            micBox.checked = false;
+            ctx.setStatus('当前浏览器不支持 WebAudio');
+            return;
+          }
+          ctx.sendHub({ t: 'audio-watch', on: 'phone-mic' });
+          ctx.setStatus('正在收听手机麦克风');
+        } else {
+          ctx.sendHub({ t: 'audio-watch', on: null });
+          player16.stop();
+        }
+      });
+      ctx.hubBin(function (bytes) {
+        if (micBox.checked && magicMatch(bytes, LCA1_MAGIC)) player16.push(bytes.subarray(4));
+      });
+
+      function stopShare() {
+        if (shareSender) { shareSender.stop(); shareSender = null; }
+        if (shareStream) {
+          shareStream.getTracks().forEach(function (t) { t.stop(); });
+          shareStream = null;
+        }
+        startBtn.hidden = false;
+        stopBtn.hidden = true;
+        // 退出页面自采集模式；若仍在听手机麦克风则恢复该请求。
+        ctx.sendHub({ t: 'audio-watch', on: micBox.checked ? 'phone-mic' : null });
+      }
+      startBtn.addEventListener('click', async function () {
+        if (!uiWs || uiWs.readyState !== 1) { ctx.setStatus('本地服务未连接'); return; }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+          ctx.setStatus('当前浏览器不支持屏幕/音频共享');
+          return;
+        }
+        var stream;
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia({ audio: true, video: true });
+        } catch (err) {
+          ctx.setStatus('已取消共享或共享失败：' + err.message);
+          return;
+        }
+        if (!stream.getAudioTracks().length) {
+          stream.getTracks().forEach(function (t) { t.stop(); });
+          ctx.setStatus('没有共享到音频：请在系统选择器里勾选「共享音频」');
+          return;
+        }
+        shareStream = stream;
+        try {
+          shareSender = makePcmSender(stream, 48000, 2, LCA2_MAGIC, sendHubBin);
+        } catch (err) {
+          stopShare();
+          ctx.setStatus('音频采集初始化失败：' + err.message);
+          return;
+        }
+        // 页面自采集与收听手机麦克风共用 audio-watch 槽位：开始分享即停收听。
+        if (micBox.checked) {
+          micBox.checked = false;
+          player16.stop();
+        }
+        ctx.sendHub({ t: 'audio-watch', on: 'pc-sound' });
+        startBtn.hidden = true;
+        stopBtn.hidden = false;
+        ctx.setStatus('正在把电脑声音分享给手机');
+        // 用户从系统 UI 停止共享时同步收尾。
+        stream.getTracks().forEach(function (track) {
+          track.addEventListener('ended', function () {
+            if (shareStream === stream) stopShare();
+          });
+        });
+      });
+      stopBtn.addEventListener('click', stopShare);
+      ctx.hubMsg(function (msg) {
+        if (msg.t === 'state' || msg.t === 'hello-ack') {
+          pane.querySelector('.cast-audio-pc-state').textContent =
+            '电脑系统声音采集：' + (msg.audioPc ? '运行中（有手机在听）' : '未运行');
+        }
+      });
+      ctx.onCleanup(function () {
+        // 关面板前显式退订，避免枢纽侧残留订阅/采集线程。
+        if (micBox.checked || shareStream) ctx.sendHub({ t: 'audio-watch', on: null });
+        player16.stop();
+        if (shareStream) stopShare();
+      });
+    } else {
+      pane.innerHTML =
+        '<section class="cast-card">' +
+        '<h3>听电脑声音</h3>' +
+        '<label class="cast-switch-row"><input type="checkbox" class="cast-pc-listen">' +
+        '<span>实时收听电脑系统声音（48kHz 立体声）</span></label>' +
+        '<p class="cast-hint">电脑端自动采集系统声音；声音只在互联面板内可听，不做系统级虚拟音箱。</p>' +
+        '</section>' +
+        '<section class="cast-card">' +
+        '<h3>本机麦克风</h3>' +
+        '<p class="cast-hint cast-mic-state">电脑没有请求收听本机麦克风。</p>' +
+        '<div class="cast-form-btns"><button type="button" class="btn cast-mic-stop" hidden>停止发送麦克风</button></div>' +
+        '</section>';
+      var listenBox = pane.querySelector('.cast-pc-listen');
+      var player48 = makePcmPlayer(48000, 2);
+      var micSender = null, micStream = null, micStarting = false;
+      var micState = pane.querySelector('.cast-mic-state');
+      var micStop = pane.querySelector('.cast-mic-stop');
+
+      listenBox.addEventListener('change', function () {
+        if (listenBox.checked) {
+          if (!player48.start()) {
+            listenBox.checked = false;
+            ctx.setStatus('当前浏览器不支持 WebAudio');
+            return;
+          }
+          if (!ctx.ensurePhone()) { listenBox.checked = false; player48.stop(); return; }
+          ctx.phoneSend({ t: 'audio-watch', on: 'pc-sound' });
+        } else {
+          ctx.phoneSend({ t: 'audio-watch', on: null });
+          player48.stop();
+        }
+      });
+      ctx.phoneBin(function (bytes) {
+        if (listenBox.checked && magicMatch(bytes, LCA2_MAGIC)) player48.push(bytes.subarray(4));
+      });
+      // 直连 WS 重连后枢纽侧订阅已丢失：joined 时按开关状态重新订阅。
+      ctx.phoneMsg(function (msg) {
+        if (msg.t === 'joined' && listenBox.checked) {
+          ctx.phoneSend({ t: 'audio-watch', on: 'pc-sound' });
+        }
+      });
+
+      function stopMic() {
+        if (micSender) { micSender.stop(); micSender = null; }
+        if (micStream) {
+          micStream.getTracks().forEach(function (t) { t.stop(); });
+          micStream = null;
+        }
+        micState.textContent = '电脑没有请求收听本机麦克风。';
+        micStop.hidden = true;
+      }
+      async function startMic() {
+        if (micSender || micStarting) return;
+        micStarting = true;
+        var stream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }
+          });
+        } catch (err) {
+          micStarting = false;
+          micState.textContent = '无法打开麦克风：' + err.message;
+          return;
+        }
+        micStarting = false;
+        micStream = stream;
+        try {
+          micSender = makePcmSender(stream, 16000, 1, LCA1_MAGIC, phoneSendBin);
+        } catch (err) {
+          stopMic();
+          micState.textContent = '麦克风采集初始化失败：' + err.message;
+          return;
+        }
+        micState.textContent = '电脑正在听本机麦克风';
+        micStop.hidden = false;
+        stream.getAudioTracks()[0].addEventListener('ended', function () {
+          if (micStream === stream) stopMic();
+        });
+      }
+      micStop.addEventListener('click', stopMic);
+      // 电脑端「听手机麦克风」开关 → 枢纽转发 audio-req：自动开始/停止采集。
+      ctx.phoneMsg(function (msg) {
+        if (msg.t !== 'audio-req') return;
+        if (msg.on) {
+          ctx.ensurePhone();
+          startMic();
+        } else {
+          stopMic();
+        }
+      });
+      ctx.onActivate(function () { ctx.ensurePhone(); });
+      ctx.onCleanup(function () {
+        if (listenBox.checked) ctx.phoneSend({ t: 'audio-watch', on: null });
+        player48.stop();
+        stopMic();
+      });
+    }
+    return pane;
+  }
+
+  /* ---------------- 页签内容：遥控（仅安卓） ---------------- */
+
+  var VK_NAMES = {
+    0x08: 'Backspace', 0x09: 'Tab', 0x0D: 'Enter', 0x10: 'Shift', 0x11: 'Ctrl',
+    0x12: 'Alt', 0x1B: 'Esc', 0x20: 'Space', 0x25: '←', 0x26: '↑', 0x27: '→',
+    0x28: '↓', 0x2E: 'Delete', 0x5B: 'Win', 0x73: 'F4'
+  };
+  function vkName(vk) {
+    if (VK_NAMES[vk]) return VK_NAMES[vk];
+    if (vk >= 0x41 && vk <= 0x5A) return String.fromCharCode(vk);
+    if (vk >= 0x30 && vk <= 0x39) return String.fromCharCode(vk);
+    if (vk >= 0x70 && vk <= 0x7B) return 'F' + (vk - 0x6F);
+    return '0x' + vk.toString(16).toUpperCase();
+  }
+
+  function buildRemotePane(ctx) {
+    var pane = document.createElement('section');
+    pane.className = 'cast-pane';
+    pane.setAttribute('role', 'tabpanel');
+    pane.setAttribute('aria-label', '遥控');
+    pane.innerHTML =
+      '<section class="cast-card">' +
+      '<p class="cast-hint cast-remote-gate" role="status"></p>' +
+      '<div class="cast-remote-padrow">' +
+      '<div class="cast-pad" tabindex="0" role="application" aria-label="触摸板：滑动移动鼠标，轻点单击，方向键微调">触摸板</div>' +
+      '<div class="cast-wheel" tabindex="0" role="slider" aria-label="滚轮：上下拖动滚动" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0"><span>滚轮</span></div>' +
+      '</div>' +
+      '<div class="cast-remote-row">' +
+      '<button type="button" class="btn cast-btn-left">左键</button>' +
+      '<button type="button" class="btn cast-btn-right">右键</button>' +
+      '<button type="button" class="btn cast-btn-dbl">双击</button>' +
+      '<label class="cast-switch-row"><input type="checkbox" class="cast-drag-lock"><span>拖动锁定</span></label>' +
+      '</div>' +
+      '<div class="cast-reply-row">' +
+      '<input type="text" class="cast-remote-text" placeholder="输入文字发送到电脑…">' +
+      '<button type="button" class="btn cast-remote-text-send">发送</button>' +
+      '</div>' +
+      '<div class="cast-remote-row cast-keys-special"></div>' +
+      '<div class="cast-remote-row cast-keys-combo"></div>' +
+      '<div class="cast-remote-row cast-keys-media"></div>' +
+      '</section>' +
+      '<section class="cast-card">' +
+      '<h3>灵敏度</h3>' +
+      '<div class="cast-sens-row"><input type="range" class="cast-sens" min="0.5" max="3" step="0.1" aria-label="鼠标灵敏度">' +
+      '<span class="cast-sens-val"></span></div>' +
+      '</section>' +
+      '<section class="cast-card">' +
+      '<h3>自定义按钮</h3>' +
+      '<div class="cast-custom-list"></div>' +
+      '<div class="cast-form-btns"><button type="button" class="btn cast-custom-add">添加按钮</button></div>' +
+      '<div class="cast-custom-form" hidden>' +
+      '<div class="cast-form-row"><input type="text" class="cast-custom-name" placeholder="按钮名称" maxlength="12"></div>' +
+      '<div class="cast-form-row"><select class="cast-custom-mode" aria-label="按钮类型">' +
+      '<option value="combo">组合键（在下方录制框按键）</option>' +
+      '<option value="text">发送文本</option></select></div>' +
+      '<div class="cast-form-row cast-custom-rec-row"><input type="text" class="cast-custom-rec" readonly ' +
+      'placeholder="点这里聚焦后按下组合键，如 Ctrl+Shift+S" aria-label="组合键录制"></div>' +
+      '<div class="cast-form-row cast-custom-text-row" hidden><input type="text" class="cast-custom-text" placeholder="要发送的文本"></div>' +
+      '<div class="cast-form-btns">' +
+      '<button type="button" class="btn cast-custom-rec-clear">清空录制</button>' +
+      '<button type="button" class="btn btn-primary cast-custom-save">保存</button>' +
+      '<button type="button" class="btn cast-custom-cancel">取消</button>' +
+      '</div></div>' +
+      '</section>';
+
+    var gateEl = pane.querySelector('.cast-remote-gate');
+    var sensInput = pane.querySelector('.cast-sens');
+    var sensVal = pane.querySelector('.cast-sens-val');
+    var sens = 1.5;
+    try { sens = Math.min(3, Math.max(0.5, parseFloat(localStorage.getItem(REMOTE_SENS_KEY)) || 1.5)); }
+    catch (err) { /* 隐私模式 */ }
+    sensInput.value = String(sens);
+    sensVal.textContent = sens.toFixed(1) + '×';
+    sensInput.addEventListener('input', function () {
+      sens = parseFloat(sensInput.value) || 1.5;
+      sensVal.textContent = sens.toFixed(1) + '×';
+      try { localStorage.setItem(REMOTE_SENS_KEY, String(sens)); } catch (err) { /* ignore */ }
+    });
+
+    function updateGate() {
+      gateEl.textContent = phoneAllowFlag
+        ? '' : '电脑侧未允许操作：请在电脑互联面板打开「允许手机操作电脑」。';
+    }
+    updateGate();
+    ctx.phoneMsg(function (msg) {
+      if (msg.t === 'state' || msg.t === 'allow-control' || msg.t === 'joined') updateGate();
+    });
+
+    function sendInput(payload) {
+      if (!ctx.ensurePhone()) return false;
+      // joined/state 到达前 allowControl 未知：乐观发送，由枢纽门控兜底。
+      if (phoneJoinedFlag && !phoneAllowFlag) { updateGate(); return false; }
+      payload.t = 'input';
+      payload.target = 'pc';
+      ctx.phoneSend(payload);
+      return true;
+    }
+
+    /* 触摸板：相对位移 × 灵敏度，33Hz 节流（两次发送之间的位移累加）。 */
+    var pad = pane.querySelector('.cast-pad');
+    var padActive = false, padLast = null, accX = 0, accY = 0;
+    var padTimer = null, downAt = 0, moved = 0;
+    function flushPad() {
+      if (!padActive || (!accX && !accY)) return;
+      var dx = Math.round(accX * sens), dy = Math.round(accY * sens);
+      accX = 0; accY = 0;
+      if (dx || dy) sendInput({ kind: 'move-rel', dx: dx, dy: dy });
+    }
+    pad.addEventListener('pointerdown', function (event) {
+      event.preventDefault();
+      pad.setPointerCapture(event.pointerId);
+      padActive = true;
+      padLast = { x: event.clientX, y: event.clientY };
+      downAt = Date.now(); moved = 0;
+      clearInterval(padTimer);
+      padTimer = setInterval(flushPad, 30);
+    });
+    pad.addEventListener('pointermove', function (event) {
+      if (!padActive || !padLast) return;
+      var dx = event.clientX - padLast.x, dy = event.clientY - padLast.y;
+      padLast = { x: event.clientX, y: event.clientY };
+      accX += dx; accY += dy;
+      moved += Math.abs(dx) + Math.abs(dy);
+    });
+    function padEnd() {
+      if (!padActive) return;
+      flushPad();
+      padActive = false;
+      padLast = null;
+      clearInterval(padTimer);
+      padTimer = null;
+      // 轻点 = 单击（拖动锁定时不触发，避免拖拽中误点）。
+      if (moved < 6 && Date.now() - downAt < 250 && !dragLock.checked) {
+        sendInput({ kind: 'click', button: 0 });
+      }
+    }
+    pad.addEventListener('pointerup', padEnd);
+    pad.addEventListener('pointercancel', padEnd);
+    pad.addEventListener('keydown', function (event) {
+      var step = { ArrowLeft: [-8, 0], ArrowRight: [8, 0], ArrowUp: [0, -8], ArrowDown: [0, 8] }[event.key];
+      if (step) {
+        event.preventDefault();
+        sendInput({ kind: 'move-rel', dx: Math.round(step[0] * sens), dy: Math.round(step[1] * sens) });
+      } else if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        sendInput({ kind: 'click', button: 0 });
+      }
+    });
+
+    /* 左/右键：按住模型（pointerdown=down，pointerup=up）；键盘 Enter/Space 同样按住。 */
+    function wireHoldButton(btn, button) {
+      var held = false;
+      function down(event) {
+        if (event) event.preventDefault();
+        if (held) return;
+        held = true;
+        sendInput({ kind: 'down', button: button });
+      }
+      function up() {
+        if (!held) return;
+        held = false;
+        sendInput({ kind: 'up', button: button });
+      }
+      btn.addEventListener('pointerdown', function (event) {
+        btn.setPointerCapture(event.pointerId);
+        down(event);
+      });
+      btn.addEventListener('pointerup', up);
+      btn.addEventListener('pointercancel', up);
+      btn.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter' || event.key === ' ') down(event);
+      });
+      btn.addEventListener('keyup', function (event) {
+        if (event.key === 'Enter' || event.key === ' ') up();
+      });
+      btn.addEventListener('blur', up);
+      ctx.onCleanup(up);
+    }
+    wireHoldButton(pane.querySelector('.cast-btn-left'), 0);
+    wireHoldButton(pane.querySelector('.cast-btn-right'), 2);
+    pane.querySelector('.cast-btn-dbl').addEventListener('click', function () {
+      sendInput({ kind: 'dblclick', button: 0 });
+    });
+    var dragLock = pane.querySelector('.cast-drag-lock');
+    dragLock.addEventListener('change', function () {
+      sendInput({ kind: dragLock.checked ? 'down' : 'up', button: 0 });
+    });
+    ctx.onCleanup(function () {
+      if (dragLock.checked) sendInput({ kind: 'up', button: 0 });
+      clearInterval(padTimer);
+    });
+
+    /* 滚轮竖条：拖动像素每 40px 折算一格（WHEEL_DELTA=120）。 */
+    var wheelEl = pane.querySelector('.cast-wheel');
+    var wheelActive = false, wheelLastY = 0, wheelAcc = 0;
+    function wheelStep(dy) {
+      sendInput({ kind: 'wheel', dy: dy });
+      wheelEl.setAttribute('aria-valuenow', dy > 0 ? '-1' : '1');
+    }
+    wheelEl.addEventListener('pointerdown', function (event) {
+      event.preventDefault();
+      wheelEl.setPointerCapture(event.pointerId);
+      wheelActive = true;
+      wheelLastY = event.clientY;
+      wheelAcc = 0;
+    });
+    wheelEl.addEventListener('pointermove', function (event) {
+      if (!wheelActive) return;
+      wheelAcc += event.clientY - wheelLastY;
+      wheelLastY = event.clientY;
+      while (Math.abs(wheelAcc) >= 40) {
+        // 手指下滑 = 内容向上滚（负 delta），与触摸板自然方向一致。
+        wheelStep(wheelAcc > 0 ? -120 : 120);
+        wheelAcc += wheelAcc > 0 ? -40 : 40;
+      }
+    });
+    function wheelEnd() { wheelActive = false; wheelAcc = 0; }
+    wheelEl.addEventListener('pointerup', wheelEnd);
+    wheelEl.addEventListener('pointercancel', wheelEnd);
+    wheelEl.addEventListener('keydown', function (event) {
+      if (event.key === 'ArrowUp') { event.preventDefault(); wheelStep(120); }
+      if (event.key === 'ArrowDown') { event.preventDefault(); wheelStep(-120); }
+    });
+
+    /* 文本发送 */
+    var textInput = pane.querySelector('.cast-remote-text');
+    function sendText() {
+      var text = textInput.value;
+      if (!text) return;
+      if (sendInput({ kind: 'text', text: text })) textInput.value = '';
+    }
+    pane.querySelector('.cast-remote-text-send').addEventListener('click', sendText);
+    textInput.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter') sendText();
+    });
+
+    /* 特殊键 / 组合键 / 媒体键 */
+    function addKeys(containerSel, defs) {
+      var box = pane.querySelector(containerSel);
+      defs.forEach(function (def) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn cast-key';
+        btn.textContent = def[0];
+        btn.addEventListener('click', function () {
+          if (def[2]) sendInput({ kind: 'combo', vks: def[2] });
+          else sendInput({ kind: 'key', vk: def[1] });
+        });
+        box.appendChild(btn);
+      });
+    }
+    addKeys('.cast-keys-special', [
+      ['Esc', 0x1B], ['Tab', 0x09], ['Enter', 0x0D], ['⌫', 0x08],
+      ['←', 0x25], ['↑', 0x26], ['→', 0x27], ['↓', 0x28], ['Win', 0x5B]
+    ]);
+    addKeys('.cast-keys-combo', [
+      ['Alt+Tab', 0, [0x12, 0x09]], ['Alt+F4', 0, [0x12, 0x73]],
+      ['Ctrl+C', 0, [0x11, 0x43]], ['Ctrl+V', 0, [0x11, 0x56]],
+      ['Ctrl+X', 0, [0x11, 0x58]], ['Ctrl+Z', 0, [0x11, 0x5A]],
+      ['Ctrl+A', 0, [0x11, 0x41]]
+    ]);
+    addKeys('.cast-keys-media', [
+      ['⏯', 0xB3], ['⏹', 0xB2], ['⏮', 0xB1], ['⏭', 0xB0],
+      ['音量+', 0xAF], ['音量−', 0xAE], ['静音', 0xAD]
+    ]);
+
+    /* 自定义按钮：localStorage 持久化，组合键录制或文本。 */
+    var customList = pane.querySelector('.cast-custom-list');
+    var form = pane.querySelector('.cast-custom-form');
+    var nameInput = pane.querySelector('.cast-custom-name');
+    var modeSelect = pane.querySelector('.cast-custom-mode');
+    var recInput = pane.querySelector('.cast-custom-rec');
+    var textRow = pane.querySelector('.cast-custom-text-row');
+    var recRow = pane.querySelector('.cast-custom-rec-row');
+    var customTextInput = pane.querySelector('.cast-custom-text');
+    var recorded = [];
+
+    function loadCustom() {
+      try { return JSON.parse(localStorage.getItem(REMOTE_BTNS_KEY) || '[]') || []; }
+      catch (err) { return []; }
+    }
+    function saveCustom(list) {
+      try { localStorage.setItem(REMOTE_BTNS_KEY, JSON.stringify(list.slice(0, 24))); }
+      catch (err) { /* 隐私模式 */ }
+    }
+    function renderCustom() {
+      customList.innerHTML = '';
+      var list = loadCustom();
+      if (!list.length) {
+        customList.innerHTML = '<p class="cast-hint">还没有自定义按钮。</p>';
+        return;
+      }
+      list.forEach(function (item, index) {
+        var row = document.createElement('div');
+        row.className = 'cast-custom-row';
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn cast-key';
+        btn.textContent = item.label;
+        btn.title = item.vks ? item.vks.map(vkName).join('+') : (item.text || '');
+        btn.addEventListener('click', function () {
+          if (item.vks && item.vks.length) sendInput({ kind: 'combo', vks: item.vks });
+          else if (item.text) sendInput({ kind: 'text', text: item.text });
+        });
+        var del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'btn cast-custom-del';
+        del.textContent = '×';
+        del.setAttribute('aria-label', '删除按钮 ' + item.label);
+        del.addEventListener('click', function () {
+          var next = loadCustom();
+          next.splice(index, 1);
+          saveCustom(next);
+          renderCustom();
+        });
+        row.appendChild(btn);
+        row.appendChild(del);
+        customList.appendChild(row);
+      });
+    }
+    renderCustom();
+
+    pane.querySelector('.cast-custom-add').addEventListener('click', function () {
+      form.hidden = !form.hidden;
+      if (!form.hidden) nameInput.focus();
+    });
+    modeSelect.addEventListener('change', function () {
+      var isCombo = modeSelect.value === 'combo';
+      recRow.hidden = !isCombo;
+      textRow.hidden = isCombo;
+      pane.querySelector('.cast-custom-rec-clear').hidden = !isCombo;
+    });
+    recInput.addEventListener('keydown', function (event) {
+      // Esc 不拦截（关面板）；其余按键录进组合键。Alt+Tab 可录，裸 Tab 放行做焦点导航。
+      if (event.key === 'Escape') return;
+      if (event.key === 'Tab' && !event.altKey && !event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      // keyCode 与 Windows VK 对字母/数字/功能键一致；修饰键单独收集。
+      var vk = event.keyCode || 0;
+      if (!vk) return;
+      var mods = [];
+      if (event.ctrlKey && vk !== 0x11) mods.push(0x11);
+      if (event.altKey && vk !== 0x12) mods.push(0x12);
+      if (event.shiftKey && vk !== 0x10) mods.push(0x10);
+      if (event.metaKey && vk !== 0x5B) mods.push(0x5B);
+      if (vk === 0x10 || vk === 0x11 || vk === 0x12 || vk === 0x5B) return; // 只按修饰键不算完成
+      recorded = mods.concat([vk]);
+      recInput.value = recorded.map(vkName).join(' + ');
+    });
+    pane.querySelector('.cast-custom-rec-clear').addEventListener('click', function () {
+      recorded = [];
+      recInput.value = '';
+    });
+    pane.querySelector('.cast-custom-cancel').addEventListener('click', function () {
+      form.hidden = true;
+    });
+    pane.querySelector('.cast-custom-save').addEventListener('click', function () {
+      var label = nameInput.value.trim();
+      if (!label) { ctx.setStatus('请填写按钮名称'); return; }
+      var item = { label: label };
+      if (modeSelect.value === 'combo') {
+        if (!recorded.length) { ctx.setStatus('请先在录制框按下组合键'); return; }
+        item.vks = recorded.slice();
+      } else {
+        var text = customTextInput.value;
+        if (!text) { ctx.setStatus('请填写要发送的文本'); return; }
+        item.text = text;
+      }
+      var list = loadCustom();
+      list.push(item);
+      saveCustom(list);
+      renderCustom();
+      nameInput.value = '';
+      customTextInput.value = '';
+      recorded = [];
+      recInput.value = '';
+      form.hidden = true;
+    });
+
+    ctx.onActivate(function () { ctx.ensurePhone(); updateGate(); });
+    return pane;
+  }
+
+  /* ---------------- 页签内容：摄像头（仅安卓） ---------------- */
+
+  function buildCameraPane(ctx) {
+    var pane = document.createElement('section');
+    pane.className = 'cast-pane';
+    pane.setAttribute('role', 'tabpanel');
+    pane.setAttribute('aria-label', '摄像头');
+    pane.innerHTML =
+      '<section class="cast-card">' +
+      '<h3>把手机摄像头投给电脑</h3>' +
+      '<div class="cast-form-btns">' +
+      '<button type="button" class="btn btn-primary cast-cam-start">开始</button>' +
+      '<button type="button" class="btn cast-cam-stop" hidden>停止</button>' +
+      '<button type="button" class="btn cast-cam-flip">切换前后摄</button>' +
+      '</div>' +
+      '<p class="cast-hint cast-cam-state" role="status">未开始。开始后电脑在互联面板「设备」列表点「观看」即可看到画面。</p>' +
+      '<p class="cast-hint">画面只在互联面板内可见，不做系统级虚拟摄像头。长边 640、约 12fps。</p>' +
+      '<video class="cast-cam-video" playsinline muted hidden></video>' +
+      '</section>';
+    var video = pane.querySelector('.cast-cam-video');
+    var canvas = document.createElement('canvas');
+    var cctx = canvas.getContext('2d');
+    var stateEl = pane.querySelector('.cast-cam-state');
+    var startBtn = pane.querySelector('.cast-cam-start');
+    var stopBtn = pane.querySelector('.cast-cam-stop');
+    var flipBtn = pane.querySelector('.cast-cam-flip');
+    var stream = null, timer = null, facing = 'environment', starting = false;
+    var streaming = false;
+
+    function stopCamera() {
+      clearInterval(timer);
+      timer = null;
+      if (streaming) {
+        ctx.phoneSend({ t: 'cast-stop' });
+        streaming = false;
+      }
+      if (stream) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        stream = null;
+      }
+      video.srcObject = null;
+      startBtn.hidden = false;
+      stopBtn.hidden = true;
+      stateEl.textContent = '未开始。开始后电脑在互联面板「设备」列表点「观看」即可看到画面。';
+    }
+
+    async function startCamera() {
+      if (starting || stream) return;
+      if (!ctx.ensurePhone()) return;
+      starting = true;
+      var media;
+      try {
+        media = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 1280 }, facingMode: facing }, audio: false
+        });
+      } catch (err) {
+        starting = false;
+        stateEl.textContent = '无法打开摄像头：' + err.message;
+        return;
+      }
+      starting = false;
+      stream = media;
+      video.srcObject = media;
+      try { await video.play(); } catch (err) { /* 部分 WebView 自动播放即可 */ }
+      startBtn.hidden = true;
+      stopBtn.hidden = false;
+      stateEl.textContent = '正在投出摄像头画面：电脑在「设备」列表点「观看」。';
+      var sentStart = false;
+      timer = setInterval(function () {
+        if (!stream || !phoneWs || phoneWs.readyState !== 1 || !phoneJoinedFlag) return;
+        var vw = video.videoWidth, vh = video.videoHeight;
+        if (!vw || !vh) return;
+        var scale = 640 / Math.max(vw, vh);
+        var w = Math.max(2, Math.round(vw * Math.min(1, scale)));
+        var h = Math.max(2, Math.round(vh * Math.min(1, scale)));
+        if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+        cctx.drawImage(video, 0, 0, w, h);
+        canvas.toBlob(function (blob) {
+          if (!blob || !stream) return;
+          blob.arrayBuffer().then(function (buf) {
+            if (!stream || !phoneWs || phoneWs.readyState !== 1) return;
+            if (!sentStart) {
+              sentStart = true;
+              streaming = true;
+              ctx.phoneSend({ t: 'cast-start', w: w, h: h, source: 'camera' });
+            }
+            phoneSendBin(lcf1Frame(w, h, new Uint8Array(buf)));
+          });
+        }, 'image/jpeg', 0.6);
+      }, 83);
+      media.getVideoTracks()[0].addEventListener('ended', function () {
+        if (stream === media) stopCamera();
+      });
+    }
+
+    startBtn.addEventListener('click', startCamera);
+    stopBtn.addEventListener('click', stopCamera);
+    flipBtn.addEventListener('click', function () {
+      facing = facing === 'environment' ? 'user' : 'environment';
+      if (stream) {
+        stopCamera();
+        startCamera();
+      } else {
+        stateEl.textContent = '已选择' + (facing === 'environment' ? '后置' : '前置') + '摄像头，点「开始」投出。';
+      }
+    });
+    ctx.onActivate(function () { ctx.ensurePhone(); });
+    ctx.onCleanup(stopCamera);
+    return pane;
+  }
+
   /* ---------------- 面板 ---------------- */
+
+  var TAB_DEFS_PC = [
+    ['screen', '投屏'], ['clip', '剪贴板'], ['files', '文件'],
+    ['photos', '照片'], ['events', '通知'], ['audio', '声音']
+  ];
+  var TAB_DEFS_ANDROID = [
+    ['screen', '投屏'], ['remote', '遥控'], ['audio', '声音'],
+    ['camera', '摄像头'], ['files', '文件']
+  ];
 
   function open() {
     if (session) { session.overlay.querySelector('.cast-stage').focus(); return; }
+    hubMsgHandlers = [];
+    hubBinHandlers = [];
+    phoneMsgHandlers = [];
+    phoneBinHandlers = [];
+    cleanups = [];
+    phoneWs = null;
+    phoneJoinedFlag = false;
+    phoneAllowFlag = false;
+    phoneFatal = '';
+    phoneWant = false;
+    phonePeerKey = '';
+    clearTimeout(phoneTimer);
+
     var overlay = document.createElement('div');
     overlay.className = 'expense-modal cast-modal';
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
-    overlay.setAttribute('aria-label', '投屏');
+    overlay.setAttribute('aria-label', '互联');
     overlay.innerHTML =
       '<div class="cast-stage" tabindex="-1">' +
       '<header class="cast-top">' +
-      '<div class="cast-title"><span class="cast-dot" aria-hidden="true"></span><h2>投屏</h2>' +
+      '<div class="cast-title"><span class="cast-dot" aria-hidden="true"></span><h2>互联</h2>' +
       '<p class="cast-status" role="status">正在检测本地服务…</p></div>' +
-      '<button type="button" class="expense-close cast-close" aria-label="关闭投屏">×</button>' +
+      '<button type="button" class="expense-close cast-close" aria-label="关闭互联">×</button>' +
       '</header>' +
+      '<div class="cast-tabs" role="tablist" aria-label="互联功能" hidden></div>' +
       '<div class="cast-body">' +
+      '<div class="cast-pane cast-pane-screen">' +
       '<aside class="cast-side">' +
       '<section class="cast-card cast-pair-card">' +
       '<h3>连接手机</h3>' +
@@ -231,6 +1963,7 @@
       '<input type="text" class="cast-key-input" placeholder="输入文字发送到手机…" hidden>' +
       '</main>' +
       '</div>' +
+      '</div>' +
       '</div>';
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
@@ -249,15 +1982,148 @@
     var keyInput = overlay.querySelector('.cast-key-input');
     var watchPhoneBtn = overlay.querySelector('.cast-watch-phone');
     var watchPcBtn = overlay.querySelector('.cast-watch-pc');
+    var tabsEl = overlay.querySelector('.cast-tabs');
+    var bodyEl = overlay.querySelector('.cast-body');
+    var screenPane = overlay.querySelector('.cast-pane-screen');
+    screenPane.setAttribute('role', 'tabpanel');
+    screenPane.setAttribute('aria-label', '投屏');
 
     var viewer = null;
     var watching = null;        // 'phone' | 'pc' | null
     var watchPhoneId = '';
     var platform = 'browser';
+    var activeTab = 'screen';
+    var paneMap = { screen: screenPane };
+    var activateHooks = { screen: [] };
+    var tabButtons = {};
 
     session = { overlay: overlay };
 
     function setStatus(text) { statusEl.textContent = text; }
+
+    /* RPC：phone-call → phone-result（按 req 路由），带超时与连接守卫。 */
+    var rpcSeq = 0;
+    var rpcPending = {};
+    function rpc(method, args, timeoutMs) {
+      return new Promise(function (resolve) {
+        if (!uiWs || uiWs.readyState !== 1) {
+          resolve({ ok: false, error: '本地服务未连接' });
+          return;
+        }
+        rpcSeq += 1;
+        var req = 'r' + Date.now().toString(36) + '-' + rpcSeq;
+        var timer = setTimeout(function () {
+          if (rpcPending[req]) {
+            delete rpcPending[req];
+            resolve({ ok: false, error: '手机响应超时' });
+          }
+        }, timeoutMs || 15000);
+        rpcPending[req] = {
+          done: function (msg) {
+            clearTimeout(timer);
+            resolve({ ok: !!msg.ok, data: msg.data, error: msg.error, req: req });
+          }
+        };
+        sendHub({ t: 'phone-call', req: req, method: method, args: args || {} });
+      });
+    }
+    hubMsgHandlers.push(function (msg) {
+      if (msg.t === 'phone-result' && rpcPending[msg.req]) {
+        var entry = rpcPending[msg.req];
+        delete rpcPending[msg.req];
+        entry.done(msg);
+      }
+    });
+
+    function paneCtx() {
+      return {
+        platform: platform,
+        overlay: overlay,
+        setStatus: setStatus,
+        sendHub: sendHub,
+        phoneSend: phoneSend,
+        ensurePhone: function () {
+          phoneWant = true;
+          return !!ensurePhoneWs();
+        },
+        rpc: rpc,
+        hubMsg: function (fn) { hubMsgHandlers.push(fn); },
+        hubBin: function (fn) { hubBinHandlers.push(fn); },
+        phoneMsg: function (fn) { phoneMsgHandlers.push(fn); },
+        phoneBin: function (fn) { phoneBinHandlers.push(fn); },
+        onActivate: function (fn) { activateHooks[buildingTab].push(fn); },
+        onCleanup: function (fn) { cleanups.push(fn); }
+      };
+    }
+    // onActivate 需要知道注册者所属页签：build 时临时设置。
+    var buildingTab = 'screen';
+
+    function buildPane(id) {
+      buildingTab = id;
+      activateHooks[id] = activateHooks[id] || [];
+      var ctx = paneCtx();
+      var pane;
+      if (id === 'clip') pane = buildClipPane(ctx);
+      else if (id === 'files') pane = buildFilesPane(ctx);
+      else if (id === 'photos') pane = buildPhotosPane(ctx);
+      else if (id === 'events') pane = buildEventsPane(ctx);
+      else if (id === 'audio') pane = buildAudioPane(ctx);
+      else if (id === 'remote') pane = buildRemotePane(ctx);
+      else if (id === 'camera') pane = buildCameraPane(ctx);
+      buildingTab = 'screen';
+      pane.hidden = true;
+      pane.dataset.tab = id;
+      bodyEl.appendChild(pane);
+      paneMap[id] = pane;
+      return pane;
+    }
+
+    function activateTab(id) {
+      if (!paneMap[id]) return;
+      activeTab = id;
+      Object.keys(paneMap).forEach(function (key) {
+        paneMap[key].hidden = key !== id;
+      });
+      Object.keys(tabButtons).forEach(function (key) {
+        var on = key === id;
+        tabButtons[key].classList.toggle('is-on', on);
+        tabButtons[key].setAttribute('aria-selected', on ? 'true' : 'false');
+        tabButtons[key].tabIndex = on ? 0 : -1;
+      });
+      if (tabButtons[id] && tabButtons[id].scrollIntoView) {
+        tabButtons[id].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+      if (connStatusEl) connStatusEl.hidden = id === 'screen';
+      (activateHooks[id] || []).forEach(function (fn) { fn(); });
+    }
+
+    function setupTabs(defs) {
+      tabsEl.hidden = false;
+      tabsEl.innerHTML = '';
+      defs.forEach(function (def) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'lang-tab cast-tab';
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('aria-selected', 'false');
+        btn.tabIndex = -1;
+        btn.textContent = def[1];
+        btn.addEventListener('click', function () { activateTab(def[0]); });
+        btn.addEventListener('keydown', function (event) {
+          var dir = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+          if (!dir) return;
+          event.preventDefault();
+          var index = defs.findIndex(function (d) { return d[0] === def[0]; });
+          var next = defs[(index + dir + defs.length) % defs.length];
+          activateTab(next[0]);
+          tabButtons[next[0]].focus();
+        });
+        tabsEl.appendChild(btn);
+        tabButtons[def[0]] = btn;
+        if (def[0] !== 'screen') buildPane(def[0]);
+      });
+      activateTab('screen');
+    }
 
     function renderState(msg) {
       state = msg;
@@ -267,10 +2133,11 @@
       if (msg.clients && msg.clients.length) {
         msg.clients.forEach(function (c) {
           if (c.role === 'ui') return;
+          var liveLabel = c.streaming ? (c.source === 'camera' ? '摄像头' : '投屏中') : '已连接';
           html += '<div class="cast-device' + (c.streaming ? ' is-live' : '') + '">' +
             '<span class="cast-device-dot" aria-hidden="true"></span>' +
             '<span class="cast-device-name">' + esc(c.name) + '</span>' +
-            '<span class="cast-device-state">' + (c.streaming ? '投屏中' : '已连接') + '</span>' +
+            '<span class="cast-device-state">' + liveLabel + '</span>' +
             '<button type="button" class="btn cast-device-watch" data-id="' + esc(c.id) + '">观看</button>' +
             '</div>';
         });
@@ -305,10 +2172,10 @@
       barEl.hidden = false;
       viewEl.innerHTML = '';
       viewer = makeViewer(viewEl);
-      viewLabel.textContent = '手机屏幕';
+      viewLabel.textContent = '手机画面';
       wireViewerControl();
       sendHub({ t: 'watch', target: 'phone', id: watchPhoneId });
-      setStatus('正在观看手机屏幕');
+      setStatus('正在观看手机画面');
     }
 
     function startWatchPc() {
@@ -459,7 +2326,12 @@
         '<button type="button" class="btn cast-android-watch-pc">看电脑屏幕</button>' +
         '<button type="button" class="btn cast-control-setup">开启「电脑操作手机」</button>' +
         '</div>' +
-        '<p class="cast-hint">「电脑操作手机」需要在系统设置里启用人生日历的无障碍服务；投屏本身不需要。</p>';
+        '<p class="cast-hint">「电脑操作手机」需要在系统设置里启用人生日历的无障碍服务；投屏本身不需要。</p>' +
+        '<div class="cast-form-btns">' +
+        '<button type="button" class="btn cast-perms-btn">授予照片/短信/电话权限</button>' +
+        '<button type="button" class="btn cast-notify-access-btn">启用通知同步</button>' +
+        '</div>' +
+        '<p class="cast-hint">通知同步需在系统设置里为人生日历开启「通知使用权」；照片/短信/来电同步与短信回复需对应运行时权限，按需授予即可。</p>';
       overlay.querySelector('.cast-side').prepend(card);
       card.querySelector('.cast-connect-btn').addEventListener('click', async function () {
         var address = card.querySelector('.cast-addr-input').value.trim();
@@ -484,6 +2356,20 @@
         await bridgeCall('cast_open_control', {});
         setStatus('请在系统设置中启用「人生日历」无障碍服务后返回');
       });
+      card.querySelector('.cast-perms-btn').addEventListener('click', async function () {
+        var res = await bridgeCall('cast_request_perms',
+          { perms: ['photos', 'sms', 'call', 'sendSms', 'storage'] });
+        if (res && res.ok && res.granted) {
+          var denied = Object.keys(res.granted).filter(function (k) { return !res.granted[k]; });
+          setStatus(denied.length ? '未授予：' + denied.join('、') + '（对应功能不可用）' : '权限已全部授予');
+        } else {
+          setStatus((res && res.error) || '权限申请失败');
+        }
+      });
+      card.querySelector('.cast-notify-access-btn').addEventListener('click', async function () {
+        await bridgeCall('cast_open_notify_access', {});
+        setStatus('请在系统设置中为「人生日历」开启通知使用权后返回');
+      });
       card.querySelector('.cast-android-watch-pc').addEventListener('click', async function () {
         var address = card.querySelector('.cast-addr-input').value.trim();
         var code = card.querySelector('.cast-code-input').value.trim();
@@ -504,7 +2390,23 @@
 
     function close() {
       window.removeEventListener('hashchange', close);
+      // 先跑各页签清理（停采集/播放/定时器），再关连接。
+      cleanups.forEach(function (fn) { try { fn(); } catch (err) { /* ignore */ } });
+      cleanups = [];
+      hubMsgHandlers = [];
+      hubBinHandlers = [];
+      phoneMsgHandlers = [];
+      phoneBinHandlers = [];
+      Object.keys(rpcPending).forEach(function (req) {
+        rpcPending[req].done({ ok: false, error: '面板已关闭' });
+        delete rpcPending[req];
+      });
+      clearTimeout(reconnectTimer);
+      clearTimeout(phoneTimer);
       if (uiWs) { try { uiWs.close(); } catch (err) { /* ignore */ } uiWs = null; }
+      phoneWant = false;
+      if (phoneWs) { try { phoneWs.close(); } catch (err) { /* ignore */ } phoneWs = null; }
+      connStatusEl = null;
       overlay.remove();
       document.body.classList.remove('modal-open');
       session = null;
@@ -525,6 +2427,7 @@
     /* 初始化：探测环境。 */
     (async function init() {
       var info = await fetchInfo();
+      if (!session || session.overlay !== overlay) return; // 探测期间面板已被关闭
       if (info && info.platform === 'android') {
         platform = 'android';
         codeEl.textContent = '—';
@@ -535,11 +2438,19 @@
         overlay.querySelector('.cast-view').hidden = true;
         overlay.querySelector('.cast-body').classList.add('is-android');
         showAndroidForm();
+        // 直连通道状态行：非投屏页签可见。
+        connStatusEl = document.createElement('p');
+        connStatusEl.className = 'cast-hint cast-conn-status';
+        connStatusEl.setAttribute('role', 'status');
+        connStatusEl.textContent = '未连接电脑：到「投屏」页签填写地址与配对码后，其他页签会自动连接。';
+        connStatusEl.hidden = true;
+        tabsEl.after(connStatusEl);
+        setupTabs(TAB_DEFS_ANDROID);
         setStatus(info.controlReady ? '无障碍服务已启用，电脑可操作本机' : '投屏可用；启用无障碍服务后电脑可操作本机');
         return;
       }
       if (!info || !info.cast) {
-        setStatus('本地服务未运行：投屏需要 serve.py 或桌面版在后台运行');
+        setStatus('本地服务未运行：互联需要 serve.py 或桌面版在后台运行');
         codeEl.textContent = '—';
         addrEl.textContent = '—';
         watchPhoneBtn.disabled = true;
@@ -547,11 +2458,12 @@
       }
       platform = 'pc';
       renderState(info);
+      connectHub(renderState, onFrame, setStatus);
+      setupTabs(TAB_DEFS_PC);
       if (!info.capture) {
         watchPcBtn.disabled = true;
         watchPcBtn.title = '缺少屏幕采集组件（Pillow）';
       }
-      connectHub(renderState, onFrame, setStatus);
       var saved = peers();
       if (saved.length) {
         addrEl.textContent = info.lan && info.lan.length ? info.lan[0] : addrEl.textContent;

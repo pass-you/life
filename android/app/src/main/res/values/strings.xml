@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">人生日历</string>
     <string name="cast_accessibility_desc">投屏时让配对的电脑远程操作本机：点按、滑动与文字输入。仅处理来自已配对设备的指令，不读取、不上传任何屏幕内容。</string>
+    <string name="cast_notify_listener_label">人生日历 · 通知同步</string>
 </resources>

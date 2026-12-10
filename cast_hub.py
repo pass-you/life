@@ -11,24 +11,29 @@
   - 手机屏幕帧（JPEG 二进制）经枢纽转发给观看中的本机页面；
     本机页面的鼠标/键盘事件经枢纽转发给手机（安卓无障碍服务执行）。
 
-二进制帧格式：b'LCF1' + u16 宽 + u16 高 + JPEG 字节。
-控制消息一律 JSON 文本帧，字段 t 为消息类型。
+二进制帧格式：b'LCF1' + u16 宽 + u16 高 + JPEG 字节（屏幕/摄像头）；
+b'LCTX' + 8字节hex id + u32be seq + 分片（文件互传）；b'LCA1' 手机麦克风 PCM；
+b'LCA2' PC 声音 PCM。控制消息一律 JSON 文本帧，字段 t 为消息类型。
 
 serve.py 与 desktop/main.py 共用本模块；CastHub 每进程一个实例。
 """
 
 from __future__ import annotations
 
+import array
 import base64
 import ctypes
 import hashlib
 import io
 import json
+import os
+import re
 import secrets
 import socket
 import struct
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -38,6 +43,13 @@ CAPTURE_MAX_WIDTH = 1280
 CAPTURE_FPS = 20
 CAPTURE_QUALITY = 65
 INPUT_RATE_LIMIT = 400  # 每秒最多注入事件数，防失控 flooding
+CLIP_MAX_CHARS = 256 * 1024      # clip-set 超长截断
+CHUNK_MAX_BYTES = 512 * 1024     # LCTX 单分片上限
+FILE_DIR_NAME = "人生日历互传"
+AUDIO_SAMPLE_RATE = 48000        # LCA2：48kHz 立体声 Int16LE
+AUDIO_CHANNELS = 2
+AUDIO_BLOCK_BYTES = AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 2 * 40 // 1000  # ~40ms/块
+EVENT_LOG_MAX = 300
 
 
 # ---------------- WebSocket 帧编解码（服务端视角） ----------------
@@ -151,6 +163,238 @@ class WsConn:
             pass
 
 
+# ---------------- 剪贴板（ctypes user32/kernel32，CF_UNICODETEXT） ----------------
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
+
+def _clip_api():
+    u = ctypes.windll.user32
+    k = ctypes.windll.kernel32
+    u.OpenClipboard.argtypes = [ctypes.c_void_p]
+    u.GetClipboardData.argtypes = [ctypes.c_uint]
+    u.GetClipboardData.restype = ctypes.c_void_p
+    u.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    u.SetClipboardData.restype = ctypes.c_void_p
+    k.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    k.GlobalAlloc.restype = ctypes.c_void_p
+    k.GlobalLock.argtypes = [ctypes.c_void_p]
+    k.GlobalLock.restype = ctypes.c_void_p
+    k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    k.GlobalFree.argtypes = [ctypes.c_void_p]
+    k.GlobalFree.restype = ctypes.c_void_p
+    return u, k
+
+
+def clip_read() -> str | None:
+    """读系统剪贴板文本；被占用/不可用时返回 None（调用方跳过本轮，不崩）。"""
+    try:
+        u, k = _clip_api()
+    except Exception:
+        return None
+    for _ in range(3):
+        if u.OpenClipboard(None):
+            break
+        time.sleep(0.03)   # 其他进程短暂持有剪贴板：退避重试
+    else:
+        return None
+    try:
+        handle = u.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return None
+        ptr = k.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            k.GlobalUnlock(handle)
+    except Exception:
+        return None
+    finally:
+        u.CloseClipboard()
+
+
+def clip_write(text: str) -> bool:
+    """写系统剪贴板（CF_UNICODETEXT）。成功后内存归系统所有，不得再释放。"""
+    try:
+        u, k = _clip_api()
+    except Exception:
+        return False
+    data = text.encode("utf-16-le") + b"\x00\x00"
+    for _ in range(3):
+        if u.OpenClipboard(None):
+            break
+        time.sleep(0.03)
+    else:
+        return False
+    try:
+        handle = k.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not handle:
+            return False
+        ptr = k.GlobalLock(handle)
+        if not ptr:
+            k.GlobalFree(handle)
+            return False
+        ctypes.memmove(ptr, data, len(data))
+        k.GlobalUnlock(handle)
+        u.EmptyClipboard()
+        if not u.SetClipboardData(CF_UNICODETEXT, handle):
+            k.GlobalFree(handle)   # 失败时所有权仍在我方，必须释放
+            return False
+        return True
+    except Exception:
+        return False
+    finally:
+        u.CloseClipboard()
+
+
+# ---------------- WASAPI 环回采集（ctypes COM，标准库） ----------------
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort),
+                ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+
+def _guid(s: str) -> _GUID:
+    b = bytes.fromhex(s.replace("-", ""))
+    d1, d2, d3 = struct.unpack(">IHH", b[:8])   # 字符串是大端表示，字段按本机小端存储
+    return _GUID(d1, d2, d3, (ctypes.c_ubyte * 8)(*b[8:]))
+
+
+class _WAVEFORMATEX(ctypes.Structure):
+    _fields_ = [("wFormatTag", ctypes.c_ushort), ("nChannels", ctypes.c_ushort),
+                ("nSamplesPerSec", ctypes.c_ulong), ("nAvgBytesPerSec", ctypes.c_ulong),
+                ("nBlockAlign", ctypes.c_ushort), ("wBitsPerSample", ctypes.c_ushort),
+                ("cbSize", ctypes.c_ushort)]
+
+
+def _com_call(ptr, index: int, restype, argtypes, *args):
+    """按 vtable 槽位调用 COM 接口方法（this 指针显式传入）。"""
+    vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
+    fn = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(
+        ctypes.cast(vtbl, ctypes.POINTER(ctypes.c_void_p))[index])
+    return fn(ptr, *args)
+
+
+_IID_IMMDeviceEnumerator = _guid("A95664D2-9614-4F35-A746-DE8DB63617E6")
+_CLSID_MMDeviceEnumerator = _guid("BCDE0395-E52F-467C-8E3D-C4579291692E")
+_IID_IAudioClient = _guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2")
+_IID_IAudioCaptureClient = _guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317")
+_AUDCLNT_SHAREMODE_SHARED = 0
+_AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000
+_AUDCLNT_BUFFERFLAGS_SILENT = 0x2
+
+
+def _wasapi_loopback(emit, stop: threading.Event, deadline: float) -> None:
+    """采集默认渲染端点环回，按 ~40ms 块 emit PCM（LCA2 载荷）。
+
+    COM 在本线程内初始化/释放；失败抛异常由调用方如实记录。
+    stop 置位或到达 deadline（time.monotonic 基准）即退出并释放全部接口。
+    """
+    ole32 = ctypes.windll.ole32
+    hr = ole32.CoInitializeEx(None, 0x2)   # COINIT_APARTMENTTHREADED，每线程一次
+    if hr < 0:
+        raise OSError("CoInitializeEx 失败 hr=0x%08X" % (hr & 0xFFFFFFFF))
+    enum = client = capture = None
+    started = False
+    try:
+        p = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(ctypes.byref(_CLSID_MMDeviceEnumerator), None,
+                                    0x17, ctypes.byref(_IID_IMMDeviceEnumerator),
+                                    ctypes.byref(p))
+        if hr < 0:
+            raise OSError("CoCreateInstance(MMDeviceEnumerator) hr=0x%08X" % (hr & 0xFFFFFFFF))
+        enum = p.value
+        dev = ctypes.c_void_p()
+        # IMMDeviceEnumerator::GetDefaultAudioEndpoint(eRender=0, eConsole=0) — vtable #4
+        hr = _com_call(enum, 4, ctypes.c_long,
+                       [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)],
+                       0, 0, ctypes.byref(dev))
+        if hr < 0:
+            raise OSError("无默认渲染端点 hr=0x%08X" % (hr & 0xFFFFFFFF))
+        try:
+            pc = ctypes.c_void_p()
+            # IMMDevice::Activate — vtable #3
+            hr = _com_call(dev.value, 3, ctypes.c_long,
+                           [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+                            ctypes.POINTER(ctypes.c_void_p)],
+                           ctypes.byref(_IID_IAudioClient), 0x17, None, ctypes.byref(pc))
+            if hr < 0:
+                raise OSError("Activate(IAudioClient) hr=0x%08X" % (hr & 0xFFFFFFFF))
+            client = pc.value
+        finally:
+            _com_call(dev.value, 2, ctypes.c_ulong, [])   # Release
+        # 固定请求 48kHz 立体声 Int16；共享模式环回通常与系统混音格式一致，
+        # 不一致时 Initialize 失败 → 上层记录错误，页面走 getDisplayMedia 兜底。
+        fmt = _WAVEFORMATEX(1, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
+                            AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 2, AUDIO_CHANNELS * 2, 16, 0)
+        # IAudioClient::Initialize — vtable #3；缓冲 200ms（100ns 单位）
+        hr = _com_call(client, 3, ctypes.c_long,
+                       [ctypes.c_int, ctypes.c_ulong, ctypes.c_longlong, ctypes.c_longlong,
+                        ctypes.POINTER(_WAVEFORMATEX), ctypes.c_void_p],
+                       _AUDCLNT_SHAREMODE_SHARED, _AUDCLNT_STREAMFLAGS_LOOPBACK,
+                       2000000, 0, ctypes.byref(fmt), None)
+        if hr < 0:
+            raise OSError("IAudioClient.Initialize(loopback 48k/立体声/16bit) hr=0x%08X"
+                          % (hr & 0xFFFFFFFF))
+        psvc = ctypes.c_void_p()
+        # IAudioClient::GetService — vtable #14
+        hr = _com_call(client, 14, ctypes.c_long,
+                       [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                       ctypes.byref(_IID_IAudioCaptureClient), ctypes.byref(psvc))
+        if hr < 0:
+            raise OSError("GetService(IAudioCaptureClient) hr=0x%08X" % (hr & 0xFFFFFFFF))
+        capture = psvc.value
+        # IAudioClient::Start — vtable #10
+        hr = _com_call(client, 10, ctypes.c_long, [])
+        if hr < 0:
+            raise OSError("IAudioClient.Start hr=0x%08X" % (hr & 0xFFFFFFFF))
+        started = True
+        buf = bytearray()
+        while not stop.is_set() and time.monotonic() < deadline:
+            frames = ctypes.c_uint32()
+            # IAudioCaptureClient::GetNextPacketSize — vtable #5
+            hr = _com_call(capture, 5, ctypes.c_long,
+                           [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(frames))
+            if hr < 0:
+                raise OSError("GetNextPacketSize hr=0x%08X" % (hr & 0xFFFFFFFF))
+            if frames.value == 0:
+                stop.wait(0.01)
+                continue
+            data = ctypes.c_void_p()
+            got = ctypes.c_uint32()
+            flags = ctypes.c_uint32()
+            # IAudioCaptureClient::GetBuffer — vtable #3
+            hr = _com_call(capture, 3, ctypes.c_long,
+                           [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint32),
+                            ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.c_void_p],
+                           ctypes.byref(data), ctypes.byref(got), ctypes.byref(flags), None, None)
+            if hr < 0:
+                raise OSError("GetBuffer hr=0x%08X" % (hr & 0xFFFFFFFF))
+            nbytes = got.value * AUDIO_CHANNELS * 2
+            if flags.value & _AUDCLNT_BUFFERFLAGS_SILENT:
+                buf.extend(b"\x00" * nbytes)
+            elif data.value and nbytes:
+                buf.extend(ctypes.string_at(data.value, nbytes))
+            # IAudioCaptureClient::ReleaseBuffer — vtable #4
+            _com_call(capture, 4, ctypes.c_long, [ctypes.c_uint32], got.value)
+            while len(buf) >= AUDIO_BLOCK_BYTES:
+                emit(bytes(buf[:AUDIO_BLOCK_BYTES]))
+                del buf[:AUDIO_BLOCK_BYTES]
+    finally:
+        if capture:
+            _com_call(capture, 2, ctypes.c_ulong, [])
+        if client:
+            if started:
+                _com_call(client, 11, ctypes.c_long, [])   # Stop
+            _com_call(client, 2, ctypes.c_ulong, [])
+        if enum:
+            _com_call(enum, 2, ctypes.c_ulong, [])
+        ole32.CoUninitialize()
+
+
 # ---------------- Windows 输入注入（ctypes SendInput，标准库） ----------------
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -194,6 +438,9 @@ _MOUSE_DOWN_UP = {
     2: (0x0020, 0x0040),   # right
 }
 
+_EXTENDED_VKS = frozenset((0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+                           0x2D, 0x2E, 0x5B, 0x5C, 0x6F, 0x90))
+
 
 def inject_event(ev: dict) -> None:
     """执行一条来自配对手机的输入事件（坐标为 0..1 归一化，主屏）。"""
@@ -202,6 +449,11 @@ def inject_event(ev: dict) -> None:
         x = min(max(float(ev.get("x", 0)), 0.0), 1.0)
         y = min(max(float(ev.get("y", 0)), 0.0), 1.0)
         _send_input(_mouse(0x0001 | 0x8000, int(x * 65535), int(y * 65535)))
+    elif kind == "move-rel":
+        # 相对像素位移（页面已乘灵敏度）；钳幅防失控注入
+        dx = max(-4096, min(4096, int(ev.get("dx", 0))))
+        dy = max(-4096, min(4096, int(ev.get("dy", 0))))
+        _send_input(_mouse(0x0001, dx=dx, dy=dy))
     elif kind in ("down", "up"):
         flags = _MOUSE_DOWN_UP.get(int(ev.get("button", 0)), _MOUSE_DOWN_UP[0])
         _send_input(_mouse(flags[0] if kind == "down" else flags[1]))
@@ -220,9 +472,23 @@ def inject_event(ev: dict) -> None:
         vk = int(ev.get("vk", 0))
         if 0 < vk < 256:
             flags = 0 if ev.get("down", True) else 0x0002
-            extended = 0x0001 if vk in (0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
-                                        0x2D, 0x2E, 0x5B, 0x5C, 0x6F, 0x90) else 0
+            extended = 0x0001 if vk in _EXTENDED_VKS else 0
             _send_input(_key(vk=vk, flags=flags | extended))
+    elif kind == "combo":
+        # 组合键：按序按下全部 vk，再逆序抬起（Ctrl+Shift+Esc 之类）
+        vks = []
+        for v in (ev.get("vks") or [])[:8]:
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                continue
+            if 0 < v < 256:
+                vks.append(v)
+        if vks:
+            inputs = [_key(vk=v, flags=0x0001 if v in _EXTENDED_VKS else 0) for v in vks]
+            inputs += [_key(vk=v, flags=0x0002 | (0x0001 if v in _EXTENDED_VKS else 0))
+                       for v in reversed(vks)]
+            _send_input(*inputs)
     elif kind == "text":
         text = str(ev.get("text", ""))[:256]
         inputs = []
@@ -267,6 +533,38 @@ def pack_frame(jpeg: bytes, w: int, h: int) -> bytes:
     return FRAME_MAGIC + struct.pack(">HH", w, h) + jpeg
 
 
+_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL",
+                   *("COM%d" % i for i in range(1, 10)),
+                   *("LPT%d" % i for i in range(1, 10))}
+
+
+def _sanitize_filename(name: str) -> str:
+    """去路径分隔符/控制字符/Windows 非法字符，防穿越与非法文件名。"""
+    name = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "", name).strip().rstrip(".")
+    name = name[:120] or "文件"
+    if name.split(".")[0].upper() in _RESERVED_NAMES:
+        name = "_" + name
+    return name
+
+
+def _unique_path(directory: Path, name: str) -> Path:
+    """重名加 (n)：_finish_pc 原子改名前的最后兜底。"""
+    p = directory / name
+    if not p.exists():
+        return p
+    stem, dot, suffix = name.rpartition(".")
+    if not dot or not stem:
+        stem, suffix = name, ""
+    else:
+        suffix = "." + suffix
+    for n in range(2, 1000):
+        p = directory / ("%s(%d)%s" % (stem, n, suffix))
+        if not p.exists():
+            return p
+    return directory / ("%s(%d)%s" % (stem, int(time.time()), suffix))
+
+
 # ---------------- 枢纽 ----------------
 
 class _Client:
@@ -277,6 +575,8 @@ class _Client:
         self.conn = conn          # ui：页面连接；phone：控制连接
         self.addr = addr
         self.paired = False       # 凭配对码 join（手机控制连接 / 手机观看浮层）
+        self.native = False       # 安卓 CastService 原生连接（join 带 native:true）；
+                                  # 页面直连/浮层不带。文件/RPC 优先路由到原生连接。
         self.watching: str | None = None   # 'pc' | 'phone'（仅 ui）
         self.watch_phone_id: str | None = None
         self.stream_conn: WsConn | None = None  # phone：帧上传连接
@@ -286,6 +586,9 @@ class _Client:
         self.last_frame: bytes | None = None  # 最近一帧：新订阅者立即补发，静态画面不黑屏
         self.last_input = 0.0
         self.input_count = 0
+        self.caps: dict = {}               # phone-caps 上报的能力开关
+        self.source = "screen"             # 'screen' | 'camera'（streaming 时有效）
+        self.audio: str | None = None      # 'phone-mic'（ui）| 'pc-sound'（phone/ui）
 
 
 class CastHub:
@@ -303,6 +606,21 @@ class CastHub:
         self._seq = 0
         self._capture_gen = 0        # 采集线程代数：旧线程退出不得清掉新线程句柄
         self._last_pc_frame: bytes | None = None
+        # ---- 互联 v2：剪贴板 / 文件互传 / RPC / 事件 / 音频 ----
+        self.clip_sync = False
+        self.clip_thread: threading.Thread | None = None
+        self.clip_stop = threading.Event()
+        self._clip_gen = 0           # 剪贴板线程代数：旧线程退出不得清掉新线程句柄
+        self.last_clip: dict | None = None
+        self._clip_own_write = False  # 枢纽刚写过剪贴板：轮询跳过一轮防回声
+        self.recv_dir = Path.home() / "Downloads" / FILE_DIR_NAME
+        self.transfers: dict[str, dict] = {}
+        self.rpc_pending: dict[str, _Client] = {}
+        self.events: deque = deque(maxlen=EVENT_LOG_MAX)
+        self.audio_thread: threading.Thread | None = None
+        self.audio_stop = threading.Event()
+        self._audio_gen = 0
+        self.audio_error = ""        # 最近一次环回采集失败原因（selftest/面板如实展示）
         threading.Thread(target=self._maintenance, daemon=True).start()
 
     # ---- 配对码：持久化，重启后手机仍能凭原码重连 ----
@@ -339,14 +657,16 @@ class CastHub:
         with self.lock:
             clients = [self._client_state(c) for c in self.clients.values()]
             allow = self.allow_control
+            clip_sync = self.clip_sync
         return {"ok": True, "cast": True, "code": self._code, "port": lan_port,
                 "lan": lan, "host": self.host_name, "allowControl": allow,
-                "capture": capture_available(), "clients": clients}
+                "capture": capture_available(), "clipSync": clip_sync, "clients": clients}
 
     def _client_state(self, c: _Client) -> dict:
         return {"id": c.id, "role": c.role, "name": c.name,
                 "streaming": c.streaming, "watching": c.watching,
-                "size": list(c.stream_size) if c.streaming else None}
+                "size": list(c.stream_size) if c.streaming else None,
+                "caps": dict(c.caps), "source": c.source}
 
     def _state_payload(self) -> dict:
         with self.lock:
@@ -354,6 +674,8 @@ class CastHub:
                     "capture": capture_available(),
                     "pcStreaming": self.capture_thread is not None,
                     "watchingPc": self._watching_pc,
+                    "clipSync": self.clip_sync,
+                    "audioPc": self.audio_thread is not None,
                     "clients": [self._client_state(c) for c in self.clients.values()]}
 
     def _broadcast_ui(self, obj: dict) -> None:
@@ -421,6 +743,20 @@ class CastHub:
                 conn.send_json({"t": "joined", "id": client.id, "host": self.host_name,
                                 "token": client.stream_token,
                                 "allowControl": self.allow_control})
+            # 新连接补发：最近剪贴板；ui 另补事件背 log 与剪贴板开关状态
+            with self.lock:
+                last_clip = dict(self.last_clip) if self.last_clip else None
+                backlog = list(self.events) if client.role == "ui" else None
+                clip_on = self.clip_sync
+                mic_on = any(c.role == "ui" and c.audio == "phone-mic"
+                             for c in self.clients.values())
+            if last_clip is not None:
+                conn.send_json(dict(last_clip, t="clip"))
+            if client.role == "ui":
+                conn.send_json({"t": "events", "items": backlog})
+                conn.send_json({"t": "clip-sync", "on": clip_on})
+            elif mic_on:
+                conn.send_json({"t": "audio-req", "on": True})
             self._broadcast_state()
             self._read_loop(client)
         except (ConnectionError, OSError, ValueError, TimeoutError):
@@ -437,6 +773,19 @@ class CastHub:
                         stream_conn.sock.close()
                     except OSError:
                         pass
+                self._cancel_transfers(client)
+                self._maybe_stop_audio()
+                if client.role == "ui" and client.audio == "phone-mic":
+                    with self.lock:
+                        want = any(c.role == "ui" and c.audio == "phone-mic"
+                                   for c in self.clients.values())
+                        phones = [c for c in self.clients.values() if c.role == "phone"]
+                    if not want:
+                        for c in phones:
+                            try:
+                                c.conn.send_json({"t": "audio-req", "on": False})
+                            except OSError:
+                                c.conn.alive = False
             conn.alive = False
             try:
                 sock.close()
@@ -461,6 +810,7 @@ class CastHub:
         role = "ui" if msg.get("role") == "ui" else "phone"
         client = _Client(self._next_id(), role, name, conn, addr)
         client.paired = True
+        client.native = bool(msg.get("native"))
         if role == "phone":
             client.stream_token = secrets.token_hex(16)
         return client
@@ -491,7 +841,7 @@ class CastHub:
                 # 45 秒无任何帧（含 pong）视为掉线；维护线程每 15 秒 ping。
                 raise ConnectionError("ws idle")
             if opcode == 0x2:
-                continue  # 二进制帧只走独立的 stream 通道
+                self._handle_binary(client, payload)
             elif opcode == 0x1:
                 try:
                     msg = json.loads(payload.decode("utf-8"))
@@ -551,10 +901,12 @@ class CastHub:
             with self.lock:
                 client.streaming = True
                 client.stream_size = (w, h)
+                client.source = "camera" if msg.get("source") == "camera" else "screen"
             self._broadcast_state()
         elif t == "cast-stop" and client.role == "phone":
             with self.lock:
                 client.streaming = False
+                client.source = "screen"
             self._broadcast_state()
         elif t == "watch":
             target = msg.get("target")
@@ -604,6 +956,49 @@ class CastHub:
             with self.lock:
                 client.name = str(msg.get("name") or client.name)[:40]
             self._broadcast_state()
+        elif t == "clip-sync" and client.role == "ui" and not client.paired:
+            # 只有本机页面能开剪贴板同步；远端浮层不得自行提权
+            on = bool(msg.get("on"))
+            with self.lock:
+                self.clip_sync = on
+            if on:
+                self._start_clip_thread()
+            else:
+                self._stop_clip_thread()
+            self._broadcast_state()
+            self._broadcast_ui({"t": "clip-sync", "on": on})
+        elif t == "clip-set":
+            self._handle_clip_set(client, msg)
+        elif t == "file-begin":
+            self._file_begin(client, msg)
+        elif t == "file-end":
+            self._file_end(client, msg)
+        elif t == "file-cancel":
+            self._file_cancel(client, msg)
+        elif t == "files-list" and client.role == "ui":
+            self._files_list(client)
+        elif t == "file-open" and client.role == "ui":
+            self._file_open(client, msg)
+        elif t == "file-delete" and client.role == "ui":
+            self._file_delete(client, msg)
+        elif t == "phone-call" and client.role == "ui":
+            self._phone_call(client, msg)
+        elif t == "phone-result" and client.role == "phone":
+            self._phone_result(client, msg)
+        elif t == "event" and client.role == "phone":
+            self._handle_event(msg)
+        elif t == "events-clear" and client.role == "ui":
+            with self.lock:
+                self.events.clear()
+            self._broadcast_ui({"t": "events", "items": []})
+        elif t == "phone-caps" and client.role == "phone":
+            caps = msg.get("caps")
+            if isinstance(caps, dict):
+                with self.lock:
+                    client.caps = {str(k): bool(v) for k, v in caps.items()}
+                self._broadcast_state()
+        elif t == "audio-watch":
+            self._audio_watch(client, msg)
 
     def _handle_input(self, client: _Client, msg: dict) -> None:
         target = msg.get("target")
@@ -717,6 +1112,591 @@ class CastHub:
                 self.capture_thread = None
         self._broadcast_state()
 
+    # ---- 互联 v2：二进制路由（LCTX 分片 / LCA1 麦克风 / LCA2 PC 声音 / 控制连接 LCF1） ----
+
+    def _handle_binary(self, client: _Client, payload: bytes) -> None:
+        if payload.startswith(b"LCTX"):
+            self._route_chunk(client, payload)
+        elif payload.startswith(b"LCA1"):
+            if client.role != "phone":
+                return
+            with self.lock:
+                targets = [c for c in self.clients.values()
+                           if c.role == "ui" and c.audio == "phone-mic"]
+            for c in targets:
+                try:
+                    c.conn.send_binary(payload)
+                except OSError:
+                    c.conn.alive = False
+        elif payload.startswith(b"LCA2"):
+            # 兜底：PC 页面 getDisplayMedia 自采集，转发给听 PC 声音的手机
+            if client.role == "ui":
+                self._send_pc_sound(payload)
+        elif payload.startswith(FRAME_MAGIC) and client.role == "phone":
+            # 手机页面摄像头页签：LCF1 直接走控制连接（屏幕流仍走 stream 通道）
+            self._relay_binary(client, payload)
+
+    def _send_pc_sound(self, payload: bytes) -> None:
+        # 环回线程 emit 的是裸 PCM：统一在这里补 LCA2 头；
+        # ui 兜底转发来的已带头则原样发，避免双重头。
+        if not payload.startswith(b"LCA2"):
+            payload = b"LCA2" + payload
+        with self.lock:
+            targets = [c for c in self.clients.values()
+                       if c.role == "phone" and c.audio == "pc-sound"]
+        for c in targets:
+            try:
+                c.conn.send_binary(payload)
+            except OSError:
+                c.conn.alive = False
+
+    # ---- 剪贴板同步 ----
+
+    def _start_clip_thread(self) -> None:
+        with self.lock:
+            if self.clip_thread is not None and self.clip_thread.is_alive():
+                return
+            self.clip_stop.clear()
+            self._clip_gen += 1
+            self.clip_thread = threading.Thread(target=self._clip_loop, daemon=True)
+            self.clip_thread.start()
+
+    def _stop_clip_thread(self) -> None:
+        with self.lock:
+            self.clip_stop.set()
+            self.clip_thread = None
+
+    def _clip_loop(self) -> None:
+        with self.lock:
+            gen = self._clip_gen
+        prev = clip_read()   # 基线：开启时不把已有内容当新变化重播
+        while not self.clip_stop.is_set():
+            self.clip_stop.wait(0.8)
+            if self.clip_stop.is_set():
+                break
+            with self.lock:
+                if not self.clip_sync:
+                    break
+                own = self._clip_own_write
+                self._clip_own_write = False
+            text = clip_read()   # 阻塞 IO 在锁外
+            if text is None:
+                continue
+            if own:
+                prev = text      # 枢纽自己刚写的内容：只更新基线，不回声
+                continue
+            if prev is None:
+                prev = text
+                continue
+            if text == prev:
+                continue
+            prev = text
+            self._publish_clip(text, "pc", None)
+        with self.lock:
+            if self._clip_gen == gen:
+                self.clip_thread = None
+        self._broadcast_state()
+
+    def _publish_clip(self, text: str, origin: str, exclude: _Client | None) -> None:
+        text = text[:CLIP_MAX_CHARS]
+        with self.lock:
+            if self.last_clip is not None and self.last_clip["text"] == text:
+                return   # 去重：与最近一条相同则忽略
+            clip = {"text": text, "ts": int(time.time() * 1000), "origin": origin}
+            self.last_clip = clip
+            targets = [c for c in self.clients.values() if c is not exclude]
+        for c in targets:
+            try:
+                c.conn.send_json(dict(clip, t="clip"))
+            except OSError:
+                c.conn.alive = False
+
+    def _handle_clip_set(self, client: _Client, msg: dict) -> None:
+        text = str(msg.get("text") or "")[:CLIP_MAX_CHARS]
+        if not text:
+            return
+        with self.lock:
+            if self.last_clip is not None and self.last_clip["text"] == text:
+                return
+            origin = "phone" if client.paired else "pc"
+            write_pc = self.clip_sync and origin == "phone"
+            if write_pc:
+                self._clip_own_write = True
+        if write_pc and not clip_write(text):   # 阻塞 IO 在锁外
+            with self.lock:
+                self._clip_own_write = False
+        self._publish_clip(text, origin, client)
+
+    # ---- 文件互传 ----
+
+    def _transfer_dir(self, tr: dict) -> Path:
+        return self.recv_dir / "照片" if tr.get("dir") == "photos" else self.recv_dir
+
+    def _file_begin(self, client: _Client, msg: dict) -> None:
+        tid = str(msg.get("id") or "")
+        if not re.fullmatch(r"[0-9a-fA-F]{8}", tid):
+            return
+        tid = tid.lower()
+        to = msg.get("to")
+        size = max(0, int(msg.get("size") or 0))
+        name = _sanitize_filename(msg.get("name"))
+        if to == "phone" and client.role == "ui":
+            with self.lock:
+                if tid in self.transfers:
+                    return
+                # 多台 phone 在线时优先原生 CastService 连接（页面直连/浮层不收文件/RPC），
+                # 无原生连接再退回最先 join 的 phone。
+                phone = next((c for c in self.clients.values()
+                              if c.role == "phone" and c.native), None) \
+                    or next((c for c in self.clients.values() if c.role == "phone"), None)
+                if phone is not None:
+                    self.transfers[tid] = {"id": tid, "src": client, "dst": phone,
+                                           "to": "phone", "name": name, "size": size,
+                                           "done": 0, "last_prog": 0.0, "last_bytes": 0}
+            if phone is None:
+                try:
+                    client.conn.send_json({"t": "file-done", "id": tid,
+                                           "ok": False, "error": "手机未连接"})
+                except OSError:
+                    client.conn.alive = False
+                return
+            try:
+                phone.conn.send_json(dict(msg, id=tid, name=name, **{"from": client.id}))
+            except OSError:
+                phone.conn.alive = False
+        elif to == "pc" and client.role == "phone":
+            tr = {"id": tid, "src": client, "dst": None, "to": "pc",
+                  "dir": "photos" if msg.get("dir") == "photos" else "",
+                  "name": name, "size": size, "done": 0,
+                  "last_prog": 0.0, "last_bytes": 0, "fh": None, "part": None, "path": None}
+            with self.lock:
+                if tid in self.transfers:
+                    return
+                self.transfers[tid] = tr   # 先登记防重复 id；磁盘 IO 在锁外
+            directory = self._transfer_dir(tr)
+            error = None
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                stem, dot, suffix = name.rpartition(".")
+                if not dot or not stem:
+                    stem, suffix = name, ""
+                else:
+                    suffix = "." + suffix
+                fh = None
+                for n in range(1, 1000):
+                    cand = name if n == 1 else "%s(%d)%s" % (stem, n, suffix)
+                    path = directory / cand
+                    if path.exists():
+                        continue
+                    part = path.with_name(cand + ".part")
+                    try:
+                        fh = open(part, "xb")   # 独占创建：并发同名传输各占一个 .part
+                        break
+                    except FileExistsError:
+                        continue
+                if fh is None:
+                    raise OSError("同名文件过多")
+            except OSError as exc:
+                error = str(exc)
+            if error:
+                with self.lock:
+                    if self.transfers.get(tid) is tr:
+                        self.transfers.pop(tid, None)
+                try:
+                    client.conn.send_json({"t": "file-done", "id": tid,
+                                           "ok": False, "error": error})
+                except OSError:
+                    client.conn.alive = False
+                return
+            tr["path"], tr["part"], tr["fh"] = path, part, fh
+            tr["ready"] = True   # 发布标志：取消线程见 ready 才负责关句柄删 .part
+            with self.lock:
+                registered = self.transfers.get(tid) is tr and client.conn.alive
+                mine = self.transfers.get(tid) is tr
+                if not registered and mine:
+                    self.transfers.pop(tid, None)
+            if not registered and mine:
+                # 建盘期间对端已断开且未被取消线程接管：自行回收 .part
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
+                return
+            if not registered:
+                return   # 已被取消线程接管：句柄与 .part 由其清理
+            try:
+                client.conn.send_json({"t": "file-accept", "id": tid})
+            except OSError:
+                client.conn.alive = False
+        elif to == "ui" and client.role == "phone" and msg.get("req"):
+            req = str(msg.get("req"))
+            with self.lock:
+                ui = self.rpc_pending.get(req)
+                if tid in self.transfers:
+                    ui = None
+                if ui is not None:
+                    self.transfers[tid] = {"id": tid, "src": client, "dst": ui,
+                                           "to": "ui", "name": name, "size": size,
+                                           "done": 0, "last_prog": 0.0, "last_bytes": 0}
+            if ui is None:
+                try:
+                    client.conn.send_json({"t": "file-done", "id": tid,
+                                           "ok": False, "error": "页面连接已断开"})
+                except OSError:
+                    client.conn.alive = False
+                return
+            try:
+                ui.conn.send_json(dict(msg, id=tid, name=name, **{"from": client.id}))
+            except OSError:
+                ui.conn.alive = False
+
+    def _route_chunk(self, client: _Client, payload: bytes) -> None:
+        if len(payload) < 16 or len(payload) > 16 + CHUNK_MAX_BYTES:
+            return
+        tid = payload[4:12].decode("ascii", "ignore").lower()
+        with self.lock:
+            tr = self.transfers.get(tid)
+            if tr is None or tr["src"] is not client:
+                return
+        data = payload[16:]
+        if tr["to"] == "pc":
+            fh = tr["fh"]
+            if fh is None or not tr.get("ready"):   # 建盘未完成/accept 前的分片：丢弃
+                return
+            try:
+                fh.write(data)   # 句柄只被发起连接的读线程使用，无需额外锁
+            except (OSError, ValueError):
+                self._finish_pc(tr, False, "写入失败")
+                return
+            tr["done"] += len(data)
+            now = time.time()
+            if data and (tr["done"] - tr["last_bytes"] >= 256 * 1024
+                         or now - tr["last_prog"] >= 0.2):
+                tr["last_bytes"], tr["last_prog"] = tr["done"], now
+                self._broadcast_ui({"t": "file-progress", "id": tid,
+                                    "done": tr["done"], "size": tr["size"]})
+        else:
+            dst = tr["dst"]
+            try:
+                dst.conn.send_binary(payload)   # 原样转发（含 LCTX 头）
+            except OSError:
+                dst.conn.alive = False
+                self._cancel_transfer(tid, "连接已断开")
+                return
+            tr["done"] += len(data)
+            now = time.time()
+            if data and (tr["done"] - tr["last_bytes"] >= 256 * 1024
+                         or now - tr["last_prog"] >= 0.2):
+                tr["last_bytes"], tr["last_prog"] = tr["done"], now
+                try:
+                    client.conn.send_json({"t": "file-progress", "id": tid,
+                                           "done": tr["done"], "size": tr["size"]})
+                except OSError:
+                    client.conn.alive = False
+
+    def _file_end(self, client: _Client, msg: dict) -> None:
+        tid = str(msg.get("id") or "").lower()
+        ok = bool(msg.get("ok", True))
+        with self.lock:
+            tr = self.transfers.get(tid)
+        if tr is None or tr["src"] is not client:
+            return
+        if tr["to"] == "pc":
+            self._finish_pc(tr, ok, None if ok else "发送方报告失败")
+        else:
+            with self.lock:
+                self.transfers.pop(tid, None)
+            try:
+                tr["dst"].conn.send_json({"t": "file-end", "id": tid, "ok": ok})
+            except OSError:
+                tr["dst"].conn.alive = False
+
+    def _finish_pc(self, tr: dict, ok: bool, error: str | None) -> None:
+        tid = tr["id"]
+        with self.lock:
+            if self.transfers.get(tid) is not tr:
+                return   # 已被取消/结束：防止二次收尾
+            self.transfers.pop(tid, None)
+        fh, part, path = tr["fh"], tr["part"], tr["path"]
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        final = None
+        if ok and error is None:
+            try:
+                if path.exists():
+                    path = _unique_path(path.parent, path.name)
+                os.replace(part, path)   # .part → 正式名，原子改名
+                final = path
+            except OSError as exc:
+                ok, error = False, str(exc)
+        if final is None:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+        size = tr["done"]
+        if final is not None:
+            try:
+                size = final.stat().st_size
+            except OSError:
+                pass
+        done = {"t": "file-done", "id": tid, "ok": final is not None,
+                "name": final.name if final else tr["name"], "size": size}
+        if final is not None:
+            done["path"] = str(final)
+        if error:
+            done["error"] = error
+        try:
+            tr["src"].conn.send_json(done)
+        except OSError:
+            tr["src"].conn.alive = False
+        self._broadcast_ui(done)
+
+    def _file_cancel(self, client: _Client, msg: dict) -> None:
+        tid = str(msg.get("id") or "").lower()
+        with self.lock:
+            tr = self.transfers.get(tid)
+            if tr is None or (tr["src"] is not client and tr["dst"] is not client):
+                return
+        self._cancel_transfer(tid, "已取消")
+
+    def _cancel_transfer(self, tid: str, error: str) -> None:
+        with self.lock:
+            tr = self.transfers.get(tid)
+            if tr is None:
+                return
+            if tr["to"] == "pc" and not tr.get("ready"):
+                return   # 建盘尚未完成：由 _file_begin 自己回滚，避免半初始化清理
+            self.transfers.pop(tid, None)
+        if tr["to"] == "pc":
+            if tr["fh"] is not None:
+                try:
+                    tr["fh"].close()
+                except OSError:
+                    pass
+            if tr["part"] is not None:
+                try:
+                    tr["part"].unlink()   # 断线/取消不留半截文件
+                except OSError:
+                    pass
+        done = {"t": "file-done", "id": tid, "ok": False,
+                "name": tr["name"], "size": tr["done"], "error": error}
+        for c in (tr["src"], tr["dst"]):
+            if c is None:
+                continue
+            try:
+                c.conn.send_json(done)
+            except OSError:
+                c.conn.alive = False
+        if tr["to"] == "pc":
+            self._broadcast_ui(done)
+
+    def _cancel_transfers(self, client: _Client) -> None:
+        """连接断开：取消其参与的全部传输（删 .part），并清掉它挂起的 RPC。"""
+        with self.lock:
+            tids = [tid for tid, tr in self.transfers.items()
+                    if tr["src"] is client or tr["dst"] is client]
+            for r in [r for r, c in self.rpc_pending.items() if c is client]:
+                self.rpc_pending.pop(r, None)
+        for tid in tids:
+            self._cancel_transfer(tid, "连接已断开")
+
+    def _recv_file_path(self, name: str) -> Path | None:
+        """仅允许接收目录（含照片子目录）内的常规文件，防路径穿越。"""
+        name = str(name or "")
+        if not name or "/" in name or "\\" in name or "\x00" in name:
+            return None
+        for directory in (self.recv_dir, self.recv_dir / "照片"):
+            p = directory / name
+            try:
+                if p.is_file() and p.resolve().parent == directory.resolve():
+                    return p
+            except OSError:
+                continue
+        return None
+
+    def _files_list(self, client: _Client) -> None:
+        items = []
+        for directory, sub in ((self.recv_dir, ""), (self.recv_dir / "照片", "photos")):
+            try:
+                entries = list(directory.iterdir())
+            except OSError:
+                continue
+            for p in entries:
+                try:
+                    if not p.is_file() or p.name.endswith(".part"):
+                        continue
+                    st = p.stat()
+                except OSError:
+                    continue
+                items.append({"name": p.name, "size": st.st_size,
+                              "ts": int(st.st_mtime * 1000), "dir": sub})
+        items.sort(key=lambda it: it["ts"], reverse=True)
+        try:
+            client.conn.send_json({"t": "files", "items": items[:200]})
+        except OSError:
+            client.conn.alive = False
+
+    def _file_open(self, client: _Client, msg: dict) -> None:
+        p = self._recv_file_path(msg.get("name"))
+        error = None
+        if p is None:
+            error = "文件不存在"
+        else:
+            try:
+                os.startfile(str(p))
+            except OSError as exc:
+                error = str(exc)
+        if error:
+            try:
+                client.conn.send_json({"t": "file-error",
+                                       "name": str(msg.get("name") or ""), "error": error})
+            except OSError:
+                client.conn.alive = False
+        else:
+            try:
+                client.conn.send_json({"t": "file-opened",
+                                       "name": str(msg.get("name") or "")})
+            except OSError:
+                client.conn.alive = False
+
+    def _file_delete(self, client: _Client, msg: dict) -> None:
+        p = self._recv_file_path(msg.get("name"))
+        if p is not None:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        self._files_list(client)
+
+    # ---- RPC（phone-call / phone-result） ----
+
+    def _phone_call(self, client: _Client, msg: dict) -> None:
+        req = str(msg.get("req") or "")
+        if not req:
+            return
+        with self.lock:
+            phone = next((c for c in self.clients.values()
+                          if c.role == "phone" and c.native), None) \
+                or next((c for c in self.clients.values() if c.role == "phone"), None)
+            if phone is not None:
+                self.rpc_pending[req] = client
+        if phone is None:
+            try:
+                client.conn.send_json({"t": "phone-result", "req": req,
+                                       "ok": False, "error": "手机未连接"})
+            except OSError:
+                client.conn.alive = False
+            return
+        try:
+            phone.conn.send_json(dict(msg, ui=client.id))
+        except OSError:
+            phone.conn.alive = False
+            with self.lock:
+                if self.rpc_pending.get(req) is client:
+                    self.rpc_pending.pop(req, None)
+            try:
+                client.conn.send_json({"t": "phone-result", "req": req,
+                                       "ok": False, "error": "手机未连接"})
+            except OSError:
+                client.conn.alive = False
+
+    def _phone_result(self, client: _Client, msg: dict) -> None:
+        req = str(msg.get("req") or "")
+        with self.lock:
+            ui = self.rpc_pending.get(req)
+        # 不 pop：photo-get 的 phone-result 可能先回，原图 file-begin 仍要凭 req 找到 ui；
+        # 映射随 ui 断开清理（_cancel_transfers），同 req 重发会覆盖。
+        if ui is None:
+            return
+        try:
+            ui.conn.send_json(msg)
+        except OSError:
+            ui.conn.alive = False
+
+    # ---- 通知 / 短信 / 来电事件 ----
+
+    def _handle_event(self, msg: dict) -> None:
+        if msg.get("kind") not in ("notify", "sms", "call"):
+            return
+        ev = dict(msg)
+        ev["t"] = "event"
+        ev.setdefault("ts", int(time.time() * 1000))
+        with self.lock:
+            self.events.append(ev)
+        self._broadcast_ui(ev)
+
+    # ---- 音频（手机麦克风 LCA1 / PC 环回 LCA2） ----
+
+    def _audio_watch(self, client: _Client, msg: dict) -> None:
+        on = msg.get("on")
+        if on not in (None, "phone-mic", "pc-sound"):
+            on = None
+        if on == "phone-mic" and client.role != "ui":
+            on = None
+        with self.lock:
+            client.audio = on
+            # 按剩余订阅者聚合决定手机麦克风开关：多个 ui 时一个退订不误停其他订阅
+            want_mic = any(c.role == "ui" and c.audio == "phone-mic"
+                           for c in self.clients.values())
+            phones = [c for c in self.clients.values() if c.role == "phone"]
+        if client.role == "ui":
+            for c in phones:
+                try:
+                    c.conn.send_json({"t": "audio-req", "on": want_mic})
+                except OSError:
+                    c.conn.alive = False
+        # ui 订阅 'pc-sound' 表示页面自采集兜底模式，不起环回线程
+        if on == "pc-sound" and client.role == "phone":
+            self._ensure_audio()
+        else:
+            self._maybe_stop_audio()
+        self._broadcast_state()
+
+    def _audio_needed(self) -> bool:
+        with self.lock:
+            return any(c.role == "phone" and c.audio == "pc-sound"
+                       for c in self.clients.values())
+
+    def _ensure_audio(self) -> None:
+        with self.lock:
+            if self.audio_thread is not None and self.audio_thread.is_alive():
+                return
+            self.audio_stop.clear()
+            self._audio_gen += 1
+            self.audio_thread = threading.Thread(target=self._audio_loop, daemon=True)
+            self.audio_thread.start()
+        self._broadcast_state()
+
+    def _maybe_stop_audio(self) -> None:
+        with self.lock:
+            if self.audio_thread is None or self._audio_needed():
+                return
+            self.audio_stop.set()
+            self.audio_thread = None
+        self._broadcast_state()
+
+    def _audio_loop(self) -> None:
+        with self.lock:
+            gen = self._audio_gen
+            self.audio_error = ""
+        try:
+            _wasapi_loopback(self._send_pc_sound, self.audio_stop, float("inf"))
+        except Exception as exc:
+            with self.lock:
+                self.audio_error = str(exc)   # 设备无声/格式不符：如实记录，页面走兜底
+        with self.lock:
+            if self._audio_gen == gen:
+                self.audio_thread = None
+        self._broadcast_state()
+
     # ---- 维护：心跳与死连接清理 ----
 
     def _maintenance(self) -> None:
@@ -734,6 +1714,12 @@ class CastHub:
                         c.stream_conn.ping()
                     except OSError:
                         c.stream_conn.alive = False
+            if self.clip_sync and (self.clip_thread is None
+                                   or not self.clip_thread.is_alive()):
+                self._start_clip_thread()   # 轮询线程意外退出：自动补起
+            if self._audio_needed() and (self.audio_thread is None
+                                         or not self.audio_thread.is_alive()):
+                self._ensure_audio()
 
 
 # ---------------- 进程级单例 ----------------
@@ -756,3 +1742,66 @@ def is_upgrade(headers) -> bool:
 
 def is_loopback(addr: str) -> bool:
     return addr in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+
+# ---------------- 自测入口（--selftest clip|audio） ----------------
+
+def _selftest_clip() -> int:
+    probe = "人生日历剪贴板自测 %d" % int(time.time())
+    old = clip_read()
+    if not clip_write(probe):
+        print("clip selftest FAIL: 写系统剪贴板失败（OpenClipboard/SetClipboardData）")
+        return 1
+    got = None
+    for _ in range(10):
+        time.sleep(0.1)
+        got = clip_read()
+        if got == probe:
+            break
+    if got != probe:
+        print("clip selftest FAIL: 读回不一致 写=%r 读=%r" % (probe, got))
+        return 1
+    print("clip selftest OK: 写→读往返一致 %r" % got)
+    if old is not None and old != probe:
+        clip_write(old)   # 尽量恢复用户原剪贴板
+    return 0
+
+
+def _selftest_audio() -> int:
+    chunks: list[bytes] = []
+    err = []
+
+    def worker():
+        try:
+            _wasapi_loopback(lambda pcm: chunks.append(pcm),
+                             threading.Event(), time.monotonic() + 2.0)
+        except Exception as exc:
+            err.append(exc)
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+    th.join(6)
+    if err:
+        print("audio selftest FAIL: WASAPI 环回不可用: %s" % err[0])
+        return 1
+    data = b"".join(chunks)
+    if not data:
+        print("audio selftest: 2 秒采集 0 字节（设备静音且无缓冲事件，或采集失败）")
+        return 1
+    samples = array.array("h")
+    samples.frombytes(data[:len(data) // 2 * 2])
+    peak = max((abs(s) for s in samples), default=0)
+    print("audio selftest OK: 2 秒采集 %d 字节，峰值 %d/32767，%s"
+          % (len(data), peak, "静音（当前无播放声音）" if peak == 0 else "有声音信号"))
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
+        if sys.argv[2] == "clip":
+            sys.exit(_selftest_clip())
+        if sys.argv[2] == "audio":
+            sys.exit(_selftest_audio())
+        print("用法: python cast_hub.py --selftest clip|audio")
+        sys.exit(2)

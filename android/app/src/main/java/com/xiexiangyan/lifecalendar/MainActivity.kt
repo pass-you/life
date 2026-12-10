@@ -19,6 +19,7 @@ import android.webkit.WebView
 import android.webkit.ValueCallback
 import android.webkit.WebViewClient
 import android.widget.Toast
+import android.webkit.PermissionRequest
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -60,12 +61,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        /** App 是否前台：Android 10+ 剪贴板读写仅前台可用，CastService 据此判定。 */
+        @Volatile var foreground = false
+
         const val PICK_SAVE = 1001
         const val PICK_OPEN = 1002
         const val PICK_EXPORT = 1003
         const val PICK_ASSETS_TREE = 1004
         const val PICK_IMAGE = 1005
         const val PICK_PROJECTION = 1006
+        const val REQ_CAST_PERMS = 1007
         const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
         val ASSET_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(png|jpg|jpeg|gif|webp|bmp|svg|avif|ico)$")
         val MUSIC_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)$")
@@ -194,22 +199,45 @@ class MainActivity : AppCompatActivity() {
                         false
                     }
                 }
+                // acceptTypes 为空、全空串（WebView 对无 accept 的 input 可能传 [""]）、
+                // 或含非 image 类型时用 */*；纯图片入口保留 image/* 与多选，拍照分支不受影响。
+                val accepts = (fileChooserParams?.acceptTypes ?: emptyArray())
+                    .map { it.trim() }.filter { it.isNotEmpty() }
+                val anyFile = accepts.isEmpty() || accepts.any {
+                    it != "image/*" && !it.startsWith("image/")
+                }
                 val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "image/*"
+                    type = if (anyFile) "*/*" else "image/*"
                     putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                 }
                 return try {
-                    startActivityForResult(Intent.createChooser(intent, "选择图片"), PICK_IMAGE)
+                    startActivityForResult(Intent.createChooser(intent,
+                        if (anyFile) "选择文件" else "选择图片"), PICK_IMAGE)
                     true
                 } catch (e: Exception) {
-                    Log.w(TAG, "无法打开图片选择器: ${e.message}")
+                    Log.w(TAG, "无法打开文件选择器: ${e.message}")
                     imagePickerCallback = null
                     filePathCallback?.onReceiveValue(null)
                     false
                 }
             }
 
+            // getUserMedia（手机麦克风/摄像头页签）必需：仅放行本应用页面源的
+            // 采集请求，其余一律拒绝；系统运行时权限由 cast_request_perms 先申请。
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                val fromApp = request.origin?.host == "appassets.androidplatform.net"
+                val wanted = request.resources.filter {
+                    it == PermissionRequest.RESOURCE_VIDEO_CAPTURE ||
+                        it == PermissionRequest.RESOURCE_AUDIO_CAPTURE
+                }
+                if (fromApp && wanted.isNotEmpty()) {
+                    request.grant(wanted.toTypedArray())
+                } else {
+                    request.deny()
+                }
+            }
         }
 
         webView.addJavascriptInterface(Bridge(), "LifeBridge")
@@ -265,6 +293,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        foreground = true
+        CastService.running?.onAppForeground()
         // 从「安装未知应用」设置页返回时，权限已放开就直接安装，省掉二次下载与二次点击。
         val apk = pendingInstallApk ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -454,6 +484,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        // 权限申请若被系统对话框打断后返回，onActivityResult 可能先于权限回调到达：
+        // 非选择器请求不能落进下面的取消分支误兑现 pendingCallId。
+        if (requestCode == REQ_CAST_PERMS) return
         // 图片选择器与 SAF 桥调用不同通道：多选结果在 clipData，取消也要
         // 回调 onReceiveValue(null)，否则 WebView 后续不再弹选择器。
         if (requestCode == PICK_IMAGE) {
@@ -646,6 +679,12 @@ class MainActivity : AppCompatActivity() {
                 "cast_disconnect" -> castDisconnect()
                 "cast_watch_pc" -> castWatchPc(args)
                 "cast_open_control" -> castOpenControl()
+                "cast_request_perms" -> castRequestPerms(args, callId)
+                "cast_open_notify_access" -> castOpenNotifyAccess()
+                "cast_foreground" -> {
+                    foreground = args.optBoolean("on", foreground)
+                    "{\"ok\":true}"
+                }
                 else -> "{\"ok\":false,\"error\":\"unknown method $method\"}"
             }
         }
@@ -660,7 +699,8 @@ class MainActivity : AppCompatActivity() {
         val svc = CastService.running
         return "{\"ok\":true,\"platform\":\"android\"," +
             "\"controlReady\":${CastService.controlReady()}," +
-            "\"connected\":${svc != null},\"streaming\":${svc?.isStreaming() == true}}"
+            "\"connected\":${svc != null},\"streaming\":${svc?.isStreaming() == true}," +
+            "\"caps\":${svc?.capsSnapshot() ?: JSONObject()}}"
     }
 
     /** 连接电脑：先拿 MediaProjection 授权（前台服务必需），再启动 CastService。 */
@@ -725,6 +765,80 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             "{\"ok\":false,\"error\":\"无法打开无障碍设置：${e.message}\"}"
         }
+    }
+
+    /** 通知同步前提：引导用户去系统「通知使用权」设置启用 CastNotifyListener。 */
+    private fun castOpenNotifyAccess(): String {
+        return try {
+            startActivity(Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            "{\"ok\":true}"
+        } catch (e: Exception) {
+            "{\"ok\":false,\"error\":\"无法打开通知使用权设置：${e.message}\"}"
+        }
+    }
+
+    // ---------------- 互联：运行时权限 ----------------
+
+    private var pendingPermsCallId: String? = null
+    private var pendingPermsList: List<String> = emptyList()
+
+    /** 互联功能权限键 → 系统权限（photos 按版本分流 33+ 媒体权限）。 */
+    private fun castPermMap(): Map<String, String> = buildMap {
+        put("photos", if (Build.VERSION.SDK_INT >= 33)
+            android.Manifest.permission.READ_MEDIA_IMAGES
+        else android.Manifest.permission.READ_EXTERNAL_STORAGE)
+        put("sms", android.Manifest.permission.RECEIVE_SMS)
+        put("call", android.Manifest.permission.READ_PHONE_STATE)
+        put("sendSms", android.Manifest.permission.SEND_SMS)
+        put("mic", android.Manifest.permission.RECORD_AUDIO)
+        put("camera", android.Manifest.permission.CAMERA)
+        // ≤P 接收文件写公共 Downloads 需存储写权限（Q+ 走 MediaStore 自有项，不需要）。
+        if (Build.VERSION.SDK_INT < 29)
+            put("storage", android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
+
+    /** cast_request_perms {perms:[...]}：已授予直接回结果，缺的弹系统授权框。 */
+    private fun castRequestPerms(args: JSONObject, callId: String): String {
+        val map = castPermMap()
+        val arr = args.optJSONArray("perms") ?: org.json.JSONArray()
+        val keys = (0 until arr.length()).map { arr.optString(it) }.filter { map.containsKey(it) }
+        if (keys.isEmpty()) return "{\"ok\":false,\"error\":\"未指定有效权限\"}"
+        if (pendingPermsCallId != null)
+            return "{\"ok\":false,\"error\":\"上一个权限申请尚未完成\"}"
+        val missing = keys.filter {
+            checkSelfPermission(map.getValue(it)) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            return "{\"ok\":true,\"granted\":${permsResult(keys)}}"
+        }
+        pendingPermsCallId = callId
+        pendingPermsList = keys
+        requestPermissions(missing.map { map.getValue(it) }.toTypedArray(), REQ_CAST_PERMS)
+        return "{\"__async\":true}"
+    }
+
+    private fun permsResult(keys: List<String>): String {
+        val map = castPermMap()
+        val obj = JSONObject()
+        keys.forEach { k ->
+            obj.put(k, checkSelfPermission(map.getValue(k)) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED)
+        }
+        return obj.toString()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_CAST_PERMS) return
+        val callId = pendingPermsCallId ?: return
+        val keys = pendingPermsList
+        pendingPermsCallId = null
+        pendingPermsList = emptyList()
+        deliver(callId, "{\"ok\":true,\"granted\":${permsResult(keys)}}")
     }
 
     /** 后台执行文件 IO，完成后经 __lifeAsync.resolve 兑现网页侧 Promise。 */
@@ -1406,6 +1520,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------------- 生命周期 ----------------
+
+    override fun onPause() {
+        foreground = false
+        super.onPause()
+    }
 
     override fun onDestroy() {
         stopMusicLanServer()
