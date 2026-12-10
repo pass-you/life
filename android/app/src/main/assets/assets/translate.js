@@ -322,7 +322,7 @@ window.LifeTranslate = (function () {
       '<button type="button" class="tr-swap" title="交换翻译方向" aria-label="交换翻译方向">⇄</button>' +
       '<span class="tr-direction"></span></div>' +
       '<textarea class="tr-input" rows="' + (compact ? 2 : 4) + '" maxlength="' + MAX_TEXT + '" ' +
-      'enterkeyhint="go" placeholder="输入单词或句子…" aria-label="待翻译文本"></textarea>' +
+      'enterkeyhint="go" placeholder="输入单词或句子…" aria-label="待翻译文本" data-quick-skip="1"></textarea>' +
       '<div class="tr-actions">' +
       '<button type="button" class="btn btn-sm btn-primary tr-go">翻译</button>' +
       '<button type="button" class="btn btn-sm tr-clear">清空</button>' +
