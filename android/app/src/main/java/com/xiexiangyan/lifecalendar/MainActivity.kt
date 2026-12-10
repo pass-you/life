@@ -65,6 +65,7 @@ class MainActivity : AppCompatActivity() {
         const val PICK_EXPORT = 1003
         const val PICK_ASSETS_TREE = 1004
         const val PICK_IMAGE = 1005
+        const val PICK_PROJECTION = 1006
         const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
         val ASSET_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(png|jpg|jpeg|gif|webp|bmp|svg|avif|ico)$")
         val MUSIC_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)$")
@@ -92,6 +93,8 @@ class MainActivity : AppCompatActivity() {
             setSupportZoom(false)
             useWideViewPort = true
             loadWithOverviewMode = true
+            // 页面源是 https（assetLoader），投屏要连局域网 http/ws：显式放行混合内容。
+            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         }
         // 边缘滑动交给系统返回手势，WebView 自己不再画拉伸辉光。
         webView.overScrollMode = View.OVER_SCROLL_NEVER
@@ -206,15 +209,29 @@ class MainActivity : AppCompatActivity() {
                     false
                 }
             }
+
         }
 
         webView.addJavascriptInterface(Bridge(), "LifeBridge")
         webView.loadUrl("https://appassets.androidplatform.net/index.html")
 
+        CastOverlay.attach(this)
+        CastBridge.sink = { event, data ->
+            runOnUiThread {
+                webView.evaluateJavascript(
+                    "(window.__castEvent && window.__castEvent)(${JSONObject.quote(event)}, ${JSONObject.quote(data.toString())})",
+                    null)
+            }
+        }
+
         // 返回手势 / 返回键：先交给网页按层级退出（详情 → 清单 → 弹窗 → 日 → 月 → 年），
         // 网页没有可退的层级时才进入「再按一次退出」，绝不左滑一下就直接杀掉应用。
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (CastOverlay.isShowing) {
+                    CastOverlay.hide()
+                    return
+                }
                 webView.evaluateJavascript(
                     "(function(){try{return !!(window.__lifeBack && window.__lifeBack());}catch(e){return false;}})()"
                 ) { value ->
@@ -462,6 +479,23 @@ class MainActivity : AppCompatActivity() {
             callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
             return
         }
+        if (requestCode == PICK_PROJECTION) {
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                val intent = Intent(this, CastService::class.java).apply {
+                    putExtra(CastService.EXTRA_ADDRESS, pendingCastAddress)
+                    putExtra(CastService.EXTRA_CODE, pendingCastCode)
+                    putExtra(CastService.EXTRA_PROJECTION_CODE, resultCode)
+                    putExtra(CastService.EXTRA_PROJECTION_DATA, data)
+                    putExtra(CastService.EXTRA_AUTOSTART, true)
+                }
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+                else startService(intent)
+                resolvePending("{\"ok\":true}")
+            } else {
+                resolvePending("{\"canceled\":true}")
+            }
+            return
+        }
         val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
         if (uri == null) {
             // 取消系统文件选择器也要兑现桥调用，否则网页那头的 Promise 永远挂着。
@@ -605,8 +639,91 @@ class MainActivity : AppCompatActivity() {
                 "music_info" -> musicInfo()
                 "check_update" -> checkUpdate(callId)
                 "apply_update" -> applyUpdate(callId)
+                "cast_info" -> castInfo()
+                "cast_connect" -> castConnect(args, callId)
+                "cast_start" -> castStart()
+                "cast_stop" -> castStop()
+                "cast_disconnect" -> castDisconnect()
+                "cast_watch_pc" -> castWatchPc(args)
+                "cast_open_control" -> castOpenControl()
                 else -> "{\"ok\":false,\"error\":\"unknown method $method\"}"
             }
+        }
+    }
+
+    // ---------------- 投屏桥 ----------------
+
+    private var pendingCastAddress = ""
+    private var pendingCastCode = ""
+
+    private fun castInfo(): String {
+        val svc = CastService.running
+        return "{\"ok\":true,\"platform\":\"android\"," +
+            "\"controlReady\":${CastService.controlReady()}," +
+            "\"connected\":${svc != null},\"streaming\":${svc?.isStreaming() == true}}"
+    }
+
+    /** 连接电脑：先拿 MediaProjection 授权（前台服务必需），再启动 CastService。 */
+    private fun castConnect(args: JSONObject, callId: String): String {
+        val address = args.optString("address").trim()
+        val code = args.optString("code").trim()
+        if (!Regex("^[0-9.]+:\\d{2,5}$").matches(address) || !Regex("^\\d{6}$").matches(code)) {
+            return "{\"ok\":false,\"error\":\"地址或配对码格式不正确\"}"
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0)
+        }
+        pendingCastAddress = address
+        pendingCastCode = code
+        val mgr = getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE)
+            as android.media.projection.MediaProjectionManager
+        startActivityForResult(mgr.createScreenCaptureIntent(), PICK_PROJECTION)
+        return "{\"__async\":true}"
+    }
+
+    private fun castStart(): String {
+        val svc = CastService.running
+            ?: return "{\"ok\":false,\"error\":\"尚未连接电脑\"}"
+        svc.requestCast()
+        return "{\"ok\":true}"
+    }
+
+    private fun castStop(): String {
+        CastService.running?.stopCast()
+        return "{\"ok\":true}"
+    }
+
+    private fun castDisconnect(): String {
+        stopService(Intent(this, CastService::class.java))
+        return "{\"ok\":true}"
+    }
+
+    private fun castWatchPc(args: JSONObject): String {
+        val on = args.optBoolean("on")
+        if (on) {
+            val address = args.optString("address").trim()
+            val code = args.optString("code").trim()
+            if (!Regex("^[0-9.]+:\\d{2,5}$").matches(address) || !Regex("^\\d{6}$").matches(code)) {
+                return "{\"ok\":false,\"error\":\"地址或配对码格式不正确\"}"
+            }
+            val accent = args.optInt("accent", 0xFFE26A8D.toInt())
+            // 桥方法跑在 JavaBridge 后台线程，addView 等视图操作必须回主线程。
+            runOnUiThread { CastOverlay.show(address, code, accent) }
+        } else {
+            runOnUiThread { CastOverlay.hide() }
+        }
+        return "{\"ok\":true}"
+    }
+
+    private fun castOpenControl(): String {
+        return try {
+            startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            "{\"ok\":true}"
+        } catch (e: Exception) {
+            "{\"ok\":false,\"error\":\"无法打开无障碍设置：${e.message}\"}"
         }
     }
 
@@ -1292,6 +1409,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopMusicLanServer()
+        CastBridge.sink = null
+        CastOverlay.detach(this)
         super.onDestroy()
         if (this::webView.isInitialized) webView.destroy()
     }

@@ -7144,6 +7144,16 @@ body.modal-open {
   stroke-linejoin: round;
 }
 
+.cast-entry svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 /* 全屏地图页：与计划/找电影同款整页布局，地图铺满剩余空间 */
 .expense-modal.world-modal {
   padding: 0;
@@ -11311,5 +11321,361 @@ body.modal-open {
 
   .lang-spell-hint {
     font-size: 16px;
+  }
+}
+
+/* ---------- 投屏：全屏面板，与网站主题色一致 ---------- */
+.expense-modal.cast-modal {
+  padding: 0;
+  background: var(--bg);
+}
+
+.cast-stage {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  outline: none;
+}
+
+.cast-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px max(20px, calc((100% - 1180px) / 2)) 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.cast-title {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+}
+
+.cast-title h2 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 22px;
+  color: var(--ink);
+}
+
+.cast-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent);
+  align-self: center;
+  flex: none;
+}
+
+.cast-status {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cast-body {
+  flex: 1;
+  display: flex;
+  gap: 18px;
+  min-height: 0;
+  padding: 18px max(20px, calc((100% - 1180px) / 2));
+}
+
+.cast-side {
+  width: 300px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+}
+
+.cast-card {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  padding: 14px 16px;
+}
+
+.cast-card h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  color: var(--accent-ink);
+}
+
+.cast-hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.cast-pair-info {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.cast-pair-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.cast-code {
+  font-size: 22px;
+  letter-spacing: 0.28em;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-ink);
+}
+
+.cast-addr {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.cast-devices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cast-device {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+}
+
+.cast-device.is-live {
+  border-color: var(--accent-line);
+  background: var(--accent-ghost);
+}
+
+.cast-device-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+
+.cast-device.is-live .cast-device-dot {
+  background: var(--accent);
+}
+
+.cast-device-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cast-device-state {
+  font-size: 11px;
+  color: var(--muted);
+  flex: none;
+}
+
+.cast-device-watch {
+  padding: 3px 12px;
+  font-size: 12px;
+  flex: none;
+}
+
+.cast-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cast-actions .btn {
+  width: 100%;
+}
+
+.cast-allow,
+.cast-control-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.cast-allow input,
+.cast-control-toggle input {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+}
+
+.cast-view {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cast-view-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 2px dashed var(--accent-line);
+  border-radius: 18px;
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+  padding: 20px;
+}
+
+.cast-viewer {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 18px;
+  background: #1c1719;
+  overflow: hidden;
+}
+
+.cast-canvas {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.cast-view-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cast-view-label {
+  font-size: 13px;
+  color: var(--accent-ink);
+  margin-right: auto;
+}
+
+.cast-view-bar .btn {
+  padding: 5px 14px;
+  font-size: 12.5px;
+}
+
+.cast-key-input {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  padding: 9px 14px;
+}
+
+.cast-key-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.cast-form-row {
+  margin-top: 8px;
+}
+
+.cast-form-row input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  padding: 8px 12px;
+}
+
+.cast-form-row input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.cast-form-btns {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.cast-form-btns .btn {
+  padding: 5px 14px;
+  font-size: 12.5px;
+}
+
+@media (max-width: 860px) {
+  .cast-body {
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  .cast-side {
+    width: 100%;
+    overflow: visible;
+  }
+
+  .cast-view {
+    min-height: 320px;
+  }
+
+  .cast-viewer {
+    min-height: 300px;
+  }
+}
+
+.cast-title h2 {
+  white-space: nowrap;
+  flex: none;
+}
+
+@media (max-width: 860px) {
+  .cast-top {
+    align-items: flex-start;
+  }
+
+  .cast-title {
+    flex-wrap: wrap;
+  }
+
+  .cast-status {
+    flex-basis: 100%;
+    white-space: normal;
+  }
+
+  .cast-body.is-android {
+    display: block;
   }
 }

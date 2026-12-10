@@ -1,16 +1,16 @@
 {
-  "version": "1.2.31",
-  "notes": "v1.2.31 语言学习模块：雅思5040词(ECDICT+Tatoeba例句中文)+N2词汇/汉字/语法(OpenJLPT，中文层机器翻译已标注)，SM-2间隔重复三档自评、答错当天重现、每书独立每日配额、到期复习优先、打卡热力条、有道发音回退TTS、词书按书懒加载，进度写MD随文件/云端同步(格式版本21)；翻译模块：中英/中日/日英四源互译+Alt+T悬浮卡片；界面字体5预设+自定义导入；快捷语法选项框28种md语法；世界搜索IME回车防误触；同步让出改scheduler.yield",
+  "version": "1.2.32",
+  "notes": "v1.2.32 投屏模块：手机⇄电脑局域网互投互控（MediaProjection采帧20fps/长边1280/JPEG60、电脑Pillow采帧+SendInput注入、6位配对码鉴权、无障碍手势/文字输入、断线自动重连），入口与记账同款小圆按钮、面板随主题色；仅核心互投互控链路，互联扩展（剪贴板/文件/照片/通知/声音）未包含",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 20449372,
-    "sha256": "7ccddc4b13109a684492b3438e721fbcc0240619d0efb452e6d2866f7ac84588"
+    "size": 38901614,
+    "sha256": "52b41c5dea19d84d970ed8ff2d5e8cf6944f2739b672fabf2788e19befba85b0"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 6935352,
-    "sha256": "aea26a745b2369b9e6f49be4f85277ff9dd6eb3832c3cae13492de42013076ab"
+    "size": 10003349,
+    "sha256": "4f6e0f3924d960bcca70a4e52e6cb63ffcd26fe288a8c9adcfef5c71aa9318cc"
   }
 }

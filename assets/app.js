@@ -7305,6 +7305,7 @@
       '" aria-label="年度收支，净收入 ' + formatCents(yearNet) + '">¥</button>' +
       planEntryMarkup() +
       worldEntryMarkup() +
+      castEntryMarkup() +
       translateEntryMarkup() +
       langEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
@@ -7333,6 +7334,7 @@
     wireYearFinanceEntry(year);
     wirePlanEntry();
     wireWorldEntry();
+    wireCastEntry();
     wireTranslateEntry();
     wireLangEntry();
     wireMovieEntry(year);
@@ -7604,6 +7606,7 @@
       '" aria-label="本月收支，净收入 ' + formatCents(monthNet) + '">¥</button>' +
       planEntryMarkup() +
       worldEntryMarkup() +
+      castEntryMarkup() +
       translateEntryMarkup() +
       langEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
@@ -7634,6 +7637,7 @@
     wireMonthFinanceEntry(year, month);
     wirePlanEntry();
     wireWorldEntry();
+    wireCastEntry();
     wireTranslateEntry();
     wireMovieEntry(year, month);
     wireMusicEntry(year, month);
@@ -7711,6 +7715,7 @@
       '" aria-label="记账，今日净支出 ' + formatCents(expenseTotal) + '">¥</button>' +
       planEntryMarkup() +
       worldEntryMarkup() +
+      castEntryMarkup() +
       translateEntryMarkup() +
       langEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
@@ -7801,6 +7806,7 @@
     wireExpenseEntry(year, month, day);
     wirePlanEntry();
     wireWorldEntry();
+    wireCastEntry();
     wireTranslateEntry();
     wireMovieEntry(year, month, day);
     wireMusicEntry(year, month, day);
@@ -8031,6 +8037,28 @@
     return '<button type="button" class="expense-entry world-entry" data-world-open' +
       ' aria-haspopup="dialog" title="世界 · 世界地图与各国留学指南"' +
       ' aria-label="世界，世界地图与各国留学指南">' + WORLD_ICON + '</button>';
+  }
+
+  // 投屏入口与记账同款小圆按钮：手机与电脑互相投屏、互相操作（局域网枢纽）。
+  const CAST_ICON =
+    '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<rect x="3" y="5" width="18" height="12" rx="2"/>' +
+    '<path d="M8 21h8M12 17v4"/>' +
+    '<path d="M6.5 14.5a4.5 4.5 0 0 1 4.5 4.5M6.5 11.5a7.5 7.5 0 0 1 7.5 7.5" opacity="0.55"/>' +
+    '</svg>';
+
+  function castEntryMarkup() {
+    return '<button type="button" class="expense-entry cast-entry" data-cast-open' +
+      ' aria-haspopup="dialog" title="投屏 · 手机与电脑互相投屏、互相操作"' +
+      ' aria-label="投屏，手机与电脑互相投屏、互相操作">' + CAST_ICON + '</button>';
+  }
+
+  function wireCastEntry() {
+    const button = app.querySelector('[data-cast-open]');
+    if (!button) return;
+    button.addEventListener('click', function () {
+      if (window.Cast) window.Cast.open();
+    });
   }
 
   function wireWorldEntry() {

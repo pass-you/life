@@ -36,6 +36,8 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import cast_hub
+
 BASE_DIR = Path(__file__).resolve().parent
 USER_AGENT = "LifeCalendar/3.0"
 
@@ -64,6 +66,7 @@ MUSIC_NAME_RE = re.compile(
 MUSIC_DIR_RE = re.compile(r"^[^\\/]{1,80}\.music$")
 LAN_PORT_DEFAULT = 8766
 MUSIC_KEY_FILE = BASE_DIR / ".run" / "music-key"
+CAST_CODE_FILE = BASE_DIR / ".run" / "cast-code"
 
 # 桌面客户端把用户选择的 MD 路径记在自己的配置里；serve.py 复用这份信息，
 # 让音乐目录跟着 MD 实际位置走（否则只扫项目目录，MD 在别处时误报"本机没有音频"）。
@@ -182,8 +185,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_request(self, head_only: bool) -> None:
         path = self.path.split("?", 1)[0]
-        if self.lan_only and not path.startswith("/api/music/"):
+        if self.lan_only and not path.startswith("/api/music/") and not path.startswith("/api/cast/"):
             self.send_json(404, {"error": "not found"}, head_only)
+            return
+        if path.startswith("/api/cast/"):
+            self.handle_cast(path, head_only)
             return
         if path == "/api/stop":
             # 「停止人生日历.vbs」请求的就是这个短路径（无 Origin 头的本机脚本）。
@@ -205,6 +211,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
+        if path.startswith("/api/cast/"):
+            self.send_json(404, {"error": "not found"})
+            return
         if self.lan_only:
             # 局域网只读：写入 / 删除只允许本机页面。
             if path.startswith("/api/music/"):
@@ -236,6 +245,34 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Max-Age", "600")
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    # ---------- 投屏（cast_hub） ----------
+
+    def handle_cast(self, path: str, head_only: bool) -> None:
+        remote = self.client_address[0] if self.client_address else ""
+        loopback = cast_hub.is_loopback(remote)
+        hub = cast_hub.get_hub(CAST_CODE_FILE, socket.gethostname())
+        if path == "/api/cast/hub":
+            if cast_hub.is_upgrade(self.headers):
+                origin = (self.headers.get("Origin") or "").strip()
+                # 本机页面走主站端口（回环 + Origin 校验）；手机/对端凭配对码走局域网端口。
+                loopback_ui = loopback and (not origin or LOCAL_ORIGIN.match(origin))
+                hub.serve_ws(self.rfile, self.wfile, self.connection,
+                             self.headers, self.client_address, loopback_ui)
+                self.close_connection = True
+                return
+            self.send_json(400, {"error": "需要 WebSocket 升级"}, head_only)
+            return
+        if path == "/api/cast/info":
+            if loopback:
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin and not LOCAL_ORIGIN.match(origin):
+                    self.send_json(403, {"error": "只允许本机页面读取投屏信息"}, head_only)
+                    return
+            self.send_json(200, hub.info_payload(loopback, LAN_PORT_DEFAULT,
+                                                 lan_addresses(LAN_PORT_DEFAULT)), head_only)
+            return
+        self.send_json(404, {"error": "not found"}, head_only)
 
     # ---------- 本地音乐库 ----------
 

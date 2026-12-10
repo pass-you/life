@@ -65,8 +65,19 @@ if VERSION_FILE.is_file():
     except Exception:
         pass
 
+# 投屏枢纽与 serve.py 共用 cast_hub.py（项目根 / 打包后在资源目录）。
+if str(RESOURCE_DIR) not in sys.path:
+    sys.path.insert(0, str(RESOURCE_DIR))
+import cast_hub
+
+
+def cast_hub_instance():
+    return cast_hub.get_hub(CAST_CODE_FILE, socket.gethostname())
+
 CONFIG_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / APP_ID
 CONFIG_FILE = CONFIG_DIR / "config.json"
+
+CAST_CODE_FILE = CONFIG_DIR / "cast-code"
 
 
 def load_config() -> dict:
@@ -209,11 +220,24 @@ class MusicLanHandler(BaseHTTPRequestHandler):
         import urllib.parse
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
-        if path not in ("/api/music/list", "/api/music/file", "/api/music/info"):
+        if path not in ("/api/music/list", "/api/music/file", "/api/music/info",
+                        "/api/cast/info", "/api/cast/hub"):
             self._json(404, {"error": "not found"}, cors=True)
             return
         if path == "/api/music/info":
             self._json(200, {"ok": True, "serve": True}, cors=True)
+            return
+        if path == "/api/cast/info":
+            self._json(200, cast_hub_instance().info_payload(
+                False, LAN_MUSIC_PORT, lan_addresses(LAN_MUSIC_PORT)), cors=True)
+            return
+        if path == "/api/cast/hub":
+            if cast_hub.is_upgrade(self.headers):
+                cast_hub_instance().serve_ws(self.rfile, self.wfile, self.connection,
+                                             self.headers, self.client_address, False)
+                self.close_connection = True
+                return
+            self._json(400, {"error": "需要 WebSocket 升级"}, cors=True)
             return
         if not self._auth():
             return
@@ -309,6 +333,9 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/":
             path = "/index.html"
+        if path.startswith("/api/cast/"):
+            self.handle_cast(path)
+            return
         target = (self.base_dir / path.lstrip("/")).resolve()
         try:
             inside = os.path.commonpath([str(self.base_dir), str(target)]) == str(self.base_dir)
@@ -363,6 +390,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def handle_cast(self, path: str) -> None:
+        hub = cast_hub_instance()
+        if path == "/api/cast/hub":
+            if cast_hub.is_upgrade(self.headers):
+                # 桌面壳页面源是 http://127.0.0.1:<port>，回环即本机页面。
+                hub.serve_ws(self.rfile, self.wfile, self.connection,
+                             self.headers, self.client_address, True)
+                self.close_connection = True
+                return
+            self.send_json(400, {"error": "需要 WebSocket 升级"})
+            return
+        if path == "/api/cast/info":
+            self.send_json(200, hub.info_payload(
+                True, LAN_MUSIC_PORT, lan_addresses(LAN_MUSIC_PORT)))
+            return
+        self.send_json(404, {"error": "not found"})
 
 
 class LocalServer(ThreadingHTTPServer):
