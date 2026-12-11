@@ -8,11 +8,13 @@ import java.net.Socket
 import java.net.URI
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.LinkedBlockingQueue
 
 /**
  * 极简 WebSocket 客户端（RFC6455，仅满足投屏协议所需）：
- * 文本 / 二进制帧、掩码、ping/pong、close。一条连接一个读线程，
- * 写操作加锁串行，帧发送不阻塞读循环。
+ * 文本 / 二进制帧、掩码、ping/pong、close。一条连接一个读线程 + 一个写线程；
+ * sendText/sendBinary/sendJson 只入队（主线程调用安全，不做主线程网络写），
+ * 写线程串行写 socket；写失败主动关闭，由读线程上报 onClose。
  */
 class CastWs(
     url: String,
@@ -28,19 +30,24 @@ class CastWs(
     private val uri = URI(url)
     private val random = SecureRandom()
     private var socket: Socket? = null
-    private var output: BufferedOutputStream? = null
-    private val writeLock = Any()
+    // 读线程握手完成后才发布；写线程据此判断连接就绪（跨线程可见）。
+    @Volatile private var output: BufferedOutputStream? = null
+    private val queueLock = Object()
     @Volatile private var closed = false
     private var thread: Thread? = null
-    // 发送掩码缓冲：只在 writeLock 内使用（控制线程发 JSON 与采集线程发帧并发）。
+    // 发送掩码缓冲：仅写线程使用（复用避免每帧大数组分配）。
     private var sendBuf: ByteArray? = null
+    // 发送队列：生产者（主线程 / 采集线程 / 读线程 pong）只入队，写线程串行消费。
+    private val queue = LinkedBlockingQueue<Pair<ByteArray, Int>>()
 
     fun start() {
         thread = Thread({ run() }, "cast-ws").apply { isDaemon = true; start() }
+        Thread({ writerLoop() }, "cast-ws-send").apply { isDaemon = true; start() }
     }
 
     fun close() {
         closed = true
+        synchronized(queueLock) { queueLock.notifyAll() }
         try { socket?.close() } catch (_: Exception) {}
     }
 
@@ -90,6 +97,8 @@ class CastWs(
         } catch (e: Exception) {
             if (!closed) error = e.message ?: "连接失败"
         } finally {
+            closed = true
+            synchronized(queueLock) { queueLock.notifyAll() }
             try { socket?.close() } catch (_: Exception) {}
             listener.onClose(error)
         }
@@ -159,6 +168,33 @@ class CastWs(
     fun sendJson(obj: JSONObject) = sendText(obj.toString())
 
     private fun sendFrame(payload: ByteArray, opcode: Int) {
+        if (closed) return
+        queue.add(Pair(payload, opcode))
+        synchronized(queueLock) { queueLock.notifyAll() }
+    }
+
+    private fun writerLoop() {
+        while (!closed) {
+            val item = queue.poll()
+            if (item == null) {
+                synchronized(queueLock) {
+                    if (queue.isEmpty() && !closed) {
+                        try { queueLock.wait(1000) } catch (_: InterruptedException) {}
+                    }
+                }
+                continue
+            }
+            // 握手完成前入队的消息（connect 后立即 send）不能丢：等写者就绪或连接关闭。
+            while (output == null && !closed) {
+                try { Thread.sleep(10) } catch (_: InterruptedException) { return }
+            }
+            if (closed) return
+            writeFrame(item.first, item.second)
+        }
+    }
+
+    /** 唯一 socket 写者：写线程。失败主动关闭，读线程上报 onClose。 */
+    private fun writeFrame(payload: ByteArray, opcode: Int) {
         val out = output ?: return
         val mask = ByteArray(4).also { random.nextBytes(it) }
         val n = payload.size
@@ -175,29 +211,27 @@ class CastWs(
                 for (k in 0 until 8) header[2 + k] = ((n.toLong() shr (56 - k * 8)) and 0xFF).toByte()
             }
         }
-        synchronized(writeLock) {
-            // 帧缓冲复用：20fps×百KB 下避免每帧两次大数组分配；掩码写入也在锁内。
-            var masked = sendBuf
-            if (masked == null || masked.size < n) { masked = ByteArray(n); sendBuf = masked }
-            val m0 = mask[0].toInt(); val m1 = mask[1].toInt()
-            val m2 = mask[2].toInt(); val m3 = mask[3].toInt()
-            var i = 0
-            while (i + 4 <= n) {
-                masked[i] = (payload[i].toInt() xor m0).toByte()
-                masked[i + 1] = (payload[i + 1].toInt() xor m1).toByte()
-                masked[i + 2] = (payload[i + 2].toInt() xor m2).toByte()
-                masked[i + 3] = (payload[i + 3].toInt() xor m3).toByte()
-                i += 4
-            }
-            while (i < n) { masked[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte(); i++ }
-            try {
-                out.write(header)
-                out.write(mask)
-                out.write(masked, 0, n)
-                out.flush()
-            } catch (e: Exception) {
-                close()
-            }
+        // 帧缓冲复用：20fps×百KB 下避免每帧两次大数组分配；仅写线程使用，无需加锁。
+        var masked = sendBuf
+        if (masked == null || masked.size < n) { masked = ByteArray(n); sendBuf = masked }
+        val m0 = mask[0].toInt(); val m1 = mask[1].toInt()
+        val m2 = mask[2].toInt(); val m3 = mask[3].toInt()
+        var i = 0
+        while (i + 4 <= n) {
+            masked[i] = (payload[i].toInt() xor m0).toByte()
+            masked[i + 1] = (payload[i + 1].toInt() xor m1).toByte()
+            masked[i + 2] = (payload[i + 2].toInt() xor m2).toByte()
+            masked[i + 3] = (payload[i + 3].toInt() xor m3).toByte()
+            i += 4
+        }
+        while (i < n) { masked[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte(); i++ }
+        try {
+            out.write(header)
+            out.write(mask)
+            out.write(masked, 0, n)
+            out.flush()
+        } catch (e: Exception) {
+            close()
         }
     }
 }

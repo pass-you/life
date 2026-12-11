@@ -11570,6 +11570,34 @@ body.modal-open {
   cursor: crosshair;
 }
 
+/* 预览全屏：CSS 覆盖层（安卓 WebView 不支持元素 requestFullscreen），
+   盖住整个互联面板但低于灯箱等更高层浮层。 */
+.cast-view.is-full {
+  position: fixed;
+  inset: 0;
+  /* 全局 main{max-width:1120px;margin:0 auto} 会限宽居中，这里显式铺满 */
+  max-width: none;
+  margin: 0;
+  z-index: 1050;
+  background: #120e10;
+  padding: 10px max(12px, env(safe-area-inset-right, 0px))
+    calc(10px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+  gap: 8px;
+}
+
+.cast-view.is-full .cast-viewer {
+  border-radius: 12px;
+}
+
+.cast-view.is-full .cast-view-bar {
+  flex: none;
+}
+
+.cast-view.is-full .cast-view-label,
+.cast-view.is-full .cast-control-toggle span {
+  color: #f4e9ee;
+}
+
 .cast-view-bar {
   display: flex;
   align-items: center;

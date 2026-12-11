@@ -108,8 +108,9 @@ class CastControlService : AccessibilityService() {
                     contStroke = null; hasPending = false; endPending = false
                     lastX = x; lastY = y
                     // 短按住段：不动时指针保持按下，系统自然触发长按；移动则续接成拖动/滚动。
+                    // 段长决定跟手帧率（每段完成回调后才发下一段）：40ms ≈ 25Hz 起步。
                     val path = Path().apply { moveTo(x, y) }
-                    val stroke = GestureDescription.StrokeDescription(path, 0, 60, true)
+                    val stroke = GestureDescription.StrokeDescription(path, 0, 40, true)
                     contStroke = stroke
                     gestureBusy = true
                     if (!dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(),
@@ -162,7 +163,8 @@ class CastControlService : AccessibilityService() {
             moveTo(lastX, lastY)
             if (pendingX != lastX || pendingY != lastY) lineTo(pendingX, pendingY)
         }
-        val cont = stroke.continueStroke(path, 0, if (final) 30 else 50, !final)
+        // 续接段 25ms ≈ 40Hz 跟手（旧 50ms 只有 ~20Hz，拖动明显滞后）；抬起段 16ms 快速收尾。
+        val cont = stroke.continueStroke(path, 0, if (final) 16 else 25, !final)
         lastX = pendingX; lastY = pendingY
         if (final) { contStroke = null; endPending = false } else contStroke = cont
         gestureBusy = true

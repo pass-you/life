@@ -942,13 +942,28 @@ class CastHub:
                     c.conn.send_json({"t": "allow-control", "on": self.allow_control})
                 except OSError:
                     c.conn.alive = False
-        elif t == "watching-pc" and client.role == "phone":
+        elif t == "watching-pc" and client.role in ("phone", "ui"):
+            # 本机页面「把电脑投给手机」/ 手机浮层退出都会发这条：
+            # 更新采集需求，并转发给原生手机端（自动开/关观看浮层）。
+            on = bool(msg.get("on"))
             with self.lock:
-                self._watching_pc = bool(msg.get("on"))
-            if self._watching_pc:
+                self._watching_pc = on
+                natives = [c for c in self.clients.values()
+                           if c.role == "phone" and c.native]
+            if on:
                 self._ensure_capture()
             else:
                 self._maybe_stop_capture()
+            payload = {"t": "watching-pc", "on": on}
+            try:
+                payload["accent"] = int(msg.get("accent"))
+            except (TypeError, ValueError):
+                pass
+            for c in natives:
+                try:
+                    c.conn.send_json(payload)
+                except OSError:
+                    c.conn.alive = False
             self._broadcast_state()
         elif t == "input":
             self._handle_input(client, msg)

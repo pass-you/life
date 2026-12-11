@@ -492,6 +492,18 @@
 
     function render(jpeg) {
       var blob = new Blob([jpeg], { type: 'image/jpeg' });
+      // createImageBitmap 在后台线程解码，主线程只贴图；旧引擎回退 Image。
+      if (typeof createImageBitmap === 'function') {
+        createImageBitmap(blob).then(function (bmp) {
+          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+            canvas.width = bmp.width; canvas.height = bmp.height;
+          }
+          ctx.drawImage(bmp, 0, 0);
+          bmp.close();
+          next();
+        }, next);
+        return;
+      }
       var url = URL.createObjectURL(blob);
       var img = new Image();
       img.onload = function () {
@@ -500,15 +512,18 @@
         }
         ctx.drawImage(img, 0, 0);
         URL.revokeObjectURL(url);
-        busy = false;
-        if (pending) { var next = pending; pending = null; busy = true; render(next); }
+        next();
       };
       img.onerror = function () {
         URL.revokeObjectURL(url);
-        busy = false;
-        if (pending) { var next = pending; pending = null; busy = true; render(next); }
+        next();
       };
       img.src = url;
+    }
+
+    function next() {
+      busy = false;
+      if (pending) { var p = pending; pending = null; busy = true; render(p); }
     }
 
     return {
@@ -1343,6 +1358,15 @@
       async function startMic() {
         if (micSender || micStarting) return;
         micStarting = true;
+        // 安卓壳：先按需申请系统麦克风权限（同摄像头，WebView 授权依赖 App 权限）。
+        if (ctx.platform === 'android') {
+          var perm = await bridgeCall('cast_request_perms', { perms: ['mic'] });
+          if (perm && perm.ok && perm.granted && perm.granted.mic === false) {
+            micStarting = false;
+            micState.textContent = '未授予麦克风权限：请在系统弹窗允许后重试。';
+            return;
+          }
+        }
         var stream;
         try {
           stream = await navigator.mediaDevices.getUserMedia({
@@ -1822,6 +1846,16 @@
       if (starting || stream) return;
       if (!ctx.ensurePhone()) return;
       starting = true;
+      // 安卓壳：WebView 的 getUserMedia 需要 App 先持有系统 CAMERA 运行时权限，
+      // 没授权时 onPermissionRequest 放行了也会失败——这里先按需弹系统授权框。
+      if (ctx.platform === 'android') {
+        var perm = await bridgeCall('cast_request_perms', { perms: ['camera'] });
+        if (perm && perm.ok && perm.granted && perm.granted.camera === false) {
+          starting = false;
+          stateEl.textContent = '未授予摄像头权限：请在系统弹窗允许后再点「开始」。';
+          return;
+        }
+      }
       var media;
       try {
         media = await navigator.mediaDevices.getUserMedia({
@@ -1958,6 +1992,7 @@
       '<button type="button" class="btn cast-key-btn">键盘</button>' +
       '<button type="button" class="btn cast-back-btn">返回</button>' +
       '<button type="button" class="btn cast-home-btn">主页</button>' +
+      '<button type="button" class="btn cast-full-btn" aria-pressed="false">全屏</button>' +
       '<button type="button" class="btn cast-stop-view">停止观看</button>' +
       '</div>' +
       '<input type="text" class="cast-key-input" placeholder="输入文字发送到手机…" hidden>' +
@@ -1989,7 +2024,7 @@
     screenPane.setAttribute('aria-label', '投屏');
 
     var viewer = null;
-    var watching = null;        // 'phone' | 'pc' | null
+    var watching = null;        // 'phone' | null（电脑推送状态由 state.pcPush 承载）
     var watchPhoneId = '';
     var platform = 'browser';
     var activeTab = 'screen';
@@ -2128,6 +2163,9 @@
     function renderState(msg) {
       state = msg;
       allowInput.checked = !!msg.allowControl;
+      var pushOn = !!msg.watchingPc;
+      watchPcBtn.textContent = pushOn ? '停止投给手机' : '把电脑投给手机';
+      watchPcBtn.classList.toggle('btn-primary', pushOn);
       var phones = (msg.clients || []).filter(function (c) { return c.role === 'phone'; });
       var html = '';
       if (msg.clients && msg.clients.length) {
@@ -2178,21 +2216,8 @@
       setStatus('正在观看手机画面');
     }
 
-    function startWatchPc() {
-      watching = 'pc';
-      watchPhoneId = '';
-      emptyEl.hidden = true;
-      viewEl.hidden = false;
-      barEl.hidden = false;
-      viewEl.innerHTML = '';
-      viewer = makeViewer(viewEl);
-      viewLabel.textContent = '电脑屏幕（本机预览）';
-      wireViewerControl();
-      sendHub({ t: 'watch', target: 'pc' });
-      setStatus('正在采集电脑屏幕');
-    }
-
     function stopWatch() {
+      setFull(false);
       watching = null;
       watchPhoneId = '';
       viewer = null;
@@ -2209,7 +2234,7 @@
        移动续接 drag-move，抬起 drag-end；不动的短按 = 点按，按住不动系统自然触发长按。 */
     function wireViewerControl() {
       var canvas = viewer.canvas;
-      var downPos = null, lastSent = null, lastSendAt = 0;
+      var downPos = null, lastSent = null, lastSendAt = 0, moveTimer = null;
 
       function sendInput(payload) {
         if (!controlInput.checked || watching !== 'phone') return;
@@ -2231,13 +2256,24 @@
         if (watching !== 'phone' || !downPos) return;
         var pos = viewer.norm(event.clientX, event.clientY);
         if (!pos) return;
-        // ~33Hz 节流：手机端本就把多次 move 合并成一段手势，多余消息只耗带宽。
+        lastSent = pos;
+        // ~60Hz 节流 + 尾点补发：节流窗口内只留最新点，窗口结束补发，拖动不丢尾。
         var now = Date.now();
-        if (now - lastSendAt < 30) return;
-        lastSendAt = now; lastSent = pos;
-        sendInput({ kind: 'drag-move', x: pos.x, y: pos.y });
+        var wait = 16 - (now - lastSendAt);
+        if (wait <= 0) {
+          lastSendAt = now;
+          sendInput({ kind: 'drag-move', x: pos.x, y: pos.y });
+        } else if (!moveTimer) {
+          moveTimer = setTimeout(function () {
+            moveTimer = null;
+            if (!downPos || !lastSent) return;
+            lastSendAt = Date.now();
+            sendInput({ kind: 'drag-move', x: lastSent.x, y: lastSent.y });
+          }, wait);
+        }
       });
       function finish(event) {
+        if (moveTimer) { clearTimeout(moveTimer); moveTimer = null; }
         if (!downPos) return;
         var pos = (event && viewer.norm(event.clientX, event.clientY)) || lastSent;
         if (watching === 'phone' && pos) {
@@ -2265,6 +2301,18 @@
       sendHub({ t: 'input', target: 'phone', id: watchPhoneId, kind: 'home' });
     });
     overlay.querySelector('.cast-stop-view').addEventListener('click', stopWatch);
+    /* 预览全屏：CSS 覆盖层实现（安卓 WebView 未实现 onShowCustomView，
+       元素 requestFullscreen 会静默失败），三端一致，Esc 先退全屏再关面板。 */
+    var viewMain = overlay.querySelector('.cast-view');
+    var fullBtn = overlay.querySelector('.cast-full-btn');
+    function setFull(on) {
+      viewMain.classList.toggle('is-full', on);
+      fullBtn.textContent = on ? '退出全屏' : '全屏';
+      fullBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    fullBtn.addEventListener('click', function () {
+      setFull(!viewMain.classList.contains('is-full'));
+    });
     overlay.querySelector('.cast-key-btn').addEventListener('click', function () {
       keyInput.hidden = !keyInput.hidden;
       if (!keyInput.hidden) keyInput.focus();
@@ -2304,7 +2352,13 @@
       }
       if (!state) { setStatus('本地服务未运行：请先启动 serve.py 或桌面版'); return; }
       if (!state.capture) { setStatus('当前环境缺少屏幕采集组件（Pillow），无法投出电脑屏幕'); return; }
-      startWatchPc();
+      var phones = (state.clients || []).filter(function (c) { return c.role === 'phone'; });
+      if (!phones.length) { setStatus('还没有手机连接：先在手机 App 输入配对码'); return; }
+      var on = !state.watchingPc;
+      var accentHex = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#e26a8d';
+      sendHub({ t: 'watching-pc', on: on,
+                accent: parseInt(accentHex.replace('#', ''), 16) || 0xE26A8D });
+      setStatus(on ? '正在把电脑屏幕投给手机（手机上自动打开观看浮层）' : '已停止投给手机');
     });
 
     /* 安卓壳专属：连接电脑表单（地址 + 配对码 + 投屏/控制开关）。 */
@@ -2417,7 +2471,9 @@
 
     overlay.querySelector('.cast-close').addEventListener('click', close);
     overlay.addEventListener('keydown', function (event) {
-      if (event.key === 'Escape' && document.activeElement !== keyInput) close();
+      if (event.key !== 'Escape' || document.activeElement === keyInput) return;
+      if (viewMain.classList.contains('is-full')) { setFull(false); return; }
+      close();
     });
     window.addEventListener('hashchange', close);
     session.close = close;

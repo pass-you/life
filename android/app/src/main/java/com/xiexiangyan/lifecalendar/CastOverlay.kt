@@ -38,7 +38,7 @@ object CastBridge {
 object CastOverlay {
     private var activityRef: WeakReference<Activity>? = null
     private var root: FrameLayout? = null
-    private var ws: CastWs? = null
+    @Volatile private var ws: CastWs? = null
     private var reconnectRunnable: Runnable? = null
     private var imageView: ImageView? = null
     private var statusView: TextView? = null
@@ -112,7 +112,8 @@ object CastOverlay {
         bar.addView(input, inputLp)
         val close = TextView(activity)
         close.text = "退出"
-        close.setTextColor(accent)
+        // hub/桥传来的 accent 是不带 alpha 的 RGB，直接 setTextColor 会全透明不可见。
+        close.setTextColor(accent or 0xFF000000.toInt())
         close.textSize = 14f
         close.setPadding(32, 14, 16, 14)
         close.setOnClickListener { hide() }
@@ -133,6 +134,8 @@ object CastOverlay {
                 true
             } else false
         }
+        // 注意：部分输入法（如 Gboard）拦截回车且不回调 KeyListener，
+        // 此时硬件回车/退格转发不生效；文字发送走 IME_ACTION_SEND 不受影响。
         input.setOnKeyListener { _, keyCode, event ->
             if (event.action == KeyEvent.ACTION_DOWN &&
                 (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_DEL)) {
@@ -171,6 +174,8 @@ object CastOverlay {
                     multi = true
                     mainHandler.removeCallbacks(longPress)
                     lastY = event.getY(event.actionIndex)
+                    // 双指滚轮前彻底取消单击/长按状态：清长按标记，避免抬起时补发左键 up。
+                    moved = true
                     if (controlAllowed) sendInput(JSONObject().put("kind", "up").put("button", 0))
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -215,28 +220,34 @@ object CastOverlay {
         // 以 ui 角色加入枢纽（凭配对码），订阅电脑屏幕帧；掉线 3 秒自动重连。
         fun connect() {
             if (root == null) return
+            // holder 延迟绑定：Kotlin 不允许在 val conn 的初始化表达式里引用 conn 自身。
+            var holder: CastWs? = null
             val conn = CastWs("ws://$address/api/cast/hub", object : CastWs.Listener {
                 override fun onOpen() {
-                    ws?.sendJson(JSONObject().put("t", "join").put("code", code)
+                    holder?.sendJson(JSONObject().put("t", "join").put("code", code)
                         .put("role", "ui").put("name", "手机观看"))
-                    ws?.sendJson(JSONObject().put("t", "watch").put("target", "pc"))
+                    holder?.sendJson(JSONObject().put("t", "watch").put("target", "pc"))
                 }
                 override fun onText(message: String) {
                     val msg = try { JSONObject(message) } catch (e: Exception) { return }
                     when (msg.optString("t")) {
                         "hello-ack", "state" -> {
+                            if (ws !== holder) return
                             controlAllowed = msg.optBoolean("allowControl")
                             mainHandler.post {
+                                if (ws !== holder) return@post
                                 status.text = if (controlAllowed) "已连接 · 可操作电脑" else "已连接 · 仅观看（电脑端未允许操作）"
                             }
                         }
-                        "error" -> mainHandler.post { status.text = msg.optString("error", "连接失败") }
+                        "error" -> mainHandler.post {
+                            if (ws === holder) status.text = msg.optString("error", "连接失败")
+                        }
                     }
                 }
                 override fun onBinary(data: ByteArray) { queueFrame(data) }
                 override fun onClose(error: String?) {
                     mainHandler.post {
-                        if (root == null) return@post
+                        if (root == null || ws !== holder) return@post
                         statusView?.visibility = View.VISIBLE
                         statusView?.text = (error ?: "连接已断开") + "，3 秒后重连…"
                         val retry = Runnable { connect() }
@@ -245,6 +256,7 @@ object CastOverlay {
                     }
                 }
             })
+            holder = conn
             ws = conn
             conn.start()
         }
@@ -300,12 +312,17 @@ object CastOverlay {
     fun hide() {
         reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         reconnectRunnable = null
+        // 用户主动退出浮层：通知枢纽停止电脑采集（电脑面板按钮随之复位）。
+        if (root != null) {
+            ws?.sendJson(JSONObject().put("t", "watching-pc").put("on", false))
+        }
         ws?.close()
         ws = null
         val overlay = root
         root = null
         imageView = null
         statusView = null
+        frameW = 0; frameH = 0
         if (overlay != null) {
             mainHandler.post {
                 (overlay.parent as? ViewGroup)?.removeView(overlay)

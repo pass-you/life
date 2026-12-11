@@ -102,10 +102,11 @@ class CastService : Service() {
     private var lastFrameAt = 0L
     private val jpegBuf = ByteArrayOutputStream(256 * 1024)
     private var lastSentFrame: ByteArray? = null
-    // 采帧热路径复用缓冲：每帧不再新分配 MB 级像素数组（20fps 下 GC 抖动是卡顿主因）。
-    private var rowBuf: ByteArray? = null
-    private var pixelsBuf: IntArray? = null
+    // 采帧热路径复用位图：copyPixelsFromBuffer 是原生 memcpy，
+    // 免掉每帧数十万像素的 Kotlin 逐点转换（旧实现是操作卡顿主因之一）。
+    private var paddedBmp: android.graphics.Bitmap? = null
     private var bmpBuf: android.graphics.Bitmap? = null
+    private var bmpCanvas: android.graphics.Canvas? = null
 
     /** 静止画面 MediaProjection 不产新帧：每秒补发最后一帧，后加入的观看者立即有画面。 */
     private fun scheduleResend() {
@@ -246,7 +247,18 @@ class CastService : Service() {
                 if (!msg.optBoolean("allow", true)) return
                 CastControlService.instance?.handleInput(msg)
             }
-            "watching-pc" -> {}
+            "watching-pc" -> {
+                // 电脑页面「把电脑投给手机」：自动开/关本机的电脑画面浮层。
+                val on = msg.optBoolean("on")
+                val accent = msg.optInt("accent", 0xE26A8D)
+                mainHandler.post {
+                    if (on) {
+                        if (!CastOverlay.isShowing) CastOverlay.show(address, code, accent)
+                    } else {
+                        CastOverlay.hide()
+                    }
+                }
+            }
             "clip" -> onRemoteClip(msg)
             "phone-call" -> dispatchRpc(msg)
             "file-begin" -> if (msg.optString("to") == "phone") transfer.onBegin(msg)
@@ -333,8 +345,8 @@ class CastService : Service() {
         val image = try { reader.acquireLatestImage() } catch (e: Exception) { null } ?: return
         try {
             val now = System.currentTimeMillis()
-            // 目标 ~20fps；上一帧还在发就丢帧，保证不积压不卡顿。
-            if (now - lastFrameAt < 45) return
+            // 目标 ~30fps；上一帧还在发就丢帧，保证不积压不卡顿。
+            if (now - lastFrameAt < 30) return
             val ws = streamWs ?: return
             if (!ws.isOpen) return
             val plane = image.planes[0]
@@ -343,37 +355,34 @@ class CastService : Service() {
             val pixelStride = plane.pixelStride
             val width = image.width
             val height = image.height
-            var row = rowBuf
-            if (row == null || row.size < rowStride) { row = ByteArray(rowStride); rowBuf = row }
-            var pixels = pixelsBuf
-            if (pixels == null || pixels.size < width * height) {
-                pixels = IntArray(width * height); pixelsBuf = pixels
-            }
-            for (y in 0 until height) {
-                buffer.position(y * rowStride)
-                buffer.get(row, 0, minOf(rowStride, buffer.remaining()))
-                var idx = y * width
-                var x = 0
-                while (x < width) {
-                    val off = x * pixelStride
-                    val r = row[off].toInt() and 0xFF
-                    val g = row[off + 1].toInt() and 0xFF
-                    val b = row[off + 2].toInt() and 0xFF
-                    pixels[idx++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-                    x++
-                }
-            }
-            var bmp = bmpBuf
-            if (bmp == null || bmp.width != width || bmp.height != height) {
-                bmp?.recycle()
-                bmp = android.graphics.Bitmap.createBitmap(width, height,
+            // RGBA_8888 的字节序与 Bitmap ARGB_8888 原生内存一致：
+            // 按行距整块拷入（含右侧 padding），再原生裁掉 padding，全程无逐像素循环。
+            val paddedW = rowStride / pixelStride
+            var padded = paddedBmp
+            if (padded == null || padded.width != paddedW || padded.height != height) {
+                padded?.recycle()
+                padded = android.graphics.Bitmap.createBitmap(paddedW, height,
                     android.graphics.Bitmap.Config.ARGB_8888)
-                bmpBuf = bmp
+                paddedBmp = padded
             }
-            bmp.setPixels(pixels, 0, width, 0, 0, width, height)
+            buffer.rewind()
+            padded.copyPixelsFromBuffer(buffer)
+            var src = padded
+            if (paddedW != width) {
+                var bmp = bmpBuf
+                if (bmp == null || bmp.width != width || bmp.height != height) {
+                    bmp?.recycle()
+                    bmp = android.graphics.Bitmap.createBitmap(width, height,
+                        android.graphics.Bitmap.Config.ARGB_8888)
+                    bmpBuf = bmp
+                    bmpCanvas = android.graphics.Canvas(bmp)
+                }
+                bmpCanvas?.drawBitmap(padded, 0f, 0f, null)
+                src = bmp
+            }
             synchronized(frameLock) {
                 jpegBuf.reset()
-                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 60, jpegBuf)
+                src.compress(android.graphics.Bitmap.CompressFormat.JPEG, 60, jpegBuf)
             }
             val jpeg = jpegBuf.toByteArray()
             val frame = ByteArray(8 + jpeg.size)
@@ -410,8 +419,9 @@ class CastService : Service() {
         captureHandler = null
         streamWs?.close()
         streamWs = null
-        rowBuf = null; pixelsBuf = null
+        paddedBmp?.recycle(); paddedBmp = null
         bmpBuf?.recycle(); bmpBuf = null
+        bmpCanvas = null
     }
 
     override fun onDestroy() {
