@@ -313,10 +313,13 @@ object CastOverlay {
         reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         reconnectRunnable = null
         // 用户主动退出浮层：通知枢纽停止电脑采集（电脑面板按钮随之复位）。
+        // 队列化发送下必须先写完 off 消息再关 socket，否则通知丢失、电脑永久采屏。
         if (root != null) {
             ws?.sendJson(JSONObject().put("t", "watching-pc").put("on", false))
+            ws?.closeAfterFlush()
+        } else {
+            ws?.close()
         }
-        ws?.close()
         ws = null
         val overlay = root
         root = null

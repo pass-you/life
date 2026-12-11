@@ -774,6 +774,14 @@ class CastHub:
                     except OSError:
                         pass
                 self._cancel_transfers(client)
+                # 浮层/手机断连兜底：没有任何原生手机连接时撤销「投给手机」意图，
+                # 否则 _watching_pc 永远为 True，电脑持续采屏、面板按钮卡在推送态。
+                with self.lock:
+                    if not any(c.role == "phone" and c.native
+                               for c in self.clients.values()):
+                        self._watching_pc = False
+                self._maybe_stop_capture()
+                self._broadcast_state()
                 self._maybe_stop_audio()
                 if client.role == "ui" and client.audio == "phone-mic":
                     with self.lock:

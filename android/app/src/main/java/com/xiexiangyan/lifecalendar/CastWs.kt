@@ -64,7 +64,7 @@ class CastWs(
             socket = sock
             val input = BufferedInputStream(sock.getInputStream())
             val out = BufferedOutputStream(sock.getOutputStream())
-            output = out
+            // output 在握手完成后才发布（见下），避免写线程把 WS 帧插进 HTTP 升级请求。
             val keyBytes = ByteArray(16).also { random.nextBytes(it) }
             val key = Base64.getEncoder().encodeToString(keyBytes)
             val path = (uri.rawPath ?: "/") + (uri.rawQuery?.let { "?$it" } ?: "")
@@ -92,6 +92,7 @@ class CastWs(
             }
             val statusLine = head.toString(Charsets.ISO_8859_1.name()).substringBefore("\r\n")
             if (!statusLine.contains("101")) throw RuntimeException("握手失败：$statusLine")
+            output = out
             listener.onOpen()
             readLoop(input)
         } catch (e: Exception) {
@@ -167,6 +168,12 @@ class CastWs(
 
     fun sendJson(obj: JSONObject) = sendText(obj.toString())
 
+    /** 优雅关闭：入队 WS close 帧，写线程把此前排队的消息全部写完后再关 socket。
+     *  hide() 里「先发 watching-pc off 再关连接」必须走这里，直接 close() 会丢队列。 */
+    fun closeAfterFlush() {
+        sendFrame(ByteArray(0), 0x8)
+    }
+
     private fun sendFrame(payload: ByteArray, opcode: Int) {
         if (closed) return
         queue.add(Pair(payload, opcode))
@@ -190,6 +197,7 @@ class CastWs(
             }
             if (closed) return
             writeFrame(item.first, item.second)
+            if (item.second == 0x8) close()
         }
     }
 

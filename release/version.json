@@ -1,16 +1,16 @@
 {
-  "version": "1.2.34",
-  "notes": "v1.2.34 互联体验升级：投屏预览新增全屏按钮(CSS覆盖层三端一致,Esc先退全屏再关面板);「把电脑投给手机」改为真实推送——电脑采集屏幕发给手机,手机自动弹出观看浮层,再点一次或手机退出即停止,按钮随状态显示停止投给手机;手机采帧改原生整块像素拷贝(copyPixelsFromBuffer免逐像素转换)+约30fps;页面解码走后台线程createImageBitmap;拖动60Hz采样+尾点补发+手机手势25ms续接段(约40Hz跟手);摄像头/麦克风开始时自动弹系统权限授权,不再静默失败;CastWs独立写线程(主线程零网络写);手机浮层重连竞态修复(旧连接回调不再污染新连接);三端(网页/电脑/安卓)同步发布",
+  "version": "1.2.35",
+  "notes": "v1.2.35 互联投给手机可靠性修复：手机断连/掉线时枢纽自动撤销「投给手机」意图并停止采屏(否则按钮卡在推送态、电脑永久采屏);手机浮层退出改优雅关闭(closeAfterFlush:先写完watching-pc off再关socket,通知不丢失);CastWs握手完成后才发布output(写线程不再可能把WS帧插进HTTP升级请求);电脑互联面板关闭时若仍在推送则显式撤销;网页/电脑/安卓三端同步发布",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 38936074,
-    "sha256": "39b6436e4355cce5618e0be8747b3248cad005ea0baeca4702e26ac6e1dc588f"
+    "size": 38936832,
+    "sha256": "ffe5f2363b7d5afd28ef716287b54e8d37f8594d9eecf550c36e4ad5d36df8c1"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 10047165,
-    "sha256": "cb8496cde7c5fb214abb16065aece7c911085b28f84c8b0a5df4eb4f6e14b0b4"
+    "size": 10047253,
+    "sha256": "2f22e324039625f89c782c7cd6ee042fe19bc6f4f60a2e386d6d93a7b744341e"
   }
 }

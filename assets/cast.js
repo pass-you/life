@@ -2455,6 +2455,10 @@
         rpcPending[req].done({ ok: false, error: '面板已关闭' });
         delete rpcPending[req];
       });
+      // 面板关闭时若仍在「投给手机」，显式撤销：否则电脑持续采屏、手机浮层留在屏上。
+      if (state && state.watchingPc) {
+        try { sendHub({ t: 'watching-pc', on: false }); } catch (err) { /* ignore */ }
+      }
       clearTimeout(reconnectTimer);
       clearTimeout(phoneTimer);
       if (uiWs) { try { uiWs.close(); } catch (err) { /* ignore */ } uiWs = null; }
