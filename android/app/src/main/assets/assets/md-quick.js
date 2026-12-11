@@ -541,12 +541,13 @@
     const ctl = bindMenu(btn, menu, img, syn);
     menuAction(menu, ctl);
 
+    function cleanup() {
+      root.removeEventListener('resize', place);
+      if (el.__quickRO) { el.__quickRO.disconnect(); el.__quickRO = null; }
+      el.__quickCleanup = null;
+    }
     function place() {
-      if (!el.isConnected) {
-        root.removeEventListener('resize', place);
-        if (el.__quickRO) { el.__quickRO.disconnect(); el.__quickRO = null; }
-        return;
-      }
+      if (!el.isConnected) { cleanup(); return; }
       const pr = parent.getBoundingClientRect();
       const er = el.getBoundingClientRect();
       if (!er.width && !er.height) { btn.hidden = true; ctl.close(); return; }
@@ -575,6 +576,9 @@
       ro.observe(parent);
       el.__quickRO = ro;
     }
+    // 元素移除后不一定再有 resize / RO 回调：登记清理钩子，
+    // 由 start() 的 MutationObserver 在移除时主动解绑，防监听泄漏。
+    el.__quickCleanup = cleanup;
   }
 
   function notice(text, bad) {
@@ -636,12 +640,24 @@
     const list = rootNode.querySelectorAll ? rootNode.querySelectorAll('textarea') : [];
     for (let i = 0; i < list.length; i += 1) if (eligible(list[i])) attachPlain(list[i]);
   }
+  // 移除节点（或其子树内的 textarea）带清理钩子且确已脱离文档时解绑。
+  function cleanupRemoved(node) {
+    if (!node || node.nodeType !== 1) return;
+    if (node.__quickCleanup && !node.isConnected) node.__quickCleanup();
+    const list = node.querySelectorAll ? node.querySelectorAll('textarea') : [];
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].__quickCleanup && !list[i].isConnected) list[i].__quickCleanup();
+    }
+  }
   function start() {
     scan(document.body);
     const mo = new MutationObserver(function (records) {
       for (let i = 0; i < records.length; i += 1) {
         const added = records[i].addedNodes;
         for (let j = 0; j < added.length; j += 1) scan(added[j]);
+        // 移除的输入框：主动解绑 resize / RO，不依赖下一次 resize 回调。
+        const removed = records[i].removedNodes;
+        for (let j = 0; j < removed.length; j += 1) cleanupRemoved(removed[j]);
       }
     });
     mo.observe(document.body, { childList: true, subtree: true });

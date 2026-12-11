@@ -22,6 +22,7 @@
   var uiWs = null;             // 页面 → 枢纽（PC/浏览器）
   var state = null;            // 枢纽广播的最新状态
   var reconnectTimer = null;
+  var hubLiveProbe = null;     // 实时流需求探测（open() 注册）：仅观看/收听时启用静默看门狗
   var PEERS_KEY = 'life.cast.peers';
   var REMOTE_BTNS_KEY = 'life.cast.remoteButtons';
   var REMOTE_SENS_KEY = 'life.cast.remoteSens';
@@ -340,11 +341,23 @@
     try { ws = new WebSocket(hubUrl()); } catch (err) { onStatus('无法连接本地服务'); return null; }
     ws.binaryType = 'arraybuffer';
     uiWs = ws;
+    // 静默看门狗：枢纽 ping 是协议层（浏览器自动回 pong，onmessage 收不到），
+    // 且枢纽只在状态变化时广播，空闲连接没有周期应用消息——常开检测会误杀空闲连接。
+    // 因此仅在需要实时流（观看/收听）时启用：45s 无任何消息视为半开，主动 close 走既有重连；
+    // 静止画面静默最多触发一次轻量重连，重连后 hello-ack 补订阅恢复画面。
+    var lastMsgAt = Date.now();
+    var watchdog = setInterval(function () {
+      if (uiWs !== ws) { clearInterval(watchdog); return; }
+      if (hubLiveProbe && hubLiveProbe() && Date.now() - lastMsgAt > 45000) {
+        try { ws.close(); } catch (err) { /* ignore */ }
+      }
+    }, 5000);
     ws.onopen = function () {
       ws.send(JSON.stringify({ t: 'hello', role: 'ui', name: '电脑页面' }));
       onStatus('已连接本地服务');
     };
     ws.onmessage = function (event) {
+      lastMsgAt = Date.now();
       if (typeof event.data === 'string') {
         var msg;
         try { msg = JSON.parse(event.data); } catch (err) { return; }
@@ -357,6 +370,7 @@
       }
     };
     ws.onclose = function () {
+      clearInterval(watchdog);
       if (uiWs !== ws) return;
       uiWs = null;
       onStatus('与本地服务断开，2 秒后重连…');
@@ -501,9 +515,16 @@
           ctx.drawImage(bmp, 0, 0);
           bmp.close();
           next();
-        }, next);
+        }, function () {
+          // createImageBitmap 解码失败（坏帧/旧引擎实现缺陷）：回退 Image 解码，不直接丢帧。
+          renderViaImage(blob);
+        });
         return;
       }
+      renderViaImage(blob);
+    }
+
+    function renderViaImage(blob) {
       var url = URL.createObjectURL(blob);
       var img = new Image();
       img.onload = function () {
@@ -573,7 +594,9 @@
     var metaEl = pane.querySelector('.cast-clip-meta');
     var input = pane.querySelector('.cast-clip-input');
 
+    var lastClipText = null;   // 最近一条收发文本：枢纽对相同文本去重，本地如实提示
     function showClip(msg) {
+      lastClipText = msg.text || '';
       textEl.textContent = msg.text || '（空）';
       metaEl.textContent = (msg.origin === 'pc' ? '来自电脑' : '来自手机') +
         (msg.ts ? ' · ' + fmtTime(msg.ts) : '');
@@ -594,6 +617,8 @@
     pane.querySelector('.cast-clip-send').addEventListener('click', function () {
       var text = input.value;
       if (!text) { ctx.setStatus('请输入要发送的文字'); return; }
+      // 枢纽按最近一条去重：相同文本不会再转发，不能虚报「已发送」。
+      if (text === lastClipText) { ctx.setStatus('与上一条相同，未重复发送'); return; }
       if (!isPc && !ctx.ensurePhone()) return;
       (isPc ? ctx.sendHub : ctx.phoneSend)({ t: 'clip-set', text: text });
       showClip({ text: text, ts: Date.now(), origin: isPc ? 'pc' : 'phone' });
@@ -654,14 +679,24 @@
     async function drain() {
       if (sending) return;
       sending = true;
-      while (queue.length) {
-        var job = queue.shift();
-        jobs[job.id] = job;
-        if (isPc) await sendFileChunks(uiSock(), job, 'phone', null);
-        else await sendFileChunks(phoneSock(), job, 'pc', waitAccept);
-        // jobs 保留到对方确认（file-end/file-done）；settled 防重复收尾。
+      // try/finally：读取/发送异常不能让 sending 永久卡 true，否则后续文件静默不发。
+      try {
+        while (queue.length) {
+          var job = queue.shift();
+          jobs[job.id] = job;
+          try {
+            if (isPc) await sendFileChunks(uiSock(), job, 'phone', null);
+            else await sendFileChunks(phoneSock(), job, 'pc', waitAccept);
+          } catch (err) {
+            // 文件被移动/占用等导致分片读取失败：标记该条失败，继续队列。
+            job.fail('发送出错：' + ((err && err.message) || err));
+            delete jobs[job.id];
+          }
+          // jobs 保留到对方确认（file-end/file-done）；settled 防重复收尾。
+        }
+      } finally {
+        sending = false;
       }
-      sending = false;
     }
 
     function enqueue(fileList) {
@@ -907,6 +942,9 @@
           showBlob(tr);
         }
         delete transfers[msg.id];
+        // 双向回执：页面拼装完成/失败后也向枢纽回发 file-end 撤销传输表项，
+        // 此前只有安卓 CastTransfer 回执，网页收图不回执会让枢纽传输表滞留。
+        ctx.sendHub({ t: 'file-end', id: msg.id, ok: msg.ok !== false });
       }
     });
     ctx.hubBin(function (bytes) {
@@ -1297,6 +1335,12 @@
             '电脑系统声音采集：' + (msg.audioPc ? '运行中（有手机在听）' : '未运行');
         }
       });
+      // 页面 WS 重连后枢纽侧 audio-watch 订阅已丢失：hello-ack 时按开关/分享状态重发（同安卓 joined 模式）。
+      ctx.hubMsg(function (msg) {
+        if (msg.t !== 'hello-ack') return;
+        if (shareStream) ctx.sendHub({ t: 'audio-watch', on: 'pc-sound' });
+        else if (micBox.checked) ctx.sendHub({ t: 'audio-watch', on: 'phone-mic' });
+      });
       ctx.onCleanup(function () {
         // 关面板前显式退订，避免枢纽侧残留订阅/采集线程。
         if (micBox.checked || shareStream) ctx.sendHub({ t: 'audio-watch', on: null });
@@ -1515,6 +1559,7 @@
     var pad = pane.querySelector('.cast-pad');
     var padActive = false, padLast = null, accX = 0, accY = 0;
     var padTimer = null, downAt = 0, moved = 0;
+    var padId = null;            // 只跟踪第一指：多余手指忽略，防单槽位移双指混算
     function flushPad() {
       if (!padActive || (!accX && !accY)) return;
       var dx = Math.round(accX * sens), dy = Math.round(accY * sens);
@@ -1522,8 +1567,10 @@
       if (dx || dy) sendInput({ kind: 'move-rel', dx: dx, dy: dy });
     }
     pad.addEventListener('pointerdown', function (event) {
+      if (padActive) return;   // 已有手指在板上：忽略第二指
       event.preventDefault();
       pad.setPointerCapture(event.pointerId);
+      padId = event.pointerId;
       padActive = true;
       padLast = { x: event.clientX, y: event.clientY };
       downAt = Date.now(); moved = 0;
@@ -1531,17 +1578,18 @@
       padTimer = setInterval(flushPad, 30);
     });
     pad.addEventListener('pointermove', function (event) {
-      if (!padActive || !padLast) return;
+      if (!padActive || !padLast || event.pointerId !== padId) return;
       var dx = event.clientX - padLast.x, dy = event.clientY - padLast.y;
       padLast = { x: event.clientX, y: event.clientY };
       accX += dx; accY += dy;
       moved += Math.abs(dx) + Math.abs(dy);
     });
-    function padEnd() {
-      if (!padActive) return;
+    function padEnd(event) {
+      if (!padActive || (event && event.pointerId !== padId)) return;
       flushPad();
       padActive = false;
       padLast = null;
+      padId = null;
       clearInterval(padTimer);
       padTimer = null;
       // 轻点 = 单击（拖动锁定时不触发，避免拖拽中误点）。
@@ -1824,6 +1872,7 @@
     var flipBtn = pane.querySelector('.cast-cam-flip');
     var stream = null, timer = null, facing = 'environment', starting = false;
     var streaming = false;
+    var sentStart = false;       // 已发 cast-start：joined 重连时复位以重发（枢纽 streaming 随断连清零）
     var gen = 0;                 // 启停代数：停止后丢弃旧会话仍在途的编码回调
 
     function stopCamera() {
@@ -1875,7 +1924,7 @@
       startBtn.hidden = true;
       stopBtn.hidden = false;
       stateEl.textContent = '正在投出摄像头画面：电脑在「设备」列表点「观看」。';
-      var sentStart = false;
+      sentStart = false;
       var encoding = false;
       var myGen = gen;
       // 串行管线 + 丢帧背压：上一帧还没编码完、或发送缓冲积压超过 128KB 时跳过本拍。
@@ -1922,6 +1971,10 @@
       } else {
         stateEl.textContent = '已选择' + (facing === 'environment' ? '后置' : '前置') + '摄像头，点「开始」投出。';
       }
+    });
+    // 直连 WS 重连后枢纽 streaming 已清零但本地仍在编码：joined 时复位 sentStart，下一帧重发 cast-start。
+    ctx.phoneMsg(function (msg) {
+      if (msg.t === 'joined' && stream && streaming) sentStart = false;
     });
     ctx.onActivate(function () { ctx.ensurePhone(); });
     ctx.onCleanup(stopCamera);
@@ -2039,6 +2092,7 @@
     var viewer = null;
     var watching = null;        // 'phone' | null（电脑推送状态由 state.pcPush 承载）
     var watchPhoneId = '';
+    var viewerFinishDrag = null; // 观看画布手势收尾钩子：stopWatch/关面板时补发 drag-end
     var platform = 'browser';
     var activeTab = 'screen';
     var paneMap = { screen: screenPane };
@@ -2048,6 +2102,21 @@
     session = { overlay: overlay };
 
     function setStatus(text) { statusEl.textContent = text; }
+    // 页面 WS 重连后枢纽按新连接的 watching 路由帧（watching=None → 画面静默冻结）：
+    // hello-ack 时若仍在观看则补发 watch 订阅（同安卓直连 joined 重订阅模式）。
+    hubMsgHandlers.push(function (msg) {
+      if (msg.t === 'hello-ack' && watching === 'phone') {
+        sendHub({ t: 'watch', target: 'phone', id: watchPhoneId });
+      }
+    });
+    // 看门狗启用条件：观看/收听时才有持续帧流，静默才异常；空闲连接不检测，避免误杀。
+    hubLiveProbe = function () {
+      if (watching === 'phone') return true;
+      var audioPane = paneMap.audio;
+      if (!audioPane) return false;
+      var mic = audioPane.querySelector('.cast-mic-watch');
+      return !!(mic && mic.checked);
+    };
 
     /* RPC：phone-call → phone-result（按 req 路由），带超时与连接守卫。 */
     var rpcSeq = 0;
@@ -2198,12 +2267,12 @@
       devicesEl.querySelectorAll('.cast-device-watch').forEach(function (btn) {
         btn.addEventListener('click', function () { startWatchPhone(btn.dataset.id); });
       });
-      // 观看中的手机掉线：退回空态。
+      // 观看中的手机掉线/停止投屏：真正退回空态（清画布与工具条），不留冻结画面。
       if (watching === 'phone' && watchPhoneId) {
+        var still = phones.some(function (c) { return c.id === watchPhoneId; });
         var alive = phones.some(function (c) { return c.id === watchPhoneId && c.streaming; });
-        if (!alive && phones.some(function (c) { return c.id === watchPhoneId; })) {
-          setStatus('手机已停止投屏');
-        }
+        if (!still) { stopWatch(); setStatus('手机已断开，已停止观看'); }
+        else if (!alive) { stopWatch(); setStatus('手机已停止投屏'); }
       }
       if (msg.code) codeEl.textContent = msg.code;
       if (msg.lan && msg.lan.length) {
@@ -2231,6 +2300,8 @@
 
     function stopWatch() {
       setFull(false);
+      // 拖动中停止观看：先补发 drag-end，避免手机端指针悬挂按住。
+      if (viewerFinishDrag) viewerFinishDrag();
       watching = null;
       watchPhoneId = '';
       viewer = null;
@@ -2248,6 +2319,7 @@
     function wireViewerControl() {
       var canvas = viewer.canvas;
       var downPos = null, lastSent = null, lastSendAt = 0, moveTimer = null;
+      var downId = null;           // 只跟踪第一指：多余手指忽略，防单槽手势双指产生多余 drag-start
 
       function sendInput(payload) {
         if (!controlInput.checked || watching !== 'phone') return;
@@ -2259,14 +2331,16 @@
 
       canvas.addEventListener('pointerdown', function (event) {
         if (watching !== 'phone' || event.button > 0) return;
+        if (downPos) return;   // 已有一指按住：忽略多余手指
         canvas.setPointerCapture(event.pointerId);
+        downId = event.pointerId;
         var pos = viewer.norm(event.clientX, event.clientY);
         if (!pos) return;
         downPos = pos; lastSent = pos; lastSendAt = Date.now();
         sendInput({ kind: 'drag-start', x: pos.x, y: pos.y });
       });
       canvas.addEventListener('pointermove', function (event) {
-        if (watching !== 'phone' || !downPos) return;
+        if (watching !== 'phone' || !downPos || event.pointerId !== downId) return;
         var pos = viewer.norm(event.clientX, event.clientY);
         if (!pos) return;
         lastSent = pos;
@@ -2287,13 +2361,16 @@
       });
       function finish(event) {
         if (moveTimer) { clearTimeout(moveTimer); moveTimer = null; }
-        if (!downPos) return;
+        if (!downPos || (event && event.pointerId !== downId)) return;
         var pos = (event && viewer.norm(event.clientX, event.clientY)) || lastSent;
         if (watching === 'phone' && pos) {
           sendInput({ kind: 'drag-end', x: pos.x, y: pos.y });
         }
-        downPos = null; lastSent = null;
+        downPos = null; lastSent = null; downId = null;
       }
+      // stopWatch/关面板时若指针仍按住：补发 drag-end 再清空，避免手机端悬挂按住。
+      viewerFinishDrag = function () { if (downPos) finish(null); };
+      cleanups.push(viewerFinishDrag);
       canvas.addEventListener('pointerup', finish);
       canvas.addEventListener('pointercancel', finish);
       // 滚轮 → 手机滚动：首个 notch 立即发，其余在 140ms 窗口内合并增量一次滚完。
@@ -2499,6 +2576,7 @@
       // 先跑各页签清理（停采集/播放/定时器），再关连接。
       cleanups.forEach(function (fn) { try { fn(); } catch (err) { /* ignore */ } });
       cleanups = [];
+      hubLiveProbe = null;
       hubMsgHandlers = [];
       hubBinHandlers = [];
       phoneMsgHandlers = [];

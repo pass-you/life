@@ -32,6 +32,7 @@ import zipfile
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import urllib.parse
 
 APP_NAME = "人生日历"
 APP_ID = "LifeCalendar"
@@ -93,6 +94,31 @@ def save_config(cfg: dict) -> None:
         CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass
+
+
+# ---------------- 本机页面源校验（对齐 serve.py 的 LOCAL_ORIGIN） ----------------
+
+LOCAL_ORIGIN = None  # 惰性编译，见 _local_origin_re()
+LOCAL_PAGE_ORIGIN = ""  # 内嵌静态服务的页面源 http://127.0.0.1:<port>，start_server 绑定后写入
+
+
+def _local_origin_re():
+    global LOCAL_ORIGIN
+    if LOCAL_ORIGIN is None:
+        import re
+        # 不认 Origin:null：沙盒 iframe 会冒充本机身份；无 Origin 的本机脚本仍放行。
+        LOCAL_ORIGIN = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$", re.I)
+    return LOCAL_ORIGIN
+
+
+def _local_page_ok(origin: str) -> bool:
+    """Origin 是否为本机页面：无 Origin（本机脚本）或回环页面源；null / 外部源一律拒绝。"""
+    origin = (origin or "").strip()
+    if not origin:
+        return True
+    if LOCAL_PAGE_ORIGIN and origin == LOCAL_PAGE_ORIGIN:
+        return True
+    return bool(_local_origin_re().match(origin))
 
 
 # ---------------- 局域网音乐互取（只读音频，配对码鉴权） ----------------
@@ -188,7 +214,12 @@ class MusicLanHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         if cors:
-            self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") or "*")
+            # ACAO 不再反射任意 Origin：只放行本机页面源；对端凭配对码取数据，读响应不需要 ACAO。
+            origin = (self.headers.get("Origin") or "").strip()
+            if _local_page_ok(origin):
+                self.send_header("Access-Control-Allow-Origin", origin or "*")
+                if origin:
+                    self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length")
         self.end_headers()
         self.wfile.write(body)
@@ -196,17 +227,27 @@ class MusicLanHandler(BaseHTTPRequestHandler):
     def _auth(self) -> bool:
         import secrets as _secrets
         remote = self.client_address[0] if self.client_address else ""
-        if remote in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
-            return True
         key = (self.headers.get("X-Music-Key") or "").strip()
         if key and _secrets.compare_digest(key, music_pair_key()):
             return True
+        # 回环不再无条件直通：本机恶意网页也来自 127.0.0.1，须确认 Origin 是本服务自己的页面源。
+        if remote in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            origin = (self.headers.get("Origin") or "").strip()
+            if not origin or origin == LOCAL_PAGE_ORIGIN:
+                return True
+            self._json(403, {"error": "只允许本机页面访问音乐库"}, cors=True)
+            return False
         self._json(403, {"error": "配对码不正确或缺失"}, cors=True)
         return False
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") or "*")
+        # 预检同样不反射任意 Origin：非本机页面源不给 ACAO，跨站带 X-Music-Key 的预检直接失败。
+        origin = (self.headers.get("Origin") or "").strip()
+        if _local_page_ok(origin):
+            self.send_header("Access-Control-Allow-Origin", origin or "*")
+            if origin:
+                self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "X-Music-Key, Range")
         self.send_header("Access-Control-Max-Age", "600")
@@ -291,7 +332,12 @@ class MusicLanHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "private, max-age=31536000, immutable")
-        self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") or "*")
+        # 音频响应的 ACAO 与 _json 同一判定：不反射外部 Origin。
+        origin = (self.headers.get("Origin") or "").strip()
+        if _local_page_ok(origin):
+            self.send_header("Access-Control-Allow-Origin", origin or "*")
+            if origin:
+                self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length")
         if status == 206:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
@@ -325,8 +371,6 @@ def start_lan_music_server():
 
 # ---------------- 内嵌静态服务（沿 serve.py 的实现） ----------------
 
-LOCAL_ORIGIN = "null"
-
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "LifeCalendarDesktop/" + VERSION
@@ -334,7 +378,8 @@ class Handler(BaseHTTPRequestHandler):
     base_dir: Path = RESOURCE_DIR
 
     def log_message(self, fmt, *args) -> None:  # noqa: N802
-        if args and isinstance(args[0], str) and args[0].startswith(("4", "5")):
+        # log_request 的参数是 (path, status, size)：状态码在 args[1]，判 args[0] 永远记不到错误。
+        if len(args) > 1 and isinstance(args[1], str) and args[1].startswith(("4", "5")):
             sys.stderr.write("%s - %s\n" % (self.log_date_time_string(), fmt % args))
 
     def do_GET(self) -> None:  # noqa: N802
@@ -344,12 +389,17 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/cast/"):
             self.handle_cast(path)
             return
-        target = (self.base_dir / path.lstrip("/")).resolve()
+        # 浏览器对中文路径（如「人生日历.assets/…」）做百分号编码，先解码再落盘定位。
+        target = (self.base_dir / urllib.parse.unquote(path.lstrip("/"))).resolve()
         try:
             inside = os.path.commonpath([str(self.base_dir), str(target)]) == str(self.base_dir)
         except ValueError:
             inside = False
         if not inside:
+            self.send_json(404, {"error": "not found"})
+            return
+        # 点文件（.run/ 配对码、.git/ 等）绝不外发：源码运行时可被 GET 窃取配对码。
+        if any(part.startswith(".") for part in target.relative_to(self.base_dir).parts):
             self.send_json(404, {"error": "not found"})
             return
         if not target.is_file():
@@ -401,18 +451,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_cast(self, path: str) -> None:
         hub = cast_hub_instance()
+        remote = self.client_address[0] if self.client_address else ""
+        loopback = cast_hub.is_loopback(remote)
+        origin = (self.headers.get("Origin") or "").strip()
         if path == "/api/cast/hub":
             if cast_hub.is_upgrade(self.headers):
-                # 桌面壳页面源是 http://127.0.0.1:<port>，回环即本机页面。
+                # 回环 + Origin 校验（同 serve.py）：本机恶意网页不能冒充本机 UI 拿剪贴板/控制权限。
+                loopback_ui = loopback and _local_page_ok(origin)
                 hub.serve_ws(self.rfile, self.wfile, self.connection,
-                             self.headers, self.client_address, True)
+                             self.headers, self.client_address, loopback_ui)
                 self.close_connection = True
                 return
             self.send_json(400, {"error": "需要 WebSocket 升级"})
             return
         if path == "/api/cast/info":
+            if loopback and not _local_page_ok(origin):
+                self.send_json(403, {"error": "只允许本机页面读取投屏信息"})
+                return
             self.send_json(200, hub.info_payload(
-                True, LAN_MUSIC_PORT, lan_addresses(LAN_MUSIC_PORT)))
+                loopback, LAN_MUSIC_PORT, lan_addresses(LAN_MUSIC_PORT)))
             return
         self.send_json(404, {"error": "not found"})
 
@@ -429,6 +486,7 @@ class LocalServer(ThreadingHTTPServer):
 
 def start_server(preferred_port: int = 0) -> tuple[ThreadingHTTPServer, str]:
     """优先占用固定端口；被占用时退回随机端口，保证总能启动。"""
+    global LOCAL_PAGE_ORIGIN
     ports = [preferred_port] if preferred_port else []
     ports.append(0)
     server = None
@@ -441,9 +499,11 @@ def start_server(preferred_port: int = 0) -> tuple[ThreadingHTTPServer, str]:
             last_error = exc
     if server is None:
         raise last_error or OSError("无法绑定本地端口")
+    # 记下本服务自己的页面源：LAN 音乐接口 / 投屏接口据此区分本机 UI 与恶意网页。
+    LOCAL_PAGE_ORIGIN = "http://127.0.0.1:%d" % server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    return server, "http://127.0.0.1:%d/" % server.server_address[1]
+    return server, LOCAL_PAGE_ORIGIN + "/"
 
 
 # ---------------- 原生桥 ----------------
@@ -513,11 +573,12 @@ class Bridge:
             return result(canceled=True)
         path = paths if isinstance(paths, str) else paths[0]
         try:
+            # 读前 stat 预检大小：超大文件不整读进内存再报错。
+            if Path(path).stat().st_size > 20 * 1024 * 1024:
+                return result(False, error="文件超过 20 MB")
             data = Path(path).read_bytes()
         except OSError as exc:
             return result(False, error="读取失败：" + str(exc))
-        if len(data) > 20 * 1024 * 1024:
-            return result(False, error="文件超过 20 MB")
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
@@ -535,7 +596,8 @@ class Bridge:
         text = args.get("text")
         if not isinstance(text, str):
             return result(False, error="写入内容为空")
-        tmp = self.saved_path + ".tmp"
+        # tmp 名加毫秒后缀（同 serve.py）：固定 .tmp 名并发写会互相踩踏。
+        tmp = self.saved_path + ".tmp-%d" % int(time.time() * 1000)
         try:
             with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
@@ -581,11 +643,12 @@ class Bridge:
         if not target.is_file():
             return result(False, error="找不到图片文件")
         try:
+            # 读前 stat 预检大小：超大图片不整读进内存再报错。
+            if target.stat().st_size > 8 * 1024 * 1024:
+                return result(False, error="图片超过 8 MB")
             data = target.read_bytes()
         except OSError as exc:
             return result(False, error="读取失败：" + str(exc))
-        if len(data) > 8 * 1024 * 1024:
-            return result(False, error="图片超过 8 MB")
         import base64
         return result(dataUrl="data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii")))
 
@@ -624,7 +687,8 @@ class Bridge:
                 return result()
         except OSError as exc:
             return result(False, error="写入失败：" + str(exc))
-        tmp = str(target) + ".tmp"
+        # tmp 名加毫秒后缀：固定 .tmp 名并发写会互相踩踏。
+        tmp = str(target) + ".tmp-%d" % int(time.time() * 1000)
         try:
             with open(tmp, "wb") as fh:
                 fh.write(data)
@@ -697,7 +761,8 @@ class Bridge:
                 return result()
         except OSError as exc:
             return result(False, error="写入失败：" + str(exc))
-        tmp = str(target) + ".tmp"
+        # tmp 名加毫秒后缀：固定 .tmp 名并发写会互相踩踏。
+        tmp = str(target) + ".tmp-%d" % int(time.time() * 1000)
         try:
             with open(tmp, "wb") as fh:
                 fh.write(data)
@@ -721,6 +786,9 @@ class Bridge:
             return result(False, error="找不到音频文件")
         import base64
         try:
+            # 读前 stat 预检：base64 整读会撑爆内存，超过 64MB 如实拒绝。
+            if target.stat().st_size > 64 * 1024 * 1024:
+                return result(False, error="文件超过 64 MB，请用网页版播放或拆分文件")
             data = target.read_bytes()
         except OSError as exc:
             return result(False, error="读取失败：" + str(exc))
@@ -732,16 +800,24 @@ class Bridge:
         if not isinstance(dir_name, str) or not re.fullmatch(r"[^\\/]{1,80}\.(music|ebooks)", dir_name):
             return result(False, error="音乐目录名不合法")
         folder = self._music_base() / dir_name
-        files = []
+        # 按 name 去重合并（同 serve.py）：根平铺与分类子目录同名只记一条。
+        files = {}
         if folder.is_dir():
             for entry in sorted(folder.iterdir()):
                 if entry.is_file() and re.fullmatch(self.MEDIA_NAME_PATTERN, entry.name):
-                    files.append({"name": entry.name, "size": entry.stat().st_size, "sub": ""})
+                    try:
+                        files.setdefault(entry.name, {"size": entry.stat().st_size, "sub": ""})
+                    except OSError:
+                        continue  # 单个文件 stat 失败只跳过该条，不丢整目录
                 elif entry.is_dir() and entry.name in ("ebooks", "pictures", "files", "covers"):
                     for sub in sorted(entry.iterdir()):
                         if sub.is_file() and re.fullmatch(self.MEDIA_NAME_PATTERN, sub.name):
-                            files.append({"name": sub.name, "size": sub.stat().st_size, "sub": entry.name})
-        return result(files=files, path=str(folder))
+                            try:
+                                files.setdefault(sub.name, {"size": sub.stat().st_size, "sub": entry.name})
+                            except OSError:
+                                continue
+        return result(files=[{"name": name, "size": info["size"], "sub": info["sub"]}
+                             for name, info in sorted(files.items())], path=str(folder))
 
     def op_delete_music(self, args) -> str:
         import re
@@ -813,10 +889,11 @@ class Bridge:
         if not path or not Path(path).is_file():
             return result(none=True)
         try:
+            # 读前 stat 预检大小：超大文件不整读进内存再丢弃。
+            if Path(path).stat().st_size > 20 * 1024 * 1024:
+                return result(none=True)
             data = Path(path).read_bytes()
         except OSError:
-            return result(none=True)
-        if len(data) > 20 * 1024 * 1024:
             return result(none=True)
         self.saved_path = path
         self._sync_music_base()
@@ -1185,7 +1262,13 @@ foreach ($item in @(Get-ChildItem -LiteralPath $Inner -Force)) {
     try {
         if (Test-Path -LiteralPath $dest) {
             if ($item.Name -like '*.md' -or $item.Name -like '*.markdown') {
+                # 「归位前-x.md」已存在时加序号：绝不覆盖上一次归位保留的笔记。
                 $dest = Join-Path $Outer ('归位前-' + $item.Name)
+                $seq = 2
+                while (Test-Path -LiteralPath $dest) {
+                    $dest = Join-Path $Outer ('归位前' + $seq + '-' + $item.Name)
+                    $seq++
+                }
             } else {
                 Remove-Item -LiteralPath $dest -Recurse -Force
             }
@@ -1303,9 +1386,10 @@ New-Item -ItemType Directory -Force -Path $Target | Out-Null
 if ($Install -ne $Target) { Protect-UserFiles $Install $Target }
 
 # 原地镜像新版本：覆盖旧文件、补齐新文件、清掉新版本不再包含的旧文件。
-# *.md / *.markdown / *.crswap / *.tmp 除外；旧进程句柄偶发未释放，最多重试 4 轮。
+# *.md / *.markdown / *.crswap / *.tmp 除外；用户媒体库目录（*.assets / *.music / *.ebooks）
+# 用 /XD 免拷免删，/MIR 不会清掉安装目录里的附件与音频书籍；旧进程句柄偶发未释放，最多重试 4 轮。
 for ($i = 0; $i -lt 4; $i++) {
-    & robocopy.exe $NewDir $Target /MIR /XF *.md *.markdown *.crswap *.tmp /R:2 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+    & robocopy.exe $NewDir $Target /MIR /XF *.md *.markdown *.crswap *.tmp /XD *.assets *.music *.ebooks /R:2 /W:1 /NFL /NDL /NJH /NJS | Out-Null
     if ($LASTEXITCODE -lt 8) { break }
     Start-Sleep -Seconds 2
 }

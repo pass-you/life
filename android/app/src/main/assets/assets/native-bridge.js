@@ -40,13 +40,22 @@
     }
   }
 
+  /* 桥调用超时：回调丢失（壳异常/WebView 销毁）时 Promise 不能永久悬挂，
+   * 否则 syncToFile 卡死后续写盘全丢。文件选择/权限授权类要等用户操作，
+   * 给 5 分钟；普通读写类 30 秒。超时以 ok:false 兑现并清 pending。 */
+  var USER_WAIT_METHODS = {
+    pick_save_location: 1, open_file: 1, export_copy: 1, pick_assets_dir: 1,
+    cast_connect: 1, cast_request_perms: 1
+  };
+
   /* 安卓壳的回调入口：Kotlin 处理完成后 evaluateJavascript 调到这里。 */
   window.__lifeAsync = {
     resolve: function (callId, resultJson) {
       var entry = pending.get(callId);
       if (!entry) return;
       pending.delete(callId);
-      entry(parseResult(resultJson));
+      clearTimeout(entry.timer);
+      entry.resolve(parseResult(resultJson));
     }
   };
 
@@ -58,18 +67,25 @@
         return;
       }
       var callId = 'c' + (++seq);
-      pending.set(callId, resolve);
+      var timer = setTimeout(function () {
+        if (!pending.has(callId)) return;
+        pending.delete(callId);
+        resolve({ ok: false, error: '原生调用超时' });
+      }, USER_WAIT_METHODS[method] ? 5 * 60 * 1000 : 30 * 1000);
+      pending.set(callId, { resolve: resolve, timer: timer });
       var raw = null;
       try {
         raw = bridge.request(method, JSON.stringify(args || {}), callId);
       } catch (err) {
         pending.delete(callId);
+        clearTimeout(timer);
         resolve({ ok: false, error: String(err) });
         return;
       }
       var parsed = parseResult(raw);
       if (parsed.__async) return; /* 稍后由 __lifeAsync.resolve 兑现 */
       pending.delete(callId);
+      clearTimeout(timer);
       resolve(parsed);
     });
   }

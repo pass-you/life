@@ -41,7 +41,8 @@ import cast_hub
 BASE_DIR = Path(__file__).resolve().parent
 USER_AGENT = "LifeCalendar/3.0"
 
-LOCAL_ORIGIN = re.compile(r"^(?:null|https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?)$", re.I)
+# 不认 Origin:null（沙盒 iframe / file:// 页面会冒充本机身份调写删接口）；无 Origin 的本机脚本仍放行。
+LOCAL_ORIGIN = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$", re.I)
 
 IMAGE_MIME = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -67,8 +68,8 @@ MUSIC_MIME = {
     ".txt": "text/plain", ".md": "text/markdown",
 }
 MUSIC_NAME_RE = re.compile(
-    r"^[0-9a-f]{16}\.(?:mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp"
-    r"|epub|pdf|mobi|azw3|fb2|cbz|txt|md)$")
+    r"[0-9a-f]{16}\.(?:mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp"
+    r"|epub|pdf|mobi|azw3|fb2|cbz|txt|md)")
 MUSIC_DIR_RE = re.compile(r"^[^\\/]{1,80}\.music$|^[^\\/]{1,80}\.ebooks(?:/(?:ebooks|pictures|files|covers))?$")
 LAN_PORT_DEFAULT = 8766
 MUSIC_KEY_FILE = BASE_DIR / ".run" / "music-key"
@@ -97,15 +98,24 @@ def music_base_dirs() -> list[Path]:
     return bases
 
 
+_MUSIC_KEY_CACHE = ""  # music_key() 的内存缓存：配对码文件写不进去时也不换码
+
+
 def music_key() -> str:
     """局域网互取配对码：生成一次持久保存，三端凭它互相拉取音频。"""
+    global _MUSIC_KEY_CACHE
     try:
         value = MUSIC_KEY_FILE.read_text(encoding="utf-8").strip()
         if re.fullmatch(r"[0-9a-f]{16}", value):
+            _MUSIC_KEY_CACHE = value
             return value
     except OSError:
         pass
+    # 落盘失败也复用同一配对码（内存缓存），否则每次调用换新码，对端永远配不上。
+    if _MUSIC_KEY_CACHE:
+        return _MUSIC_KEY_CACHE
     value = secrets.token_hex(8)
+    _MUSIC_KEY_CACHE = value
     try:
         MUSIC_KEY_FILE.parent.mkdir(exist_ok=True)
         MUSIC_KEY_FILE.write_text(value, encoding="utf-8")
@@ -146,7 +156,8 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt: str, *args) -> None:  # 安静一点，只留错误
-        if args and isinstance(args[0], str) and args[0].startswith(("4", "5")):
+        # log_request 的参数是 (path, status, size)：状态码在 args[1]，判 args[0] 永远记不到错误。
+        if len(args) > 1 and isinstance(args[1], str) and args[1].startswith(("4", "5")):
             sys.stderr.write("%s - %s\n" % (self.log_date_time_string(), fmt % args))
 
     # ---------- 基础响应 ----------
@@ -205,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_image(head_only)
             return
         if path == "/api/asset":
-            self.send_json(405, {"error": "只支持 POST 写入附件"})
+            self.send_json(405, {"error": "只支持 POST 写入附件"}, head_only)
             return
         if path.startswith("/api/music/"):
             self.handle_music_get(path, head_only)
@@ -311,7 +322,7 @@ class Handler(BaseHTTPRequestHandler):
         name = (query.get("name") or [""])[0]
         if not MUSIC_DIR_RE.match(directory) or ".." in directory:
             return None, "音乐目录名不合法"
-        if name and not MUSIC_NAME_RE.match(name):
+        if name and not MUSIC_NAME_RE.fullmatch(name):
             return None, "音乐文件名不合法"
         base = music_base_dirs()[0]
         return base / directory / name if name else base / directory, ""
@@ -348,12 +359,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not folder.is_dir():
                     continue
                 for entry in folder.iterdir():
-                    if entry.is_file() and MUSIC_NAME_RE.match(entry.name):
+                    if entry.is_file() and MUSIC_NAME_RE.fullmatch(entry.name):
                         # sub 标记所在子目录；根平铺为 ''（前端据此触发迁移）。
                         files.setdefault(entry.name, {"size": entry.stat().st_size, "sub": ""})
                     elif entry.is_dir() and entry.name in ("ebooks", "pictures", "files", "covers"):
                         for sub in entry.iterdir():
-                            if sub.is_file() and MUSIC_NAME_RE.match(sub.name):
+                            if sub.is_file() and MUSIC_NAME_RE.fullmatch(sub.name):
                                 files.setdefault(sub.name, {"size": sub.stat().st_size, "sub": entry.name})
             files = [{"name": name, "size": info["size"], "sub": info["sub"]}
                      for name, info in sorted(files.items())]
@@ -522,7 +533,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         removed = 0
         for name in names:
-            if not isinstance(name, str) or not MUSIC_NAME_RE.match(name):
+            if not isinstance(name, str) or not MUSIC_NAME_RE.fullmatch(name):
                 continue
             removed_here = 0
             for base in music_base_dirs():
@@ -793,11 +804,12 @@ def main() -> int:
     # 局域网互取服务：独立端口只读音频，配对码鉴权；绑定失败不影响主站。
     lan_server = None
     if not args.no_lan and args.host in ("127.0.0.1", "localhost"):
-        LAN_PORT_DEFAULT = args.lan_port
         try:
             lan_server = LocalServer(("0.0.0.0", args.lan_port), LanHandler)
             lan_server.daemon_threads = True
             threading.Thread(target=lan_server.serve_forever, daemon=True).start()
+            # 绑定成功后才更新端口号：失败时 info 不会报一个没在监听的端口。
+            LAN_PORT_DEFAULT = args.lan_port
             print("局域网音乐互取已开启：端口 %d（配对码在音乐页「同步」面板）" % args.lan_port)
         except OSError as exc:
             sys.stderr.write("局域网音乐端口 %d 不可用（%s），互取功能暂不可用\n" % (args.lan_port, exc))
@@ -812,7 +824,8 @@ def main() -> int:
     finally:
         server.server_close()
         if lan_server is not None:
-            threading.Thread(target=lan_server.shutdown, daemon=True).start()
+            # 同步 shutdown 后再 close：异步线程 shutdown 与 close 并发会竞态。
+            lan_server.shutdown()
             lan_server.server_close()
     return 0
 

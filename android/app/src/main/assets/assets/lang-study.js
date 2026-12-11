@@ -186,7 +186,8 @@ window.LangStudy = (function () {
       reps += 1;
       if (reps === 1) iv = 1;
       else if (reps === 2) iv = 6;
-      else iv = Math.round(iv * ef);
+      // iv=0 且 reps≥2 的旧卡：round(0*ef) 恒 0 会永久卡死，下限 1 天。
+      else iv = Math.max(1, Math.round(iv * ef));
       ef += 0.1 - (5 - q) * (0.08 + (5 - q) * 0.02);
       if (ef < 1.3) ef = 1.3;
       if (ef > 3) ef = 3;
@@ -232,9 +233,18 @@ window.LangStudy = (function () {
     try {
       if (audioEl) { audioEl.pause(); }
       try { if (root.speechSynthesis) root.speechSynthesis.cancel(); } catch (err) { /* ignore */ }
-      audioEl = new Audio(audioUrl(text, lang, accent || prefs.accent));
-      audioEl.play().catch(function () { tts(text, lang); });
-      audioEl.onerror = function () { tts(text, lang); };
+      var a = new Audio(audioUrl(text, lang, accent || prefs.accent));
+      audioEl = a;
+      var fell = false;
+      // play().catch 与 onerror 两条失败通道可能双触发：只回退一次 TTS；
+      // 旧音频迟到的失败回调不得打断新音频（元素身份守卫）。
+      function fallback() {
+        if (fell || audioEl !== a) return;
+        fell = true;
+        tts(text, lang);
+      }
+      a.play().catch(fallback);
+      a.onerror = fallback;
     } catch (err) { tts(text, lang); }
   }
 
@@ -524,6 +534,7 @@ window.LangStudy = (function () {
   /* ---------------- 学习会话 ---------------- */
 
   function startBook(book) {
+    var ov = overlay; // 记录本次点击的面板身份：关掉重开后旧加载回调一律丢弃。
     var btn = overlay.querySelector('[data-book="' + book.id + '"] [data-start]');
     if (btn) { btn.disabled = true; btn.textContent = '加载词书…'; }
     Promise.all([
@@ -531,7 +542,7 @@ window.LangStudy = (function () {
       book.id === 'ielts' ? loadEnrich().catch(function () { return null; }) : Promise.resolve(null)
     ]).then(function (loaded) {
       var data = loaded[0];
-      if (!overlay) return;
+      if (overlay !== ov) return; // 面板已关闭或更换：旧结果不得在新面板启动旧会话。
       var items = bookItems(book, data);
       var prog = getData();
       if (!prog.cards[book.id]) prog.cards[book.id] = {};
@@ -577,6 +588,7 @@ window.LangStudy = (function () {
       else if (session.groups.length) startLearnGroup(0);
       else renderDone();
     }).catch(function (err) {
+      if (overlay !== ov) return; // 面板已关闭或更换：不 renderHome 杀掉新面板。
       notice(err.message, true);
       renderHome();
     });
@@ -661,6 +673,7 @@ window.LangStudy = (function () {
   function showQuiz(entry) {
     pauseCardVideos();
     clearRecallTimer();
+    swipe = null; // 换卡清掉旧拖动状态，防残留 swipe 作用到新卡。
     var book = session.book;
     var item = entry.item;
     session.phase = 'quiz';
@@ -730,6 +743,7 @@ window.LangStudy = (function () {
   function showRecall(entry) {
     pauseCardVideos();
     clearRecallTimer();
+    swipe = null; // 换卡清掉旧拖动状态，防残留 swipe 作用到新卡。
     var book = session.book;
     var item = entry.item;
     session.phase = 'recall';
@@ -829,7 +843,10 @@ window.LangStudy = (function () {
   function resolveReview(entry, grade) {
     var book = session.book;
     if (grade === 'know') {
-      var cards = getData().cards[book.id];
+      var prog = getData();
+      // 导入 / 云回灌可能整体替换 state.lang：书目槽缺失时补建，防写卡抛 TypeError。
+      if (!prog.cards[book.id]) prog.cards[book.id] = {};
+      var cards = prog.cards[book.id];
       // 一次答对 q=4 间隔拉长；模糊过 q=3 小幅拉长；答错过 → 重置后 q=3，明天重现。
       var next = entry.failed ? sm2(sm2(entry.rec, 1), 3) : entry.fuzzy ? sm2(entry.rec, 3) : sm2(entry.rec, 4);
       cards[itemId(book, entry.item)] = next;
@@ -887,7 +904,10 @@ window.LangStudy = (function () {
       entry.streak += 1;
       if (entry.streak >= NEED_STREAK) {
         entry.done = true;
-        var cards = getData().cards[book.id];
+        var prog = getData();
+        // 同 resolveReview：state.lang 被替换后书目槽缺失时补建，防丢进度。
+        if (!prog.cards[book.id]) prog.cards[book.id] = {};
+        var cards = prog.cards[book.id];
         cards[itemId(book, entry.item)] = { ef: 2.5, reps: 1, iv: 1, due: root.LangRecord.dayKey(Date.now() + 86400000) };
         bumpDay(book, 'n');
         session.newDone += 1;
@@ -997,51 +1017,52 @@ window.LangStudy = (function () {
     var viewport = body().querySelector('[data-swipe]');
     var track = body().querySelector('[data-swipe-track]');
     swipe = { idx: 0, count: count, track: track, viewport: viewport, startX: 0, startY: 0, dx: 0, dragging: false, decided: false };
+    var sw = swipe; // 监听器持有所属对象：换卡替换全局 swipe 后旧监听立即失效。
     body().querySelectorAll('[data-tab]').forEach(function (btn) {
       btn.addEventListener('click', function () { setPane(Number(btn.dataset.tab), true); });
     });
     if (count <= 1) return;
     // 水平拖动跟手，松手过阈值翻页；touch-action: pan-y 把纵向滚动留给浏览器。
     viewport.addEventListener('pointerdown', function (ev) {
-      if (!swipe || ev.button > 0) return;
-      swipe.startX = ev.clientX;
-      swipe.startY = ev.clientY;
-      swipe.dx = 0;
-      swipe.dragging = true;
-      swipe.decided = false;
+      if (swipe !== sw || ev.button > 0 || sw.dragging) return; // 第二指不重置进行中的拖动。
+      sw.startX = ev.clientX;
+      sw.startY = ev.clientY;
+      sw.dx = 0;
+      sw.dragging = true;
+      sw.decided = false;
     });
     viewport.addEventListener('pointermove', function (ev) {
-      if (!swipe || !swipe.dragging) return;
-      var dx = ev.clientX - swipe.startX;
-      var dy = ev.clientY - swipe.startY;
-      if (!swipe.decided) {
+      if (swipe !== sw || !sw.dragging) return;
+      var dx = ev.clientX - sw.startX;
+      var dy = ev.clientY - sw.startY;
+      if (!sw.decided) {
         if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
-        if (Math.abs(dy) > Math.abs(dx)) { swipe.dragging = false; return; }
-        swipe.decided = true;
+        if (Math.abs(dy) > Math.abs(dx)) { sw.dragging = false; return; }
+        sw.decided = true;
         try { viewport.setPointerCapture(ev.pointerId); } catch (err) { /* ignore */ }
-        swipe.track.style.transition = 'none';
+        sw.track.style.transition = 'none';
       }
-      swipe.dx = dx;
+      sw.dx = dx;
       // 边界阻尼：第一页往右 / 最后一页往左拖时阻力减半。
-      var atEdge = (swipe.idx === 0 && dx > 0) || (swipe.idx === swipe.count - 1 && dx < 0);
+      var atEdge = (sw.idx === 0 && dx > 0) || (sw.idx === sw.count - 1 && dx < 0);
       var shift = atEdge ? dx / 2 : dx;
-      swipe.track.style.transform = 'translateX(calc(' + (-swipe.idx * 100) + '% + ' + shift + 'px))';
+      sw.track.style.transform = 'translateX(calc(' + (-sw.idx * 100) + '% + ' + shift + 'px))';
     });
     function release(ev) {
-      if (!swipe || !swipe.dragging) return;
-      swipe.dragging = false;
-      if (!swipe.decided) return;
+      if (swipe !== sw || !sw.dragging) return;
+      sw.dragging = false;
+      if (!sw.decided) return;
       var width = viewport.clientWidth || 300;
-      var target = swipe.idx;
-      if (swipe.dx < -Math.max(40, width * 0.18)) target += 1;
-      else if (swipe.dx > Math.max(40, width * 0.18)) target -= 1;
+      var target = sw.idx;
+      if (sw.dx < -Math.max(40, width * 0.18)) target += 1;
+      else if (sw.dx > Math.max(40, width * 0.18)) target -= 1;
       setPane(target, true);
     }
     viewport.addEventListener('pointerup', release);
     viewport.addEventListener('pointercancel', function () {
-      if (!swipe) return;
-      swipe.dragging = false;
-      if (swipe.decided) setPane(swipe.idx, true);
+      if (swipe !== sw) return;
+      sw.dragging = false;
+      if (sw.decided) setPane(sw.idx, true);
     });
   }
 
@@ -1070,6 +1091,7 @@ window.LangStudy = (function () {
     if (!session || session.phase !== 'detail' || !session.detail) return;
     var d = session.detail;
     session.detail = null;
+    swipe = null; // 换卡清掉旧拖动状态，防残留 swipe 作用到新卡。
     if (session.kind === 'review') {
       // 模糊 / 答错的复习词隔 2 个词重现，直到答对。
       requeue(d.entry, 2);
@@ -1287,9 +1309,17 @@ window.LangStudy = (function () {
       if (audioEl) { audioEl.pause(); }
       if (overlay) overlay.querySelectorAll('video').forEach(function (v) { try { v.pause(); } catch (err) { /* ignore */ } });
       try { if (root.speechSynthesis) root.speechSynthesis.cancel(); } catch (err) { /* ignore */ }
-      audioEl = new Audio(url);
-      audioEl.play().catch(function () { if (fallbackText) speak(fallbackText, 'en'); });
-      audioEl.onerror = function () { if (fallbackText) speak(fallbackText, 'en'); };
+      var a = new Audio(url);
+      audioEl = a;
+      var fell = false;
+      // 同 speak：两条失败通道只回退一次；旧音频迟到回调不得打断新音频。
+      function fallback() {
+        if (fell || audioEl !== a) return;
+        fell = true;
+        if (fallbackText) speak(fallbackText, 'en');
+      }
+      a.play().catch(fallback);
+      a.onerror = fallback;
     } catch (err) { if (fallbackText) speak(fallbackText, 'en'); }
   }
 
@@ -1470,10 +1500,11 @@ window.LangStudy = (function () {
       try { activeAudio.pause(); } catch (err) { /* ignore */ }
       activeAudio = null;
     }
-    if (activeAudioFin) { var fin = activeAudioFin; activeAudioFin = null; fin(false); }
+    // 打断 resolve null（区别于真失败 false）：暂停 / 切词后不得回退 TTS 出声。
+    if (activeAudioFin) { var fin = activeAudioFin; activeAudioFin = null; fin(null); }
   }
 
-  // 播一段音频，结束 / 失败 / 被打断都 resolve；随身听用。
+  // 播一段音频：结束 resolve(true) / 失败 resolve(false) / 被打断 resolve(null)；随身听用。
   function playUrl(url, rate) {
     return new Promise(function (resolve) {
       var a;
@@ -1518,19 +1549,26 @@ window.LangStudy = (function () {
   }
 
   function wordAudioSeg(word, lang) {
+    // 创建时捕获所属会话与代数：暂停 / 切词 / 关闭后旧段不得回退 TTS 叠音。
+    var owner = listen;
+    var gen = listen ? listen.gen : -1;
     return function (rate) {
       return playUrl(audioUrl(word, lang, prefs.accent), rate).then(function (ok) {
-        if (!ok) return ttsPlay(word, lang === 'ja' ? 'ja' : 'en', rate);
+        // null = 被打断（暂停 / 切词），仅真失败 false 才回退系统语音。
+        if (ok !== false) return;
+        if (!listen || listen !== owner || gen !== listen.gen || !listen.playing) return;
+        return ttsPlay(word, lang === 'ja' ? 'ja' : 'en', rate);
       });
     };
   }
 
   function openListen(book) {
+    var ov = overlay; // 记录本次打开的面板身份：关掉重开后旧加载回调一律丢弃。
     var btn = overlay.querySelector('[data-book="' + book.id + '"] [data-listen-open]');
     if (btn) { btn.disabled = true; }
     loadBook(book).then(function (data) {
+      if (overlay !== ov) return; // 面板已关闭或更换：旧回调不得在新面板启动旧随身听。
       if (btn) btn.disabled = false;
-      if (!overlay) return;
       var items = bookItems(book, data);
       var cards = getData().cards[book.id] || {};
       var learned = items.filter(function (item) { return !!cards[itemId(book, item)]; });
@@ -1550,6 +1588,7 @@ window.LangStudy = (function () {
       view = 'listen';
       renderListen();
     }).catch(function (err) {
+      if (overlay !== ov) return; // 面板已关闭或更换：不干扰新面板。
       if (btn) btn.disabled = false;
       notice(err.message, true);
     });

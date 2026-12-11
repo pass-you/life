@@ -343,7 +343,8 @@
       cover: /^[0-9a-f]{16}\.(jpg|png|webp)$/.test(cover) ? cover : '',
       // Apple 曲库匹配：itunes id + 在线封面 + 流派/地区（详情页与封面兜底用）。
       itunes: trackIdOf({ id: raw.itunes || raw.id }),
-      coverUrl: typeof raw.coverUrl === 'string' && /^https:\/\//.test(raw.coverUrl) ? raw.coverUrl : '',
+      // 收紧到无空白/引号/括号/尖角：coverUrl 会进 DOM 渲染，宽校验可被恶意 MD 注入属性。
+      coverUrl: typeof raw.coverUrl === 'string' && /^https:\/\/[^\s"'()<>]+$/.test(raw.coverUrl) ? raw.coverUrl : '',
       genres: normalizeTagList(raw.genres, 2),
       regions: normalizeTagList(raw.regions, 2)
     };

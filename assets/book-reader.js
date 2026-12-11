@@ -17,6 +17,7 @@
   const POS_PREFIX = 'life.book.pos.';
   const PREF_KEY = 'life.book.reader';
   let current = null; // 单例：同时只开一本书
+  let openSeq = 0; // open/close 序号：await 续体凭 token 判断自己是否已被新 open/close 作废
 
   function esc(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) {
@@ -85,7 +86,7 @@
   }
 
   function isOpen() { return !!current; }
-  function close() { if (current) current.close(); }
+  function close() { openSeq += 1; if (current) current.close(); }
 
   /* open(item, hooks)
    * hooks: { onProgress(pct), onCover(blob), onMissing(), onClose() }
@@ -93,8 +94,10 @@
   async function open(item, hooks) {
     if (!root || !root.BookLocal || !item || !item.hash) return null;
     close();
+    const token = openSeq; // close() 已递增；后续每个 await 之后校验，防止快速连点叠出两层阅读器
     hooks = hooks || {};
     const file = await BookLocal.bookFile(item);
+    if (token !== openSeq) return null;
     if (!file) {
       if (hooks.onMissing) hooks.onMissing();
       return null;
@@ -109,6 +112,7 @@
       book: null,
       closed: false,
       progressTimer: 0,
+      textTimer: 0,
       lastPct: -1
     };
 
@@ -273,6 +277,10 @@
     function closeReader() {
       if (state.closed) return;
       state.closed = true;
+      if (state.textTimer) {
+        clearTimeout(state.textTimer);
+        state.textTimer = 0;
+      }
       if (state.progressTimer) {
         clearTimeout(state.progressTimer);
         state.progressTimer = 0;
@@ -288,7 +296,7 @@
       catch (err) { /* 忽略 */ }
       document.body.classList.remove('book-reader-open');
       layer.remove();
-      current = null;
+      if (current === state) current = null;
       if (hooks.onClose) hooks.onClose();
     }
     state.close = closeReader;
@@ -357,7 +365,12 @@
       if (state.view) state.view.goToFraction(fraction);
       else if (isText) {
         const textEl = layer.querySelector('.book-reader-text');
-        textEl.scrollTop = fraction * (textEl.scrollHeight - textEl.clientHeight);
+        const max = textEl.scrollHeight - textEl.clientHeight;
+        // 短文本（不可滚动）不假装跳到 100%；拖动滑杆即真实阅读意图，直接落盘。
+        const fraction = max > 0 ? Number(slider.value) / 1000 : 0;
+        textEl.scrollTop = fraction * max;
+        savePos(item.hash, { fraction: fraction });
+        emitProgress(fraction * 100);
       }
     });
 
@@ -365,7 +378,7 @@
       if (isText) {
         const textEl = layer.querySelector('.book-reader-text');
         const raw = await file.text();
-        if (state.closed) return null;
+        if (state.closed || token !== openSeq) return null;
         if (item.ext === 'md' && root.marked && root.DOMPurify) {
           textEl.innerHTML = DOMPurify.sanitize(marked.parse(raw));
         } else {
@@ -378,28 +391,36 @@
         loading.remove();
         textEl.hidden = false;
         const pos = readPos(item.hash);
+        let restored = 0;
         if (pos && Number.isFinite(pos.fraction)) {
-          textEl.scrollTop = pos.fraction * (textEl.scrollHeight - textEl.clientHeight);
+          const max = textEl.scrollHeight - textEl.clientHeight;
+          if (max > 0) {
+            restored = Math.min(1, Math.max(0, pos.fraction));
+            textEl.scrollTop = restored * max;
+          }
         }
-        let textTimer = 0;
         textEl.addEventListener('scroll', function () {
-          if (textTimer) return;
-          textTimer = setTimeout(function () {
-            textTimer = 0;
+          if (state.textTimer) return;
+          state.textTimer = setTimeout(function () {
+            state.textTimer = 0;
+            // 关闭后定时器可能仍触发：detached 元素尺寸为 0，若不拦截会把进度覆写成 100%。
+            if (state.closed) return;
             const max = textEl.scrollHeight - textEl.clientHeight;
-            const fraction = max > 0 ? textEl.scrollTop / max : 1;
+            if (max <= 0) return; // 不可滚动的短文本没有位置可记，不落盘
+            const fraction = textEl.scrollTop / max;
             savePos(item.hash, { fraction: fraction });
             emitProgress(fraction * 100);
           }, 200);
         }, { passive: true });
-        emitProgress(0);
+        // 按恢复位置报进度，不能报 0：快速关闭时 closeReader 的兜底 flush 会把 MD 粗进度清零。
+        emitProgress(restored * 100);
         return state;
       }
 
       const { makeBook } = await BookLocal.loadFoliate();
-      if (state.closed) return null;
+      if (state.closed || token !== openSeq) return null;
       const book = await makeBook(file);
-      if (state.closed) {
+      if (state.closed || token !== openSeq) {
         try { if (typeof book.destroy === 'function') book.destroy(); } catch (err) { /* 忽略 */ }
         return null;
       }
@@ -417,7 +438,10 @@
         emitProgress((detail.fraction != null ? fraction : 0) * 100);
       });
       await view.open(book);
-      if (state.closed) return null;
+      if (state.closed || token !== openSeq) {
+        try { book.destroy(); } catch (err) { /* 忽略 */ }
+        return null;
+      }
       if (view.renderer) view.renderer.setAttribute('flow', state.flow);
       tuneLayout();
       restyle();
@@ -429,7 +453,7 @@
       const lastLocation = pos && (pos.cfi || Number.isFinite(pos.fraction))
         ? (pos.cfi || { fraction: pos.fraction }) : null;
       await view.init({ lastLocation: lastLocation, showTextStart: !lastLocation });
-      if (state.closed) return null;
+      if (state.closed || token !== openSeq) return null;
       loading.remove();
       // PDF 首开补封面：导入时不解析 PDF（避免提前加载 pdf.js），这里顺带生成。
       if (!item.cover && item.ext === 'pdf' && typeof book.getCover === 'function' && hooks.onCover) {

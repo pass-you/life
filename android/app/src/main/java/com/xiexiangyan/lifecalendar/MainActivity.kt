@@ -34,8 +34,9 @@ class MainActivity : AppCompatActivity() {
 
     private var savedUri: Uri? = null
     private var savedName: String = ""
-    private var pendingCallId: String? = null
-    private var pendingExportText: String? = null
+    // pending 按 callId 键控：并发 picker 调用不再互相覆盖 callId（单槽时被覆盖者永不兑现）。
+    private class Pending(val callId: String, val exportText: String? = null)
+    private val pendingCalls = LinkedHashMap<Int, Pending>()
 
     /** 根页面双击返回退出：第一次提示，2 秒内第二次才真正退出。 */
     private var lastBackAt = 0L
@@ -72,6 +73,8 @@ class MainActivity : AppCompatActivity() {
         const val PICK_PROJECTION = 1006
         const val REQ_CAST_PERMS = 1007
         const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
+        // fetch_url/read_music 全量入内存再 Base64：上限压到内存安全值，防大文件 OOM。
+        const val MAX_BRIDGE_BYTES = 48L * 1024 * 1024
         val ASSET_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(png|jpg|jpeg|gif|webp|bmp|svg|avif|ico)$")
         val MUSIC_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp|epub|pdf|mobi|azw3|fb2|cbz|txt|md)$")
         const val LAN_MUSIC_PORT = 8766
@@ -246,7 +249,8 @@ class MainActivity : AppCompatActivity() {
         CastOverlay.attach(this)
         CastBridge.sink = { event, data ->
             runOnUiThread {
-                webView.evaluateJavascript(
+                // Activity 已销毁时不再向 destroy 掉的 WebView 注入脚本（防崩溃）。
+                if (webViewAlive()) webView.evaluateJavascript(
                     "(window.__castEvent && window.__castEvent)(${JSONObject.quote(event)}, ${JSONObject.quote(data.toString())})",
                     null)
             }
@@ -506,7 +510,7 @@ class MainActivity : AppCompatActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         // 权限申请若被系统对话框打断后返回，onActivityResult 可能先于权限回调到达：
-        // 非选择器请求不能落进下面的取消分支误兑现 pendingCallId。
+        // 非选择器请求不能落进下面的取消分支误兑现 pendingCalls。
         if (requestCode == REQ_CAST_PERMS) return
         // 图片选择器与 SAF 桥调用不同通道：多选结果在 clipData，取消也要
         // 回调 onReceiveValue(null)，否则 WebView 后续不再弹选择器。
@@ -534,6 +538,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (requestCode == PICK_PROJECTION) {
+            val pending = pendingCalls.remove(requestCode)
             if (resultCode == Activity.RESULT_OK && data != null) {
                 val intent = Intent(this, CastService::class.java).apply {
                     putExtra(CastService.EXTRA_ADDRESS, pendingCastAddress)
@@ -544,17 +549,17 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
                 else startService(intent)
-                resolvePending("{\"ok\":true}")
+                resolvePending(pending, "{\"ok\":true}")
             } else {
-                resolvePending("{\"canceled\":true}")
+                resolvePending(pending, "{\"canceled\":true}")
             }
             return
         }
         val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
         if (uri == null) {
             // 取消系统文件选择器也要兑现桥调用，否则网页那头的 Promise 永远挂着。
-            pendingExportText = null
-            resolvePending("{\"canceled\":true}")
+            // pending 状态在对应分支按 requestCode 键控清理，这里只兑现取消结果。
+            resolvePending(pendingCalls.remove(requestCode), "{\"canceled\":true}")
             return
         }
         when (requestCode) {
@@ -562,18 +567,18 @@ class MainActivity : AppCompatActivity() {
                 savedUri = uri
                 savedName = queryName(uri)
                 persistUri(uri)
-                resolvePending("{\"ok\":true,\"name\":\"${savedName}\"}")
+                resolvePending(pendingCalls.remove(requestCode), "{\"ok\":true,\"name\":\"${savedName}\"}")
             }
             PICK_OPEN -> {
                 savedUri = uri
                 savedName = queryName(uri)
                 persistUri(uri)
                 val text = readSavedUri() ?: ""
-                resolvePending("{\"ok\":true,\"name\":\"${savedName}\",\"text\":${JSONObject.quote(text)}}")
+                resolvePending(pendingCalls.remove(requestCode), "{\"ok\":true,\"name\":\"${savedName}\",\"text\":${JSONObject.quote(text)}}")
             }
             PICK_EXPORT -> {
-                val text = pendingExportText ?: ""
-                pendingExportText = null
+                val pending = pendingCalls.remove(requestCode)
+                val text = pending?.exportText ?: ""
                 val resultJson = try {
                     contentResolver.openOutputStream(uri, "wt")?.use { out ->
                         out.write(text.toByteArray(Charsets.UTF_8))
@@ -583,33 +588,33 @@ class MainActivity : AppCompatActivity() {
                 } catch (e: Exception) {
                     "{\"ok\":false,\"error\":\"导出失败：${e.message}\"}"
                 }
-                resolvePending(resultJson)
+                resolvePending(pending, resultJson)
             }
             PICK_ASSETS_TREE -> {
+                val pending = pendingCalls.remove(requestCode)
                 try {
                     contentResolver.takePersistableUriPermission(
                         uri,
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     )
                 } catch (e: SecurityException) {
-                    resolvePending("{\"ok\":false,\"error\":\"无法持久化文件夹授权：${e.message}\"}")
+                    resolvePending(pending, "{\"ok\":false,\"error\":\"无法持久化文件夹授权：${e.message}\"}")
                     return
                 }
                 prefs().edit().putString("assetsTreeUri", uri.toString()).apply()
-                resolvePending("{\"ok\":true}")
+                resolvePending(pending, "{\"ok\":true}")
             }
         }
     }
 
-    private fun resolvePending(resultJson: String) {
-        val callId = pendingCallId ?: return
-        pendingCallId = null
-        runOnUiThread {
-            webView.evaluateJavascript(
-                "(window.__lifeAsync && window.__lifeAsync.resolve)(${JSONObject.quote(callId)}, ${JSONObject.quote(resultJson)})",
-                null)
-        }
+    private fun resolvePending(pending: Pending?, resultJson: String) {
+        val callId = pending?.callId ?: return
+        deliver(callId, resultJson)
     }
+
+    /** WebView 仍可用（Activity 未销毁/未 finish）才允许 evaluateJavascript，防销毁后回调崩溃。 */
+    private fun webViewAlive(): Boolean =
+        !isDestroyed && !isFinishing && this::webView.isInitialized
 
     // ---------------- 持久化 ----------------
 
@@ -741,6 +746,7 @@ class MainActivity : AppCompatActivity() {
         pendingCastCode = code
         val mgr = getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE)
             as android.media.projection.MediaProjectionManager
+        pendingCalls[PICK_PROJECTION] = Pending(callId)
         startActivityForResult(mgr.createScreenCaptureIntent(), PICK_PROJECTION)
         return "{\"__async\":true}"
     }
@@ -772,9 +778,9 @@ class MainActivity : AppCompatActivity() {
             }
             val accent = args.optInt("accent", 0xFFE26A8D.toInt())
             // 桥方法跑在 JavaBridge 后台线程，addView 等视图操作必须回主线程。
-            runOnUiThread { CastOverlay.show(address, code, accent) }
+            runOnUiThread { if (!isDestroyed && !isFinishing) CastOverlay.show(address, code, accent) }
         } else {
-            runOnUiThread { CastOverlay.hide() }
+            runOnUiThread { if (!isDestroyed && !isFinishing) CastOverlay.hide() }
         }
         return "{\"ok\":true}"
     }
@@ -865,27 +871,34 @@ class MainActivity : AppCompatActivity() {
 
     /** 后台执行文件 IO，完成后经 __lifeAsync.resolve 兑现网页侧 Promise。 */
     private fun background(callId: String, block: () -> String): String {
-        executor.execute {
-            val result = try {
-                block()
-            } catch (e: Exception) {
-                "{\"ok\":false,\"error\":\"操作失败：${e.message}\"}"
+        val submitted = try {
+            executor.execute {
+                val result = try {
+                    block()
+                } catch (e: Exception) {
+                    "{\"ok\":false,\"error\":\"操作失败：${e.message}\"}"
+                }
+                deliver(callId, result)
             }
-            deliver(callId, result)
+            true
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
+            // onDestroy 已 shutdownNow：如实拒绝，不让网页 Promise 挂着。
+            false
         }
+        if (!submitted) return "{\"ok\":false,\"error\":\"页面已关闭，操作未执行\"}"
         return "{\"__async\":true}"
     }
 
     private fun deliver(callId: String, resultJson: String) {
         runOnUiThread {
-            webView.evaluateJavascript(
+            if (webViewAlive()) webView.evaluateJavascript(
                 "(window.__lifeAsync && window.__lifeAsync.resolve)(${JSONObject.quote(callId)}, ${JSONObject.quote(resultJson)})",
                 null)
         }
     }
 
     private fun pickFile(code: Int, callId: String): String {
-        pendingCallId = callId
+        pendingCalls[code] = Pending(callId)
         val intent = if (code == PICK_OPEN) {
             Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -904,8 +917,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 导出副本：WebView 不支持 <a download>，改走 SAF 让用户选导出位置。 */
     private fun exportCopy(args: JSONObject, callId: String): String {
-        pendingCallId = callId
-        pendingExportText = args.optString("text")
+        pendingCalls[PICK_EXPORT] = Pending(callId, args.optString("text"))
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "text/markdown"
@@ -1010,7 +1022,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 单文件 SAF 授权写不了 .assets 文件夹，附件能力需要整个文件夹的持久化授权。 */
     private fun pickAssetsDir(callId: String): String {
-        pendingCallId = callId
+        pendingCalls[PICK_ASSETS_TREE] = Pending(callId)
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
             addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
@@ -1196,7 +1208,7 @@ class MainActivity : AppCompatActivity() {
             return "{\"ok\":false,\"error\":\"只支持 http/https 直链\"}"
         }
         val requested = args.optLong("maxBytes", 0)
-        val limit = if (requested in 1..(200L * 1024 * 1024)) requested else 200L * 1024 * 1024
+        val limit = if (requested in 1..MAX_BRIDGE_BYTES) requested else MAX_BRIDGE_BYTES
         return try {
             val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
             conn.instanceFollowRedirects = true
@@ -1221,7 +1233,7 @@ class MainActivity : AppCompatActivity() {
                 total += n
                 if (total > limit) {
                     input.close(); conn.disconnect()
-                    return "{\"ok\":false,\"error\":\"文件超过 200MB 上限，请手动下载后本地导入\"}"
+                    return "{\"ok\":false,\"error\":\"文件过大（>48MB），请用浏览器下载\"}"
                 }
                 buffer.write(chunk, 0, n)
             }
@@ -1335,8 +1347,27 @@ class MainActivity : AppCompatActivity() {
         val doc = findTreeChild(tree, folder, name)
             ?: return "{\"ok\":false,\"error\":\"找不到音频文件\"}"
         return try {
-            val bytes = contentResolver.openInputStream(doc)?.use { it.readBytes() }
-                ?: return "{\"ok\":false,\"error\":\"无法读取音频文件\"}"
+            // 无分块读通道：48MB 封顶防整文件入内存 OOM；更大文件由网页侧本机 HTTP 流式通道兜底。
+            val size = querySize(doc)
+            if (size > MAX_BRIDGE_BYTES) {
+                return "{\"ok\":false,\"error\":\"文件过大（>48MB），请用浏览器下载\"}"
+            }
+            val bytes = contentResolver.openInputStream(doc)?.use { input ->
+                val buf = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = input.read(chunk)
+                    if (n <= 0) break
+                    total += n
+                    // size 元数据可能失真：边读边兜底，超限立即停，不整读入内存。
+                    if (total > MAX_BRIDGE_BYTES) {
+                        return "{\"ok\":false,\"error\":\"文件过大（>48MB），请用浏览器下载\"}"
+                    }
+                    buf.write(chunk, 0, n)
+                }
+                buf.toByteArray()
+            } ?: return "{\"ok\":false,\"error\":\"无法读取音频文件\"}"
             val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
             "{\"ok\":true,\"dataUrl\":\"data:$mime;base64,$b64\"}"
         } catch (e: Exception) {
@@ -1504,51 +1535,57 @@ class MainActivity : AppCompatActivity() {
 
     /** 检查更新走网络，放到后台线程执行，避免阻塞 WebView 桥线程卡住页面。 */
     private fun checkUpdate(callId: String): String {
-        executor.execute {
-            val result = try {
-                val obj = JSONObject(httpGet(manifestUrl()))
-                val latest = obj.optString("version", "0")
-                val hasUpdate = compareVersion(latest, VERSION) > 0
-                val android = obj.optJSONObject("android") ?: JSONObject()
-                "{\"ok\":true,\"hasUpdate\":$hasUpdate,\"current\":\"$VERSION\"," +
-                    "\"latest\":\"$latest\",\"notes\":${JSONObject.quote(obj.optString("notes", ""))}," +
-                    "\"size\":${android.optInt("size", 0)}}"
-            } catch (e: Exception) {
-                "{\"ok\":false,\"error\":\"检查更新失败：${e.message}\"}"
+        val submitted = try {
+            executor.execute {
+                val result = try {
+                    val obj = JSONObject(httpGet(manifestUrl()))
+                    val latest = obj.optString("version", "0")
+                    val hasUpdate = compareVersion(latest, VERSION) > 0
+                    val android = obj.optJSONObject("android") ?: JSONObject()
+                    "{\"ok\":true,\"hasUpdate\":$hasUpdate,\"current\":\"$VERSION\"," +
+                        "\"latest\":\"$latest\",\"notes\":${JSONObject.quote(obj.optString("notes", ""))}," +
+                        "\"size\":${android.optInt("size", 0)}}"
+                } catch (e: Exception) {
+                    "{\"ok\":false,\"error\":\"检查更新失败：${e.message}\"}"
+                }
+                // 统一走 deliver：Activity 销毁后不再注入已 destroy 的 WebView。
+                deliver(callId, result)
             }
-            runOnUiThread {
-                webView.evaluateJavascript(
-                    "(window.__lifeAsync && window.__lifeAsync.resolve)(${JSONObject.quote(callId)}, ${JSONObject.quote(result)})",
-                    null)
-            }
+            true
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
+            false
         }
+        if (!submitted) return "{\"ok\":false,\"error\":\"页面已关闭，操作未执行\"}"
         return "{\"__async\":true}"
     }
 
     private fun applyUpdate(callId: String): String {
         updateInFlight = true
-        executor.execute {
-            val result = try {
-                val manifest = JSONObject(httpGet(manifestUrl()))
-                val android = manifest.optJSONObject("android")
-                    ?: throw RuntimeException("版本清单缺少 Android 安装包地址")
-                val url = android.optString("url")
-                val expected = android.optString("sha256", "")
-                val target = File(cacheDir, "LifeCalendar-new.apk")
-                downloadAndVerify(releaseUrl(url), target, expected)
-                installApk(target)
-                "{\"ok\":true,\"message\":\"已下载 ${manifest.optString("version")}，请在系统弹窗中确认安装\"}"
-            } catch (e: Exception) {
-                "{\"ok\":false,\"error\":\"更新失败：${e.message}\"}"
-            } finally {
-                updateInFlight = false
+        val submitted = try {
+            executor.execute {
+                val result = try {
+                    val manifest = JSONObject(httpGet(manifestUrl()))
+                    val android = manifest.optJSONObject("android")
+                        ?: throw RuntimeException("版本清单缺少 Android 安装包地址")
+                    val url = android.optString("url")
+                    val expected = android.optString("sha256", "")
+                    val target = File(cacheDir, "LifeCalendar-new.apk")
+                    downloadAndVerify(releaseUrl(url), target, expected)
+                    installApk(target)
+                    "{\"ok\":true,\"message\":\"已下载 ${manifest.optString("version")}，请在系统弹窗中确认安装\"}"
+                } catch (e: Exception) {
+                    "{\"ok\":false,\"error\":\"更新失败：${e.message}\"}"
+                } finally {
+                    updateInFlight = false
+                }
+                deliver(callId, result)
             }
-            runOnUiThread {
-                webView.evaluateJavascript(
-                    "(window.__lifeAsync && window.__lifeAsync.resolve)(${JSONObject.quote(callId)}, ${JSONObject.quote(result)})",
-                    null)
-            }
+            true
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
+            updateInFlight = false
+            false
         }
+        if (!submitted) return "{\"ok\":false,\"error\":\"页面已关闭，操作未执行\"}"
         return "{\"__async\":true}"
     }
 
@@ -1652,6 +1689,13 @@ class MainActivity : AppCompatActivity() {
         stopMusicLanServer()
         CastBridge.sink = null
         CastOverlay.detach(this)
+        // 停掉后台 IO 线程：Activity 销毁后回调不再执行，防线程泄漏与销毁后注入。
+        executor.shutdownNow()
+        // 未兑现的 picker 调用直接失败兑现（WebView 尚存活），不让网页 Promise 永久挂着。
+        for (p in pendingCalls.values.toList()) {
+            deliver(p.callId, "{\"ok\":false,\"error\":\"页面已关闭\"}")
+        }
+        pendingCalls.clear()
         super.onDestroy()
         if (this::webView.isInitialized) webView.destroy()
     }

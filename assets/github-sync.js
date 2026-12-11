@@ -513,7 +513,9 @@
     }
 
     // 超过 1 MB 时 contents 接口不回内容，改用 raw 媒体类型读。
-    var raw = await api(cfg, filePath(cfg) + branchQuery(cfg), { accept: 'application/vnd.github.raw' });
+    // raw:true 让 api 按文本读响应；漏传会把 raw Markdown 送进 response.json() 抛异常，
+    // text 恒为空串——>1MB 云端文件在拉取/冲突判定/自动恢复三处全部失效。
+    var raw = await api(cfg, filePath(cfg) + branchQuery(cfg), { accept: 'application/vnd.github.raw', raw: true });
     if (!raw.ok) return raw;
     return {
       ok: true,

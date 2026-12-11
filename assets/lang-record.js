@@ -60,6 +60,12 @@
     return { daily: Object.assign({}, DEFAULT_DAILY), days: {}, cards: {} };
   }
 
+  // 卡片 id 合法性：导入（parseLang）与保存（normalizeData）共用同一判定，
+  // 防导入收下含分隔符 ' · ' 或过长的 id、下次落盘又被静默丢弃。
+  function validCardId(id) {
+    return !!id && id.indexOf(' · ') === -1 && id.length <= 120;
+  }
+
   // 卡片记录形态：{ ef, reps, iv, due }；due 为 'YYYY-MM-DD'。
   // 已规范形态（本模块解析 / SM-2 产出的卡片）直接复用原对象：
   // 每次保存都要全量规范化几千张卡，逐张重建对象是无谓的分配。
@@ -108,7 +114,7 @@
         if (!src || typeof src !== 'object') return;
         const out = {};
         Object.keys(src).forEach(function (id) {
-          if (!id || id.indexOf(' · ') !== -1 || id.length > 120) return;
+          if (!validCardId(id)) return;
           const card = normalizeCard(src[id]);
           if (card) out[id] = card;
         });
@@ -195,16 +201,17 @@
         return;
       }
       if (!book) return;
-      // 卡片行：最后四段是 EF · reps · iv · due，其余拼回 id（id 理论上不含 ' · '，防御性处理）。
+      // 卡片行固定 5 段：id · EF · reps · iv · due。id 含分隔符 ' · ' 的行
+      // 无法无损还原，与 normalizeData 同规则由 validCardId 拒收，防导入后落盘静默消失。
       // due 合法性由 normalizeCard 统一校验，这里不再重复 validDay。
       const bits = line.slice(1).trim().split(' · ');
-      if (bits.length < 5) return;
-      const due = bits[bits.length - 1];
-      const iv = Number(bits[bits.length - 2]);
-      const reps = Number(bits[bits.length - 3]);
-      const ef = Number(bits[bits.length - 4]);
-      const id = bits.slice(0, bits.length - 4).join(' · ');
-      if (!id || !Number.isFinite(iv) || !Number.isFinite(reps) || !Number.isFinite(ef)) return;
+      if (bits.length !== 5) return;
+      const due = bits[4];
+      const iv = Number(bits[3]);
+      const reps = Number(bits[2]);
+      const ef = Number(bits[1]);
+      const id = bits[0];
+      if (!validCardId(id) || !Number.isFinite(iv) || !Number.isFinite(reps) || !Number.isFinite(ef)) return;
       const card = normalizeCard({ ef: ef, reps: reps, iv: iv, due: due });
       if (!card) return;
       if (!data.cards[book]) { data.cards[book] = {}; seen[book] = {}; }

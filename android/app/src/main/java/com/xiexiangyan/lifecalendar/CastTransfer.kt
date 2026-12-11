@@ -123,6 +123,12 @@ class CastTransfer(
         io.post {
             val t = incoming[id] ?: return@post
             try {
+                // 校验累计写入不超声明 size：对端异常/恶意重发分片时立即失败
+                // 并删临时项，防无限写盘。
+                if (t.size > 0 && t.received + payload.size > t.size) {
+                    failIncoming(id, t)
+                    return@post
+                }
                 t.out?.write(payload)
                 t.received += payload.size
             } catch (e: Exception) {

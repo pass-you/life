@@ -108,7 +108,9 @@ class WsConn:
                 length = struct.unpack(">Q", self._read_exact(8))[0]
             if length > MAX_FRAME_BYTES:
                 raise ConnectionError("ws frame too large")
-            mask = self._read_exact(4) if masked else b""
+            if not masked:
+                raise ConnectionError("ws client frame unmasked")  # RFC6455：客户端帧必须掩码
+            mask = self._read_exact(4)
             payload = self._read_exact(length) if length else b""
             if masked:
                 # 手机→枢纽每帧都要解掩码（20fps×百KB 级）：把 4 字节掩码平铺成
@@ -117,6 +119,8 @@ class WsConn:
                 payload = (int.from_bytes(payload, "little")
                            ^ int.from_bytes(m, "little")).to_bytes(length, "little")
             if opcode == 0x8:  # close
+                if not fin or length == 1:
+                    raise ConnectionError("ws bad close frame")
                 try:
                     self.send_raw(ws_encode(payload[:2], 0x8))
                 except OSError:
@@ -128,12 +132,16 @@ class WsConn:
             if opcode == 0xA:  # pong
                 continue
             if opcode in (0x1, 0x2):
+                if frag_op is not None:
+                    raise ConnectionError("ws interleaved data frame")
                 if fin:
                     return opcode, payload
                 frag_op = opcode
                 fragments = bytearray(payload)
             elif opcode == 0x0 and frag_op is not None:
                 fragments.extend(payload)
+                if len(fragments) > MAX_FRAME_BYTES:
+                    raise ConnectionError("ws fragments too large")  # 分片累计同样设限，防内存耗尽
                 if fin:
                     return frag_op, bytes(fragments)
             else:
@@ -587,6 +595,7 @@ class _Client:
         self.stream_size = (0, 0)
         self.last_frame: bytes | None = None  # 最近一帧：新订阅者立即补发，静态画面不黑屏
         self.video_out: bytes | None = None   # 待发给此观看者的最新视频帧（旧帧直接丢弃）
+        self.wants_pc_push = False  # 「投给手机」意图持有者：按连接记账，断连即撤销，不再单布尔全局共享
         self.last_input = 0.0
         self.input_count = 0
         self.caps: dict = {}               # phone-caps 上报的能力开关
@@ -602,27 +611,25 @@ class CastHub:
         self.clients: dict[str, _Client] = {}
         self.allow_control = False
         self.capture_thread: threading.Thread | None = None
-        self.capture_stop = threading.Event()
+        self.capture_stop: threading.Event | None = None  # 每代独立 Event：只 set 不 clear，旧线程不会被新代复活
         self.join_attempts: dict[str, list[float]] = {}
-        self._watching_pc = False   # 有手机正在看电脑屏幕
+        # _watching_pc 不再是字段：由 wants_pc_push 持有者聚合（_watching_pc_on），断连自动撤销
         self._code = self._load_code()
         self._seq = 0
-        self._capture_gen = 0        # 采集线程代数：旧线程退出不得清掉新线程句柄
+        # 采集线程代数已废：句柄清理用 `is thread` 身份判定，stop Event 每代独立
         self._last_pc_frame: bytes | None = None
         # ---- 互联 v2：剪贴板 / 文件互传 / RPC / 事件 / 音频 ----
         self.clip_sync = False
         self.clip_thread: threading.Thread | None = None
-        self.clip_stop = threading.Event()
-        self._clip_gen = 0           # 剪贴板线程代数：旧线程退出不得清掉新线程句柄
+        self.clip_stop: threading.Event | None = None   # 每代独立 Event，同 capture
         self.last_clip: dict | None = None
         self._clip_own_write = False  # 枢纽刚写过剪贴板：轮询跳过一轮防回声
         self.recv_dir = Path.home() / "Downloads" / FILE_DIR_NAME
         self.transfers: dict[str, dict] = {}
-        self.rpc_pending: dict[str, _Client] = {}
+        self.rpc_pending: dict[str, tuple] = {}  # req -> (ui, phone)：校验结果来源，phone 断连回失败
         self.events: deque = deque(maxlen=EVENT_LOG_MAX)
         self.audio_thread: threading.Thread | None = None
-        self.audio_stop = threading.Event()
-        self._audio_gen = 0
+        self.audio_stop: threading.Event | None = None  # 每代独立 Event，同 capture
         self.audio_error = ""        # 最近一次环回采集失败原因（selftest/面板如实展示）
         self._video_cond = threading.Condition()
         self._video_pending: set = set()
@@ -679,7 +686,7 @@ class CastHub:
             return {"t": "state", "allowControl": self.allow_control,
                     "capture": capture_available(),
                     "pcStreaming": self.capture_thread is not None,
-                    "watchingPc": self._watching_pc,
+                    "watchingPc": self._watching_pc_on(),
                     "clipSync": self.clip_sync,
                     "audioPc": self.audio_thread is not None,
                     "clients": [self._client_state(c) for c in self.clients.values()]}
@@ -695,6 +702,10 @@ class CastHub:
 
     def _broadcast_state(self) -> None:
         self._broadcast_ui(self._state_payload())
+
+    def _watching_pc_on(self) -> bool:
+        """「投给手机」意图 = 任一在线连接持有 wants_pc_push（调用方持锁或自行加锁）。"""
+        return any(c.wants_pc_push for c in self.clients.values())
 
     # ---- WebSocket 入口（HTTP 处理器完成路由后调用） ----
 
@@ -749,6 +760,11 @@ class CastHub:
                 conn.send_json({"t": "joined", "id": client.id, "host": self.host_name,
                                 "token": client.stream_token,
                                 "allowControl": self.allow_control})
+                with self.lock:
+                    push_on = client.native and self._watching_pc_on()
+                if push_on:
+                    # 晚连接/重连的原生手机补发投屏意图，浮层照常自动弹出。
+                    conn.send_json({"t": "watching-pc", "on": True})
             # 新连接补发：最近剪贴板；ui 另补事件背 log 与剪贴板开关状态
             with self.lock:
                 last_clip = dict(self.last_clip) if self.last_clip else None
@@ -780,12 +796,13 @@ class CastHub:
                     except OSError:
                         pass
                 self._cancel_transfers(client)
-                # 浮层/手机断连兜底：没有任何原生手机连接时撤销「投给手机」意图，
-                # 否则 _watching_pc 永远为 True，电脑持续采屏、面板按钮卡在推送态。
+                # 意图按连接记账：断连即失去 wants_pc_push（含浮层被系统杀死的场景）；
+                # 原生手机全部离线时清掉所有持有者的意图，防面板卡推送态、电脑永久采屏。
                 with self.lock:
                     if not any(c.role == "phone" and c.native
                                for c in self.clients.values()):
-                        self._watching_pc = False
+                        for c in self.clients.values():
+                            c.wants_pc_push = False
                 self._maybe_stop_capture()
                 self._broadcast_state()
                 self._maybe_stop_audio()
@@ -814,7 +831,8 @@ class CastHub:
             conn.send_json({"t": "error", "error": "尝试过于频繁，请稍后再试"})
             return None
         code = str(msg.get("code") or "")
-        if not secrets.compare_digest(code, self._code):
+        # compare_digest 对非 ASCII str 抛 TypeError（全角数字/中文输入），先按 ASCII 折叠再比。
+        if not secrets.compare_digest(code.encode("ascii", "ignore"), self._code.encode("ascii")):
             # 只把失败配对计入限频：合法设备掉线重连（浮层 3 秒一次）不该被防猜机制锁死。
             attempts.append(now)
             self.join_attempts[addr] = attempts
@@ -835,9 +853,18 @@ class CastHub:
         with self.lock:
             target = self.clients.get(str(msg.get("id") or ""))
             ok = (target is not None and target.stream_token
-                  and secrets.compare_digest(token, target.stream_token))
+                  and secrets.compare_digest(token.encode("ascii", "ignore"),
+                                             target.stream_token.encode("ascii")))
+            old_stream = target.stream_conn if ok else None
             if ok:
                 target.stream_conn = conn
+        if ok and old_stream is not None and old_stream is not conn:
+            # 重连挂载先关旧通道，避免双 _stream_loop 并发转发重复帧。
+            old_stream.alive = False
+            try:
+                old_stream.sock.close()
+            except OSError:
+                pass
         if not ok:
             conn.send_json({"t": "error", "error": "帧通道令牌无效"})
             conn.close()
@@ -933,8 +960,11 @@ class CastHub:
     def _handle_msg(self, client: _Client, msg: dict) -> None:
         t = msg.get("t")
         if t == "cast-start" and client.role == "phone":
-            w = int(msg.get("w") or 0)
-            h = int(msg.get("h") or 0)
+            try:
+                w = int(msg.get("w") or 0)
+                h = int(msg.get("h") or 0)
+            except (TypeError, ValueError):
+                return  # 非法数值不掐断整个会话
             with self.lock:
                 client.streaming = True
                 client.stream_size = (w, h)
@@ -952,6 +982,14 @@ class CastHub:
                 client.watch_phone_id = str(msg.get("id") or "") or None
             if client.watching == "pc":
                 self._ensure_capture()
+                with self.lock:
+                    cached = self._last_pc_frame
+                if cached is not None:
+                    # 静止画面不产新帧：补发缓存帧，新观看者立即可见。
+                    with self._video_cond:
+                        client.video_out = cached
+                        self._video_pending.add(client)
+                        self._video_cond.notify()
             else:
                 self._maybe_stop_capture()
             try:
@@ -981,13 +1019,16 @@ class CastHub:
                     c.conn.alive = False
         elif t == "watching-pc" and client.role in ("phone", "ui"):
             # 本机页面「把电脑投给手机」/ 手机浮层退出都会发这条：
-            # 更新采集需求，并转发给原生手机端（自动开/关观看浮层）。
+            # 意图按连接记账（wants_pc_push），一个浮层退出不撤销其他手机的投屏。
             on = bool(msg.get("on"))
             with self.lock:
-                self._watching_pc = on
                 natives = [c for c in self.clients.values()
                            if c.role == "phone" and c.native]
-            if on:
+                if on and not natives:
+                    on = False  # 没有原生手机可收画面：拒绝意图，防空采
+                client.wants_pc_push = on
+                active = self._watching_pc_on()
+            if active:
                 self._ensure_capture()
             else:
                 self._maybe_stop_capture()
@@ -996,11 +1037,18 @@ class CastHub:
                 payload["accent"] = int(msg.get("accent"))
             except (TypeError, ValueError):
                 pass
-            for c in natives:
+            # 浮层自己退出的 off 不转发（会误关其他手机的浮层）；本机页面的 on/off 转发全部原生。
+            targets = natives if (on or not client.paired) else []
+            for c in targets:
                 try:
                     c.conn.send_json(payload)
                 except OSError:
                     c.conn.alive = False
+            if not on and client.paired:
+                try:
+                    client.conn.send_json(payload)  # 拒绝/撤销回执：发起端按钮复位
+                except OSError:
+                    client.conn.alive = False
             self._broadcast_state()
         elif t == "input":
             self._handle_input(client, msg)
@@ -1027,19 +1075,21 @@ class CastHub:
             self._file_end(client, msg)
         elif t == "file-cancel":
             self._file_cancel(client, msg)
-        elif t == "files-list" and client.role == "ui":
+        elif t == "files-list" and client.role == "ui" and not client.paired:
             self._files_list(client)
-        elif t == "file-open" and client.role == "ui":
+        elif t == "file-open" and client.role == "ui" and not client.paired:
+            # 本机操作与 allow-control/clip-sync 同门槛：配对远端（手机浮层也是 role=ui）
+            # 不得列目录/打开/删除电脑文件，否则 file-begin 落盘 + file-open 构成免开关执行链。
             self._file_open(client, msg)
-        elif t == "file-delete" and client.role == "ui":
+        elif t == "file-delete" and client.role == "ui" and not client.paired:
             self._file_delete(client, msg)
-        elif t == "phone-call" and client.role == "ui":
+        elif t == "phone-call" and client.role == "ui" and not client.paired:
             self._phone_call(client, msg)
         elif t == "phone-result" and client.role == "phone":
             self._phone_result(client, msg)
         elif t == "event" and client.role == "phone":
             self._handle_event(msg)
-        elif t == "events-clear" and client.role == "ui":
+        elif t == "events-clear" and client.role == "ui" and not client.paired:
             with self.lock:
                 self.events.clear()
             self._broadcast_ui({"t": "events", "items": []})
@@ -1089,48 +1139,48 @@ class CastHub:
 
     def _pc_needed(self) -> bool:
         with self.lock:
-            return self._watching_pc or any(c.watching == "pc" for c in self.clients.values())
+            return self._watching_pc_on() or any(c.watching == "pc" for c in self.clients.values())
 
     def _ensure_capture(self) -> None:
         with self.lock:
-            if self.capture_thread is not None or not capture_available():
+            if (self.capture_thread is not None and self.capture_thread.is_alive()) \
+                    or not capture_available():
                 return
-            self.capture_stop.clear()
-            self._capture_gen += 1
-            self.capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
+            # 每代独立 stop Event：只 set 不 clear。旧线程退出前新一代启动也不会被复活。
+            stop = threading.Event()
+            self.capture_stop = stop
+            self.capture_thread = threading.Thread(target=self._capture_loop,
+                                                   args=(stop,), daemon=True)
             self.capture_thread.start()
         self._broadcast_state()
 
     def _maybe_stop_capture(self) -> None:
         with self.lock:
-            if self.capture_thread is None:
+            if self.capture_thread is None or self._pc_needed():
                 return
-            if self._pc_needed():
-                return
-            self.capture_stop.set()
+            if self.capture_stop is not None:
+                self.capture_stop.set()
+            self.capture_stop = None
             self.capture_thread = None
         self._broadcast_state()
 
-    def _capture_loop(self) -> None:
+    def _capture_loop(self, stop: threading.Event) -> None:
         interval = 1.0 / CAPTURE_FPS
-        with self.lock:
-            gen = self._capture_gen
+        me = threading.current_thread()
         prev_raw: bytes | None = None
         last_frame: bytes | None = None
         static_ticks = 0
-        while not self.capture_stop.is_set():
+        while not stop.is_set():
             started = time.time()
             watchers = self._pc_watchers()
-            with self.lock:
-                phones = [c for c in self.clients.values()
-                          if c.role == "phone" and c.stream_conn is not None] \
-                    if self._watching_pc else []
-            if not watchers and not phones:
+            # 退出判定与 _pc_needed 同口径：意图已开但浮层尚未连上时不提前自杀。
+            if not watchers and not self._pc_needed():
                 break
             try:
                 jpeg, w, h, raw = grab_jpeg()
             except Exception:
-                time.sleep(0.5)
+                if stop.wait(0.5):
+                    break
                 continue
             frame = None
             if prev_raw is None or raw != prev_raw:
@@ -1146,22 +1196,21 @@ class CastHub:
                 if static_ticks >= CAPTURE_FPS and last_frame is not None:
                     frame = last_frame
                     static_ticks = 0
-            if frame is not None:
-                for c in watchers:
-                    try:
-                        c.conn.send_binary(frame)
-                    except OSError:
-                        c.conn.alive = False
-                for c in phones:
-                    try:
-                        c.stream_conn.send_binary(frame)
-                    except (OSError, AttributeError):
-                        pass
+            if frame is not None and watchers:
+                # 与手机帧同一条 latest-wins 派发线程：慢观看者不再把采屏线程
+                # 阻塞在 send_binary 上（此前一个停滞 TCP 能让所有人 45s 无帧）。
+                # 手机浮层以 role=ui watch pc 收帧；stream 通道 onBinary 为空实现，不再下发。
+                with self._video_cond:
+                    for c in watchers:
+                        c.video_out = frame
+                        self._video_pending.add(c)
+                    self._video_cond.notify()
             elapsed = time.time() - started
-            self.capture_stop.wait(max(0.005, interval - elapsed))
+            stop.wait(max(0.005, interval - elapsed))
         with self.lock:
-            if self._capture_gen == gen:
+            if self.capture_thread is me:
                 self.capture_thread = None
+                self.capture_stop = None
         self._broadcast_state()
 
     # ---- 互联 v2：二进制路由（LCTX 分片 / LCA1 麦克风 / LCA2 PC 声音 / 控制连接 LCF1） ----
@@ -1208,23 +1257,25 @@ class CastHub:
         with self.lock:
             if self.clip_thread is not None and self.clip_thread.is_alive():
                 return
-            self.clip_stop.clear()
-            self._clip_gen += 1
-            self.clip_thread = threading.Thread(target=self._clip_loop, daemon=True)
+            stop = threading.Event()   # 每代独立，同 capture：stop→start 不复活旧线程
+            self.clip_stop = stop
+            self.clip_thread = threading.Thread(target=self._clip_loop,
+                                                args=(stop,), daemon=True)
             self.clip_thread.start()
 
     def _stop_clip_thread(self) -> None:
         with self.lock:
-            self.clip_stop.set()
+            if self.clip_stop is not None:
+                self.clip_stop.set()
+            self.clip_stop = None
             self.clip_thread = None
 
-    def _clip_loop(self) -> None:
-        with self.lock:
-            gen = self._clip_gen
+    def _clip_loop(self, stop: threading.Event) -> None:
+        me = threading.current_thread()
         prev = clip_read()   # 基线：开启时不把已有内容当新变化重播
-        while not self.clip_stop.is_set():
-            self.clip_stop.wait(0.8)
-            if self.clip_stop.is_set():
+        while not stop.is_set():
+            stop.wait(0.8)
+            if stop.is_set():
                 break
             with self.lock:
                 if not self.clip_sync:
@@ -1245,7 +1296,7 @@ class CastHub:
             prev = text
             self._publish_clip(text, "pc", None)
         with self.lock:
-            if self._clip_gen == gen:
+            if self.clip_thread is me:
                 self.clip_thread = None
         self._broadcast_state()
 
@@ -1290,7 +1341,10 @@ class CastHub:
             return
         tid = tid.lower()
         to = msg.get("to")
-        size = max(0, int(msg.get("size") or 0))
+        try:
+            size = max(0, int(msg.get("size") or 0))
+        except (TypeError, ValueError):
+            return  # 非法数值不掐断整个会话
         name = _sanitize_filename(msg.get("name"))
         if to == "phone" and client.role == "ui":
             with self.lock:
@@ -1387,7 +1441,8 @@ class CastHub:
         elif to == "ui" and client.role == "phone" and msg.get("req"):
             req = str(msg.get("req"))
             with self.lock:
-                ui = self.rpc_pending.get(req)
+                entry = self.rpc_pending.get(req)
+                ui = entry[0] if entry is not None else None
                 if tid in self.transfers:
                     ui = None
                 if ui is not None:
@@ -1418,6 +1473,10 @@ class CastHub:
         if tr["to"] == "pc":
             fh = tr["fh"]
             if fh is None or not tr.get("ready"):   # 建盘未完成/accept 前的分片：丢弃
+                return
+            if tr["size"] > 0 and tr["done"] + len(data) > tr["size"]:
+                # 超出声明大小：拒绝写入，防异常/恶意分片填满磁盘。
+                self._finish_pc(tr, False, "数据超出声明大小")
                 return
             try:
                 fh.write(data)   # 句柄只被发起连接的读线程使用，无需额外锁
@@ -1453,15 +1512,36 @@ class CastHub:
     def _file_end(self, client: _Client, msg: dict) -> None:
         tid = str(msg.get("id") or "").lower()
         ok = bool(msg.get("ok", True))
+        receipt = None
         with self.lock:
             tr = self.transfers.get(tid)
-        if tr is None or tr["src"] is not client:
+            if tr is None:
+                return
+            if tr["dst"] is client and tr.get("src_done"):
+                # 接收端回执（CastTransfer/页面契约：落盘完成或失败都回 file-end）：
+                # 转发给发送端后才真正收尾，手机写盘失败不再被报成成功。
+                self.transfers.pop(tid, None)
+                receipt = {"t": "file-done", "id": tid, "ok": ok,
+                           "name": tr["name"], "size": tr["done"]}
+                if not ok:
+                    receipt["error"] = str(msg.get("error") or "接收方写入失败")
+                src = tr["src"]
+            elif tr["src"] is client and not tr.get("src_done"):
+                src = None
+                if tr["to"] != "pc":
+                    # 发送完成：转发给接收端并等回执；60s 无回执由维护线程超时收尾。
+                    tr["src_done"] = time.time()
+            else:
+                return
+        if receipt is not None:
+            try:
+                src.conn.send_json(receipt)
+            except OSError:
+                src.conn.alive = False
             return
         if tr["to"] == "pc":
             self._finish_pc(tr, ok, None if ok else "发送方报告失败")
         else:
-            with self.lock:
-                self.transfers.pop(tid, None)
             try:
                 tr["dst"].conn.send_json({"t": "file-end", "id": tid, "ok": ok})
             except OSError:
@@ -1482,10 +1562,17 @@ class CastHub:
         final = None
         if ok and error is None:
             try:
-                if path.exists():
-                    path = _unique_path(path.parent, path.name)
-                os.replace(part, path)   # .part → 正式名，原子改名
-                final = path
+                # os.rename 在 Windows 目标存在即失败（os.replace 会静默覆盖）：
+                # 检查与改名之间的同名新文件不会被冲掉，撞名就换 (n) 重试。
+                for _ in range(5):
+                    try:
+                        os.rename(part, path)
+                        final = path
+                        break
+                    except FileExistsError:
+                        path = _unique_path(path.parent, path.name)
+                if final is None:
+                    raise OSError("同名文件过多")
             except OSError as exc:
                 ok, error = False, str(exc)
         if final is None:
@@ -1555,10 +1642,22 @@ class CastHub:
         with self.lock:
             tids = [tid for tid, tr in self.transfers.items()
                     if tr["src"] is client or tr["dst"] is client]
-            for r in [r for r, c in self.rpc_pending.items() if c is client]:
-                self.rpc_pending.pop(r, None)
+            failed = []
+            for r, (ui, phone) in list(self.rpc_pending.items()):
+                if ui is client:
+                    self.rpc_pending.pop(r, None)
+                elif phone is client:
+                    # 目标手机断连：给请求方回失败，UI 不再永久悬挂。
+                    self.rpc_pending.pop(r, None)
+                    failed.append((r, ui))
         for tid in tids:
             self._cancel_transfer(tid, "连接已断开")
+        for r, ui in failed:
+            try:
+                ui.conn.send_json({"t": "phone-result", "req": r,
+                                   "ok": False, "error": "手机连接已断开"})
+            except OSError:
+                ui.conn.alive = False
 
     def _recv_file_path(self, name: str) -> Path | None:
         """仅允许接收目录（含照片子目录）内的常规文件，防路径穿越。"""
@@ -1639,7 +1738,7 @@ class CastHub:
                           if c.role == "phone" and c.native), None) \
                 or next((c for c in self.clients.values() if c.role == "phone"), None)
             if phone is not None:
-                self.rpc_pending[req] = client
+                self.rpc_pending[req] = (client, phone)
         if phone is None:
             try:
                 client.conn.send_json({"t": "phone-result", "req": req,
@@ -1652,7 +1751,8 @@ class CastHub:
         except OSError:
             phone.conn.alive = False
             with self.lock:
-                if self.rpc_pending.get(req) is client:
+                entry = self.rpc_pending.get(req)
+                if entry is not None and entry[0] is client:
                     self.rpc_pending.pop(req, None)
             try:
                 client.conn.send_json({"t": "phone-result", "req": req,
@@ -1663,15 +1763,16 @@ class CastHub:
     def _phone_result(self, client: _Client, msg: dict) -> None:
         req = str(msg.get("req") or "")
         with self.lock:
-            ui = self.rpc_pending.get(req)
+            entry = self.rpc_pending.get(req)
+        # 校验来源：只有被请求的那台手机能回结果，防其他配对端伪造。
         # 不 pop：photo-get 的 phone-result 可能先回，原图 file-begin 仍要凭 req 找到 ui；
-        # 映射随 ui 断开清理（_cancel_transfers），同 req 重发会覆盖。
-        if ui is None:
+        # 映射随任一端断开清理（_cancel_transfers），同 req 重发会覆盖。
+        if entry is None or entry[1] is not client:
             return
         try:
-            ui.conn.send_json(msg)
+            entry[0].conn.send_json(msg)
         except OSError:
-            ui.conn.alive = False
+            entry[0].conn.alive = False
 
     # ---- 通知 / 短信 / 来电事件 ----
 
@@ -1721,9 +1822,11 @@ class CastHub:
         with self.lock:
             if self.audio_thread is not None and self.audio_thread.is_alive():
                 return
-            self.audio_stop.clear()
-            self._audio_gen += 1
-            self.audio_thread = threading.Thread(target=self._audio_loop, daemon=True)
+            # 每代独立 stop Event：环回线程 deadline=inf，被 clear 复活会双线程双份音频。
+            stop = threading.Event()
+            self.audio_stop = stop
+            self.audio_thread = threading.Thread(target=self._audio_loop,
+                                                 args=(stop,), daemon=True)
             self.audio_thread.start()
         self._broadcast_state()
 
@@ -1731,21 +1834,23 @@ class CastHub:
         with self.lock:
             if self.audio_thread is None or self._audio_needed():
                 return
-            self.audio_stop.set()
+            if self.audio_stop is not None:
+                self.audio_stop.set()
+            self.audio_stop = None
             self.audio_thread = None
         self._broadcast_state()
 
-    def _audio_loop(self) -> None:
+    def _audio_loop(self, stop: threading.Event) -> None:
+        me = threading.current_thread()
         with self.lock:
-            gen = self._audio_gen
             self.audio_error = ""
         try:
-            _wasapi_loopback(self._send_pc_sound, self.audio_stop, float("inf"))
+            _wasapi_loopback(self._send_pc_sound, stop, float("inf"))
         except Exception as exc:
             with self.lock:
                 self.audio_error = str(exc)   # 设备无声/格式不符：如实记录，页面走兜底
         with self.lock:
-            if self._audio_gen == gen:
+            if self.audio_thread is me:
                 self.audio_thread = None
         self._broadcast_state()
 
@@ -1772,6 +1877,15 @@ class CastHub:
             if self._audio_needed() and (self.audio_thread is None
                                          or not self.audio_thread.is_alive()):
                 self._ensure_audio()
+            if self._pc_needed() and (self.capture_thread is None
+                                      or not self.capture_thread.is_alive()):
+                self._ensure_capture()   # 采集线程退出与意图开启之间的间隙：兜底补起
+            now = time.time()
+            with self.lock:
+                stale = [tid for tid, tr in self.transfers.items()
+                         if tr.get("src_done") and now - tr["src_done"] > 60]
+            for tid in stale:
+                self._cancel_transfer(tid, "接收方未确认（超时）")
 
 
 # ---------------- 进程级单例 ----------------

@@ -196,18 +196,32 @@ class CastWs(
             data[2] == 'F'.code.toByte() && data[3] == '1'.code.toByte()
 
     private fun writerLoop() {
+        var sinceVideo = 0
+        var lastVideoAt = 0L
         while (!closed) {
-            val queued = queue.poll()
-            val item: Pair<ByteArray, Int>? = if (queued != null) queued else synchronized(queueLock) {
-                val v = pendingVideo
+            // 交错调度：每发 4 个普通消息优先让位一次视频帧（或距上次视频
+            // ≥50ms 且有新帧），否则文件传输期间队列长期非空，投屏画面被饿死。
+            val preferVideo = sinceVideo >= 4 ||
+                System.currentTimeMillis() - lastVideoAt >= 50
+            val item: Pair<ByteArray, Int>? = synchronized(queueLock) {
+                val v = if (preferVideo) pendingVideo else null
                 if (v != null) {
                     pendingVideo = null
                     Pair(v, 0x2)
                 } else {
-                    if (!closed) {
-                        try { queueLock.wait(1000) } catch (_: InterruptedException) {}
+                    val queued = queue.poll()
+                    if (queued != null) queued else {
+                        val late = pendingVideo
+                        if (late != null) {
+                            pendingVideo = null
+                            Pair(late, 0x2)
+                        } else {
+                            if (!closed) {
+                                try { queueLock.wait(1000) } catch (_: InterruptedException) {}
+                            }
+                            null
+                        }
                     }
-                    null
                 }
             }
             if (item == null) continue
@@ -217,6 +231,13 @@ class CastWs(
             }
             if (closed) return
             writeFrame(item.first, item.second)
+            // 维护交错计数：视频帧重置计数并记时，普通消息累加。
+            if (isVideoFrame(item.first, item.second)) {
+                sinceVideo = 0
+                lastVideoAt = System.currentTimeMillis()
+            } else {
+                sinceVideo++
+            }
             if (item.second == 0x8) close()
         }
     }

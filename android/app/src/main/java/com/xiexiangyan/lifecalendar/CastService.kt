@@ -158,7 +158,15 @@ class CastService : Service() {
                 val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 projection = mgr.getMediaProjection(projCode, projData)
                 projection?.registerCallback(object : MediaProjection.Callback() {
-                    override fun onStop() { stopCapture() }
+                    override fun onStop() {
+                        // 授权被系统/用户撤销：stop 并置空 projection，否则下次 requestCast
+                        // 仍判有授权，在失效投影上 createVirtualDisplay 抛 IllegalStateException。
+                        val proj = projection
+                        projection = null
+                        try { proj?.stop() } catch (_: Exception) {}
+                        stopCapture()
+                        notifyStatus("采集授权已失效，请重新发起")
+                    }
                 }, null)
             } catch (e: Exception) {
                 android.util.Log.w("LifeCalendar", "MediaProjection 创建失败: ${e.message}")
@@ -292,29 +300,38 @@ class CastService : Service() {
     fun isStreaming(): Boolean = streaming
 
     private fun openStream() {
-        if (projection == null || streaming || streamWs != null) return
-        val ws = CastWs("ws://$address/api/cast/hub", object : CastWs.Listener {
-            override fun onOpen() {
-                streamWs?.sendJson(JSONObject().put("t", "join").put("channel", "stream")
-                    .put("id", clientId).put("token", streamToken))
-            }
-            override fun onText(message: String) {
-                val msg = try { JSONObject(message) } catch (e: Exception) { return }
-                if (msg.optString("t") == "stream-ready") beginCapture()
-                else if (msg.optString("t") == "error") notifyStatus("帧通道失败")
-            }
-            override fun onBinary(data: ByteArray) {}
-            override fun onClose(error: String?) {
-                streamWs = null
-                stopCapture()
-            }
-        })
-        streamWs = ws
-        ws.start()
+        synchronized(frameLock) {
+            // 判空-创建-赋值加锁：joined（WS 读线程）与 requestCast（桥线程）并发
+            // 进入时只建一条帧通道，防止双通道。
+            if (projection == null || streaming || streamWs != null) return
+            val ws = CastWs("ws://$address/api/cast/hub", object : CastWs.Listener {
+                override fun onOpen() {
+                    streamWs?.sendJson(JSONObject().put("t", "join").put("channel", "stream")
+                        .put("id", clientId).put("token", streamToken))
+                }
+                override fun onText(message: String) {
+                    val msg = try { JSONObject(message) } catch (e: Exception) { return }
+                    if (msg.optString("t") == "stream-ready") {
+                        // 采集启动收敛到主线程，与 stopCapture 串行，杜绝采/停并发。
+                        mainHandler.post { beginCapture() }
+                    }
+                    else if (msg.optString("t") == "error") notifyStatus("帧通道失败")
+                }
+                override fun onBinary(data: ByteArray) {}
+                override fun onClose(error: String?) {
+                    streamWs = null
+                    mainHandler.post { stopCapture() }
+                }
+            })
+            streamWs = ws
+            ws.start()
+        }
     }
 
     private fun beginCapture() {
+        // 仅主线程调用（stream-ready 经 mainHandler 转发），与 stopCapture 串行。
         val proj = projection ?: return
+        if (streaming || captureHandler != null) return
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
@@ -329,10 +346,20 @@ class CastService : Service() {
         captureThread = thread
         captureHandler = Handler(thread.looper)
         reader.setOnImageAvailableListener({ onFrame() }, captureHandler)
-        virtualDisplay = proj.createVirtualDisplay(
-            "life-cast", captureW, captureH, metrics.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface, null, captureHandler)
+        try {
+            virtualDisplay = proj.createVirtualDisplay(
+                "life-cast", captureW, captureH, metrics.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface, null, captureHandler)
+        } catch (e: Exception) {
+            // 授权已失效等：清理半成品采集资源并提示重新发起，不让异常逃逸到 WS 读线程。
+            android.util.Log.w("LifeCalendar", "创建虚拟屏失败: ${e.message}")
+            projection = null
+            try { proj.stop() } catch (_: Exception) {}
+            stopCapture()
+            notifyStatus("采集授权已失效，请重新发起")
+            return
+        }
         streaming = true
         controlWs?.sendJson(JSONObject().put("t", "cast-start")
             .put("w", captureW).put("h", captureH))
@@ -409,19 +436,40 @@ class CastService : Service() {
     }
 
     private fun stopCapture() {
+        // 与 beginCapture 同收敛到主线程：WS 读线程（onStop/onClose）与桥线程
+        // 调用时转 post，杜绝停/采并发（recycle 撞上正在压缩的 Bitmap）。
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { stopCapture() }
+            return
+        }
         streaming = false
         try { virtualDisplay?.release() } catch (_: Exception) {}
         virtualDisplay = null
-        try { imageReader?.close() } catch (_: Exception) {}
-        imageReader = null
-        captureThread?.quitSafely()
-        captureThread = null
-        captureHandler = null
         streamWs?.close()
         streamWs = null
-        paddedBmp?.recycle(); paddedBmp = null
-        bmpBuf?.recycle(); bmpBuf = null
-        bmpCanvas = null
+        val handler = captureHandler
+        val reader = imageReader
+        val thread = captureThread
+        imageReader = null
+        captureHandler = null
+        captureThread = null
+        if (handler != null) {
+            // reader 关闭、位图 recycle 全部 post 到采集线程：与 onFrame 的
+            // copyPixelsFromBuffer/compress 串行，防 use-after-recycle 崩溃。
+            // quitSafely 会先执行完本任务再退出，不会丢清理。
+            handler.post {
+                try { reader?.close() } catch (_: Exception) {}
+                paddedBmp?.recycle(); paddedBmp = null
+                bmpBuf?.recycle(); bmpBuf = null
+                bmpCanvas = null
+            }
+            thread?.quitSafely()
+        } else {
+            try { reader?.close() } catch (_: Exception) {}
+            paddedBmp?.recycle(); paddedBmp = null
+            bmpBuf?.recycle(); bmpBuf = null
+            bmpCanvas = null
+        }
     }
 
     override fun onDestroy() {

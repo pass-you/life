@@ -584,7 +584,8 @@
           img.src = src;
           img.hidden = false;
           fallback.hidden = true;
-          bg.style.backgroundImage = 'url(' + src + ')';
+          // src 可能来自 MD 里的外链，JSON.stringify 转义后再进 url()，防 CSS 注入。
+          bg.style.backgroundImage = 'url(' + JSON.stringify(src) + ')';
         });
       }
     }
@@ -668,7 +669,10 @@
       if (item.cover || item.coverUrl) {
         ML.coverSrc(item).then(function (src) {
           if (src && cover.dataset.hash === item.hash) {
-            cover.innerHTML = '<img src="' + src + '" alt="">';
+            const img = document.createElement('img');
+            img.src = src;
+            img.alt = '';
+            cover.replaceChildren(img);
           }
         });
       }

@@ -1518,10 +1518,13 @@
 
   function amountToCents(value) {
     const text = String(value == null ? '' : value).replace(/,/g, '').trim();
-    const match = text.match(/-?\d+(?:\.\d+)?/);
+    const match = text.match(/(-?)(\d+)(?:\.(\d+))?/);
     if (!match) return 0;
-    const amount = Number(match[0]);
-    return Number.isFinite(amount) ? Math.round(amount * 100) : 0;
+    // 按十进制字符串进位到分：Number(x)*100 对 1.005/0.615 这类半值有浮点偏差。
+    const frac = (match[3] || '').padEnd(3, '0');
+    let cents = Number(match[2]) * 100 + Number(frac.slice(0, 2));
+    if (Number(frac[2]) >= 5) cents += 1;
+    return Number.isFinite(cents) ? (match[1] === '-' ? -cents : cents) : 0;
   }
 
   function centsToYuan(cents) {
@@ -1537,10 +1540,11 @@
     const items = [];
     String(value || '').split('\n').forEach(function (line) {
       // 行首 + 表示进账（退款、报销等），无符号或 - 均为支出。
-      const match = /^\s*-\s*([+-]?)(\d+(?:\.\d{1,2})?)\s*元(?:\s*[·:：]\s*(.*))?\s*$/.exec(line);
+      // 小数位不设限：手写 3 位以上小数按分四舍五入，不再整行静默丢弃。
+      const match = /^\s*-\s*([+-]?)(\d+(?:\.\d+)?)\s*元(?:\s*[·:：]\s*(.*))?\s*$/.exec(line);
       if (!match) return;
       const name = (match[3] || '').trim();
-      const price = Math.max(0, Math.round(Number(match[2]) * 100));
+      const price = Math.max(0, amountToCents(match[2]));
       const type = match[1] === '+' ? 'in' : 'out';
       if (name || price) items.push({ name: name, price: price, type: type });
     });
@@ -1973,15 +1977,26 @@
     // 16:06 本地 md 被清空的通道：先回读文件，有完整记录就恢复页面而不是写空。
     if (!hasLocalContent()) {
       let diskText = '';
+      let readOk = true;
       try {
         if (fileHandle.bridge) {
           const res = await LifeBridgeClient.restoreSavedFile();
           if (res.ok && typeof res.text === 'string') diskText = res.text;
+          else if (!res.ok && !res.none) readOk = false;
         } else {
           const diskFile = await fileHandle.getFile();
-          if (diskFile.size > 0 && diskFile.size <= MD_MAX_BYTES) diskText = await diskFile.text();
+          if (diskFile.size > MD_MAX_BYTES) readOk = false;
+          else if (diskFile.size > 0) diskText = await diskFile.text();
         }
-      } catch (err) { diskText = ''; }
+      } catch (err) { readOk = false; }
+      if (!readOk) {
+        // 回读失败/文件超限：磁盘内容未确认，绝不在空页面下写入——
+        // 此前 catch 置空后继续执行，正是空文件覆写事故的同一通道。
+        syncState = 'error';
+        syncError = '无法回读文件确认内容，已暂停自动保存';
+        refreshStatus();
+        return;
+      }
       if (cloudTextHasContent(diskText)) {
         applyParsedContent(await parseMarkdownAsync(diskText));
         currentKey = '';
@@ -2023,6 +2038,11 @@
       if (syncQueued) {
         syncQueued = false;
         if (syncState !== 'error') syncToFile();
+        else {
+          // 写盘失败时排队中的编辑不能静默丢弃：退避重试，直到成功或用户再编辑。
+          clearTimeout(syncTimer);
+          syncTimer = setTimeout(function () { syncToFile(); }, 3000);
+        }
       }
     }
   }
@@ -3441,15 +3461,24 @@
     yearSel.focus();
   }
 
-  async function attachHandle(handle, loadContent) {
+  async function attachHandle(handle, loadContent, preloadedText) {
     let parsed = null;
     let needsSync = false;
 
     if (loadContent) {
       let text = '';
       if (handle.bridge) {
-        const res = await LifeBridgeClient.restoreSavedFile();
-        if (res.ok && typeof res.text === 'string') text = res.text;
+        if (typeof preloadedText === 'string') {
+          // 启动恢复已读过全文：直接复用，MB 级文件不再经桥双倍传输+解析。
+          text = preloadedText;
+        } else {
+          const res = await LifeBridgeClient.restoreSavedFile();
+          if (res.ok && typeof res.text === 'string') text = res.text;
+          else if (!res.ok && !res.none) {
+            // 读取失败绝不当作「文件为空」：否则 needsSync 会用本机内容覆写磁盘。
+            throw new Error('读取文件失败：' + (res.error || '未知错误'));
+          }
+        }
       } else {
         const file = await handle.getFile();
         if (file.size > MD_MAX_BYTES) {
@@ -3494,8 +3523,8 @@
     if (CLOUD.cfg && needsSync) scheduleCloudPush();
   }
 
-  async function attachBridgeFile(name, loadContent) {
-    await attachHandle({ bridge: true, name: name || '人生日历.md' }, loadContent);
+  async function attachBridgeFile(name, loadContent, preloadedText) {
+    await attachHandle({ bridge: true, name: name || '人生日历.md' }, loadContent, preloadedText);
   }
 
   async function chooseSaveLocationViaBridge() {
@@ -3640,7 +3669,14 @@
         setNotice('打开文件失败：' + (res.error || '未知错误'), true);
         return;
       }
-      const parsed = await parseMarkdownAsync(res.text || '');
+      let parsed;
+      try {
+        parsed = await parseMarkdownAsync(res.text || '');
+      } catch (err) {
+        // 空文件/非日历文件解析抛错：如实提示，不再静默停在「请选择…」。
+        setNotice('打开失败：' + (err && err.message ? err.message : '不是有效的人生日历文件'), true);
+        return;
+      }
       if (parsed.warnings) {
         setNotice('跳过 ' + parsed.warnings + ' 处异常日期', false);
       }
@@ -3700,7 +3736,7 @@
         return LifeBridgeClient.restoreSavedFile();
       });
       if (res.ok && res.name) {
-        await attachBridgeFile(res.name, true);
+        await attachBridgeFile(res.name, true, typeof res.text === 'string' ? res.text : undefined);
       }
       return;
     }
@@ -7850,6 +7886,8 @@
     if (document.querySelector('.expense-modal')) return;
     const node = dayNode(year, month, day, true);
     if (!node.expenses.length) node.expenses.push({ name: '', price: 0, type: 'out' });
+    // 打开时快照：纯浏览关闭不触发全量生成+写盘+云端推送。
+    const openSnapshot = JSON.stringify(node.expenses);
 
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal';
@@ -7932,7 +7970,7 @@
       }).filter(function (item) {
         return item.name || item.price;
       });
-      markDirty();
+      if (JSON.stringify(node.expenses) !== openSnapshot) markDirty();
       overlay.remove();
       document.body.classList.remove('modal-open');
       document.removeEventListener('keydown', onKey);
@@ -8578,7 +8616,10 @@
           times.start = planRoundMinute(Date.now());
           renderTimeBtn(startBtn, times.start, '点击设置开始时间');
         }
-        times.end = times.start + span;
+        // 钳到 Date 可表示范围：超大时长会造出 NaN 时间写进 MD，下次解析静默清空。
+        const end = times.start + span;
+        if (!Number.isFinite(end) || Math.abs(end) > 8.64e15) { showError('时长过大，超出可表示的日期范围'); return; }
+        times.end = end;
         renderTimeBtn(endBtn, times.end, '点击设置结束时间');
         showError('');
       });

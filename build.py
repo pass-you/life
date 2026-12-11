@@ -56,7 +56,11 @@ def version_code(version: str) -> int:
     parts = [int(x) for x in version.split(".")]
     while len(parts) < 3:
         parts.append(0)
-    return parts[0] * 10000 + parts[1] * 100 + parts[2]
+    # 每段占 3 位十进制（旧公式每段 2 位，patch≥100 会与 minor 进位碰撞）；
+    # 段值超界直接报错，防止再次出现 1.2.100 == 1.3.0 这类升级链断裂。
+    if any(p < 0 or p >= 1000 for p in parts[:3]):
+        raise SystemExit("版本号 %s 的段值超出 0-999，versionCode 会碰撞" % version)
+    return parts[0] * 1000000 + parts[1] * 1000 + parts[2]
 
 
 def bump(version: str, level: str) -> str:

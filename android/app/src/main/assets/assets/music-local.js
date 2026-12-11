@@ -831,8 +831,9 @@
     try { return await promise; } finally { decodeTask = null; }
   }
 
-  function startReverseAt(pos) {
-    const buffer = reversedBuffer;
+  function startReverseAt(pos, buffer) {
+    buffer = buffer || reversedBuffer;
+    if (!buffer) return;
     teardownReverse();
     source = ctx.createBufferSource();
     source.buffer = buffer;
@@ -900,24 +901,40 @@
     }
     autoSkipCount = 0;
     el.src = src;
-    await new Promise(function (resolve) {
-      if (el.readyState >= 1) { resolve(); return; }
-      const done = function () { el.removeEventListener('loadedmetadata', done); el.removeEventListener('error', done); resolve(); };
-      el.addEventListener('loadedmetadata', done);
-      el.addEventListener('error', done);
-      setTimeout(done, 10000);
+    const meta = await new Promise(function (resolve) {
+      if (el.readyState >= 1) { resolve('ok'); return; }
+      let timer = 0;
+      const done = function (kind) {
+        clearTimeout(timer);
+        el.removeEventListener('loadedmetadata', onOk);
+        el.removeEventListener('error', onErr);
+        resolve(kind);
+      };
+      const onOk = function () { done('ok'); };
+      const onErr = function () { done('error'); };
+      timer = setTimeout(function () { done('timeout'); }, 10000);
+      el.addEventListener('loadedmetadata', onOk);
+      el.addEventListener('error', onErr);
     });
     if (token !== playToken) return;
+    if (meta !== 'ok' || el.error) {
+      // 失败/超时不进播放：el.play() 必 reject，会把真实错误覆盖成「浏览器拒绝了播放」。
+      player.loading = false;
+      player.playing = false;
+      player.error = meta === 'timeout' ? '音频加载超时，请稍后重试或检查文件' : '音频读取失败，文件可能已损坏';
+      emit();
+      return;
+    }
     player.duration = Number.isFinite(el.duration) ? el.duration : (item.duration || 0);
     player.loading = false;
     player.playing = true;
     const pos = Math.max(0, Math.min(startPos || 0, player.duration - 0.1));
     if (player.reverse) {
       try {
-        await reversedBufferFor(item);
+        const revBuf = await reversedBufferFor(item);
         if (token !== playToken) return;
         el.pause();
-        startReverseAt(pos || player.duration);
+        startReverseAt(pos || player.duration, revBuf);
       } catch (err) {
         player.reverse = false;
         player.error = '倒放解码失败，已按正向播放';
@@ -1098,6 +1115,7 @@
     player.reverse = !player.reverse;
     const item = currentItem();
     if (!item || !player.duration) { emit(); return; }
+    const token = ++playToken; // 作废进行中的加载/解码；await 后校验，防双击倒放叠播或解码中切歌错曲倒放
     const pos = player.position;
     const wasPlaying = player.playing;
     if (player.reverse) {
@@ -1105,11 +1123,13 @@
       try {
         player.loading = true;
         emit();
-        await reversedBufferFor(item);
+        const revBuf = await reversedBufferFor(item);
+        if (token !== playToken || !player.reverse || (currentItem() || {}).hash !== item.hash) return;
         player.loading = false;
-        if (wasPlaying) startReverseAt(pos || player.duration);
+        if (wasPlaying) startReverseAt(pos || player.duration, revBuf);
         else { posStart = pos; player.position = pos; }
       } catch (err) {
+        if (token !== playToken || !player.reverse || (currentItem() || {}).hash !== item.hash) return;
         player.loading = false;
         player.reverse = false;
         player.error = '这首歌无法解码倒放：' + (err && err.message ? err.message : '格式不支持');
@@ -1117,6 +1137,7 @@
       }
     } else {
       teardownReverse();
+      player.loading = false; // 若作废了进行中的加载，别让 loading 卡住
       player.position = pos;
       if (wasPlaying) startForwardAt(pos);
       else if (el.src) el.currentTime = pos;
