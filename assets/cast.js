@@ -1824,8 +1824,10 @@
     var flipBtn = pane.querySelector('.cast-cam-flip');
     var stream = null, timer = null, facing = 'environment', starting = false;
     var streaming = false;
+    var gen = 0;                 // 启停代数：停止后丢弃旧会话仍在途的编码回调
 
     function stopCamera() {
+      gen += 1;
       clearInterval(timer);
       timer = null;
       if (streaming) {
@@ -1874,8 +1876,13 @@
       stopBtn.hidden = false;
       stateEl.textContent = '正在投出摄像头画面：电脑在「设备」列表点「观看」。';
       var sentStart = false;
+      var encoding = false;
+      var myGen = gen;
+      // 串行管线 + 丢帧背压：上一帧还没编码完、或发送缓冲积压超过 128KB 时跳过本拍。
+      // 发出去的永远是最新画面——弱网/编码慢只降帧率，延迟不会越滚越大。
       timer = setInterval(function () {
         if (!stream || !phoneWs || phoneWs.readyState !== 1 || !phoneJoinedFlag) return;
+        if (encoding || phoneWs.bufferedAmount > 128 * 1024) return;
         var vw = video.videoWidth, vh = video.videoHeight;
         if (!vw || !vh) return;
         var scale = 640 / Math.max(vw, vh);
@@ -1883,9 +1890,13 @@
         var h = Math.max(2, Math.round(vh * Math.min(1, scale)));
         if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
         cctx.drawImage(video, 0, 0, w, h);
+        encoding = true;
         canvas.toBlob(function (blob) {
-          if (!blob || !stream) return;
+          if (myGen !== gen) return;
+          if (!blob || !stream) { encoding = false; return; }
           blob.arrayBuffer().then(function (buf) {
+            if (myGen !== gen) return;
+            encoding = false;
             if (!stream || !phoneWs || phoneWs.readyState !== 1) return;
             if (!sentStart) {
               sentStart = true;
@@ -1893,7 +1904,7 @@
               ctx.phoneSend({ t: 'cast-start', w: w, h: h, source: 'camera' });
             }
             phoneSendBin(lcf1Frame(w, h, new Uint8Array(buf)));
-          });
+          }, function () { encoding = false; });
         }, 'image/jpeg', 0.6);
       }, 83);
       media.getVideoTracks()[0].addEventListener('ended', function () {
@@ -1985,6 +1996,7 @@
       '<div class="cast-view-empty"><p>选择「看手机屏幕」或等待手机连接后开始观看。</p>' +
       '<p class="cast-hint">画面与操作都走局域网，不经过任何外部服务器。</p></div>' +
       '<div class="cast-viewer" hidden></div>' +
+      '<div class="cast-view-bottom">' +
       '<div class="cast-view-bar" hidden>' +
       '<span class="cast-view-label"></span>' +
       '<label class="cast-control-toggle"><input type="checkbox" class="cast-control-input" checked>' +
@@ -1996,6 +2008,7 @@
       '<button type="button" class="btn cast-stop-view">停止观看</button>' +
       '</div>' +
       '<input type="text" class="cast-key-input" placeholder="输入文字发送到手机…" hidden>' +
+      '</div>' +
       '</main>' +
       '</div>' +
       '</div>' +
@@ -2283,14 +2296,34 @@
       }
       canvas.addEventListener('pointerup', finish);
       canvas.addEventListener('pointercancel', finish);
+      // 滚轮 → 手机滚动：首个 notch 立即发，其余在 140ms 窗口内合并增量一次滚完。
+      // 连续滚轮各发一条手势会互相取消（dispatchGesture 新取消旧），合并后才跟手。
+      var wheelAcc = 0, wheelTimer = null, wheelPos = null, wheelLastAt = 0;
+      function flushWheel() {
+        var dy = Math.max(-0.45, Math.min(0.45, wheelAcc * 0.0016));
+        wheelAcc = 0;
+        if (!dy || !wheelPos || watching !== 'phone') return;
+        sendInput({ kind: 'swipe', x: wheelPos.x, y: wheelPos.y, x2: wheelPos.x,
+                    y2: Math.min(1, Math.max(0, wheelPos.y - dy)), duration: 120 });
+      }
       canvas.addEventListener('wheel', function (event) {
         if (watching !== 'phone') return;
         event.preventDefault();
         var pos = viewer.norm(event.clientX, event.clientY);
         if (!pos) return;
-        var dy = event.deltaY > 0 ? 0.18 : -0.18;
-        sendInput({ kind: 'swipe', x: pos.x, y: pos.y, x2: pos.x,
-                    y2: Math.min(1, Math.max(0, pos.y - dy)), duration: 220 });
+        wheelPos = pos;
+        wheelAcc += event.deltaY;
+        var now = Date.now();
+        if (!wheelTimer && now - wheelLastAt >= 140) {
+          wheelLastAt = now;
+          flushWheel();
+        } else if (!wheelTimer) {
+          wheelTimer = setTimeout(function () {
+            wheelTimer = null;
+            wheelLastAt = Date.now();
+            flushWheel();
+          }, 140 - (now - wheelLastAt));
+        }
       }, { passive: false });
     }
 
@@ -2302,14 +2335,33 @@
     });
     overlay.querySelector('.cast-stop-view').addEventListener('click', stopWatch);
     /* 预览全屏：CSS 覆盖层实现（安卓 WebView 未实现 onShowCustomView，
-       元素 requestFullscreen 会静默失败），三端一致，Esc 先退全屏再关面板。 */
+       元素 requestFullscreen 会静默失败），三端一致，Esc 先退全屏再关面板。
+       全屏时画面占满整个视口（零内边距），工具条悬浮：有操作即显示，闲置自动淡出。 */
     var viewMain = overlay.querySelector('.cast-view');
     var fullBtn = overlay.querySelector('.cast-full-btn');
+    var barHideTimer = null;
+    function pokeBar() {
+      if (!viewMain.classList.contains('is-full')) return;
+      viewMain.classList.remove('bar-hidden');
+      clearTimeout(barHideTimer);
+      barHideTimer = setTimeout(function () {
+        // 正在输入文字时不隐藏，避免输入框凭空消失。
+        if (document.activeElement === keyInput && !keyInput.hidden) { pokeBar(); return; }
+        viewMain.classList.add('bar-hidden');
+      }, 2600);
+    }
     function setFull(on) {
       viewMain.classList.toggle('is-full', on);
       fullBtn.textContent = on ? '退出全屏' : '全屏';
       fullBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      clearTimeout(barHideTimer);
+      viewMain.classList.remove('bar-hidden');
+      if (on) pokeBar();
     }
+    viewMain.addEventListener('pointermove', pokeBar);
+    viewMain.addEventListener('pointerdown', pokeBar);
+    viewMain.addEventListener('focusin', pokeBar);
+    viewMain.addEventListener('keydown', pokeBar);
     fullBtn.addEventListener('click', function () {
       setFull(!viewMain.classList.contains('is-full'));
     });
@@ -2461,6 +2513,7 @@
       }
       clearTimeout(reconnectTimer);
       clearTimeout(phoneTimer);
+      clearTimeout(barHideTimer);
       if (uiWs) { try { uiWs.close(); } catch (err) { /* ignore */ } uiWs = null; }
       phoneWant = false;
       if (phoneWs) { try { phoneWs.close(); } catch (err) { /* ignore */ } phoneWs = null; }

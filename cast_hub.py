@@ -39,9 +39,11 @@ from pathlib import Path
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 FRAME_MAGIC = b"LCF1"
 MAX_FRAME_BYTES = 8 * 1024 * 1024
-CAPTURE_MAX_WIDTH = 1280
+# 1920：手机浮层捏合放大 / 1:1 查看时小字仍清晰（1280 在 2K 屏上放大即糊）；
+# 静止画面跳发 + 帧 latest-wins，带宽只在画面变化时增加。
+CAPTURE_MAX_WIDTH = 1920
 CAPTURE_FPS = 20
-CAPTURE_QUALITY = 65
+CAPTURE_QUALITY = 70
 INPUT_RATE_LIMIT = 400  # 每秒最多注入事件数，防失控 flooding
 CLIP_MAX_CHARS = 256 * 1024      # clip-set 超长截断
 CHUNK_MAX_BYTES = 512 * 1024     # LCTX 单分片上限
@@ -584,6 +586,7 @@ class _Client:
         self.streaming = False
         self.stream_size = (0, 0)
         self.last_frame: bytes | None = None  # 最近一帧：新订阅者立即补发，静态画面不黑屏
+        self.video_out: bytes | None = None   # 待发给此观看者的最新视频帧（旧帧直接丢弃）
         self.last_input = 0.0
         self.input_count = 0
         self.caps: dict = {}               # phone-caps 上报的能力开关
@@ -621,6 +624,9 @@ class CastHub:
         self.audio_stop = threading.Event()
         self._audio_gen = 0
         self.audio_error = ""        # 最近一次环回采集失败原因（selftest/面板如实展示）
+        self._video_cond = threading.Condition()
+        self._video_pending: set = set()
+        threading.Thread(target=self._video_pump, daemon=True).start()
         threading.Thread(target=self._maintenance, daemon=True).start()
 
     # ---- 配对码：持久化，重启后手机仍能凭原码重连 ----
@@ -865,11 +871,34 @@ class CastHub:
             targets = [c for c in self.clients.values()
                        if c.role == "ui" and c.watching == "phone"
                        and (not c.watch_phone_id or c.watch_phone_id == source.id)]
-        for c in targets:
-            try:
-                c.conn.send_binary(payload)
-            except OSError:
-                c.conn.alive = False
+        # 异步最新帧派发：慢观看者不阻塞手机上行读循环，排队旧帧直接丢弃，延迟不累积。
+        with self._video_cond:
+            for c in targets:
+                c.video_out = payload
+                self._video_pending.add(c)
+            if targets:
+                self._video_cond.notify()
+
+    def _video_pump(self) -> None:
+        """视频帧发送线程：每个观看者只保留最新一帧（latest-wins）。
+
+        观看者 TCP 慢时 send_binary 会阻塞——放在独立线程里，手机上行
+        （摄像头/屏幕帧 + 遥控输入共用连接）永不被观看端拖住。"""
+        while True:
+            with self._video_cond:
+                while not self._video_pending:
+                    self._video_cond.wait()
+                batch = [(c, c.video_out) for c in self._video_pending]
+                for c in self._video_pending:
+                    c.video_out = None
+                self._video_pending.clear()
+            for c, frame in batch:
+                if frame is None or not c.conn.alive:
+                    continue
+                try:
+                    c.conn.send_binary(frame)
+                except OSError:
+                    c.conn.alive = False
 
     def _stream_loop(self, client: _Client, conn: WsConn) -> None:
         """手机帧上传通道：只收二进制帧并转发给观看中的本机页面。"""

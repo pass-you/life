@@ -11571,7 +11571,8 @@ body.modal-open {
 }
 
 /* 预览全屏：CSS 覆盖层（安卓 WebView 不支持元素 requestFullscreen），
-   盖住整个互联面板但低于灯箱等更高层浮层。 */
+   盖住整个互联面板但低于灯箱等更高层浮层。
+   画面占满整个视口（零内边距）；工具条悬浮在画面下方，闲置自动淡出。 */
 .cast-view.is-full {
   position: fixed;
   inset: 0;
@@ -11579,14 +11580,39 @@ body.modal-open {
   max-width: none;
   margin: 0;
   z-index: 1050;
-  background: #120e10;
-  padding: 10px max(12px, env(safe-area-inset-right, 0px))
-    calc(10px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
-  gap: 8px;
+  background: #000;
+  padding: 0;
+  gap: 0;
 }
 
 .cast-view.is-full .cast-viewer {
-  border-radius: 12px;
+  border-radius: 0;
+}
+
+/* 普通模式不产生盒子（bar / 输入框仍是 .cast-view 的直接 flex 项）；
+   全屏时整体悬浮，随 bar-hidden 一起淡出。 */
+.cast-view-bottom {
+  display: contents;
+}
+
+.cast-view.is-full .cast-view-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  position: absolute;
+  left: max(10px, env(safe-area-inset-left, 0px));
+  right: max(10px, env(safe-area-inset-right, 0px));
+  bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  padding: 8px 12px;
+  border-radius: 14px;
+  background: rgba(18, 14, 16, 0.85);
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+
+.cast-view.is-full.bar-hidden .cast-view-bottom {
+  opacity: 0;
+  transform: translateY(10px);
+  pointer-events: none;
 }
 
 .cast-view.is-full .cast-view-bar {

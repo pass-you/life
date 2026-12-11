@@ -39,6 +39,9 @@ class CastWs(
     private var sendBuf: ByteArray? = null
     // 发送队列：生产者（主线程 / 采集线程 / 读线程 pong）只入队，写线程串行消费。
     private val queue = LinkedBlockingQueue<Pair<ByteArray, Int>>()
+    // 视频帧（LCF1）latest-wins 槽：弱网时排队旧画面直接丢弃，只发最新一帧，
+    // 延迟不随时间累积。仅在 queueLock 内读写；文件分片（LCTX）等仍走有序队列。
+    private var pendingVideo: ByteArray? = null
 
     fun start() {
         thread = Thread({ run() }, "cast-ws").apply { isDaemon = true; start() }
@@ -176,21 +179,38 @@ class CastWs(
 
     private fun sendFrame(payload: ByteArray, opcode: Int) {
         if (closed) return
+        if (isVideoFrame(payload, opcode)) {
+            synchronized(queueLock) {
+                pendingVideo = payload
+                queueLock.notifyAll()
+            }
+            return
+        }
         queue.add(Pair(payload, opcode))
         synchronized(queueLock) { queueLock.notifyAll() }
     }
 
+    private fun isVideoFrame(data: ByteArray, opcode: Int): Boolean =
+        opcode == 0x2 && data.size > 8 &&
+            data[0] == 'L'.code.toByte() && data[1] == 'C'.code.toByte() &&
+            data[2] == 'F'.code.toByte() && data[3] == '1'.code.toByte()
+
     private fun writerLoop() {
         while (!closed) {
-            val item = queue.poll()
-            if (item == null) {
-                synchronized(queueLock) {
-                    if (queue.isEmpty() && !closed) {
+            val queued = queue.poll()
+            val item: Pair<ByteArray, Int>? = if (queued != null) queued else synchronized(queueLock) {
+                val v = pendingVideo
+                if (v != null) {
+                    pendingVideo = null
+                    Pair(v, 0x2)
+                } else {
+                    if (!closed) {
                         try { queueLock.wait(1000) } catch (_: InterruptedException) {}
                     }
+                    null
                 }
-                continue
             }
+            if (item == null) continue
             // 握手完成前入队的消息（connect 后立即 send）不能丢：等写者就绪或连接关闭。
             while (output == null && !closed) {
                 try { Thread.sleep(10) } catch (_: InterruptedException) { return }

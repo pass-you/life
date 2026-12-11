@@ -2,8 +2,13 @@ package com.xiexiangyan.lifecalendar
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -14,11 +19,17 @@ import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.ImageView
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
 import java.lang.ref.WeakReference
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /** 网页 → 投屏原生层的事件推送（状态变化回传给 cast.js）。 */
 object CastBridge {
@@ -31,23 +42,39 @@ object CastBridge {
 
 /**
  * 「看电脑」原生浮层：挂在 MainActivity 内容视图上（不申请悬浮窗权限）。
- * 以 ui 角色凭配对码连枢纽，接收电脑屏幕 JPEG 帧；
- * 触摸 = 鼠标（点按左键 / 长按右键 / 拖动按住移动 / 双指滚动），
- * 底部工具条提供键盘输入与返回。电脑侧「允许操作」关闭时只看不控。
+ * 以 ui 角色凭配对码连枢纽，接收电脑屏幕 JPEG 帧。
+ *
+ * 手势借鉴 RustDesk 触屏模式：画面变换与鼠标操作分离——
+ *   单指点按 = 左键；单指按住拖动 = 按住左键拖动；长按 = 右键；
+ *   双指捏合 = 缩放画面、双指拖动 = 平移画面（放大后单指照常精准点击）；
+ *   三指上下滑 = 滚轮。
+ * 显示：沉浸式全屏（隐藏状态栏/导航栏）+ 默认横屏铺满 16:9 画面，可切回竖屏；
+ * 工具条可收起，提供 键盘/手势说明/缩放/适应/1:1/旋转/退出。
+ * 电脑侧「允许操作」关闭时只看不控（缩放平移仍可用）。
  */
 object CastOverlay {
     private var activityRef: WeakReference<Activity>? = null
     private var root: FrameLayout? = null
     @Volatile private var ws: CastWs? = null
     private var reconnectRunnable: Runnable? = null
-    private var imageView: ImageView? = null
+    private var screenView: View? = null
     private var statusView: TextView? = null
+    private var zoomLabel: TextView? = null
+    private var rotateBtn: TextView? = null
     private var controlAllowed = false
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var frameW = 0
-    private var frameH = 0
+    @Volatile private var frameW = 0
+    @Volatile private var frameH = 0
+    @Volatile private var bitmap: Bitmap? = null
     private var decoding = false
     private var pendingFrame: ByteArray? = null
+
+    // 画面变换（仅主线程读写）：zoom 相对「适应窗口」倍率，pan 为视图像素偏移。
+    private var zoom = 1f
+    private var panX = 0f
+    private var panY = 0f
+    private val drawMatrix = Matrix()
+    private val drawPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
     fun attach(activity: Activity) {
         activityRef = WeakReference(activity)
@@ -66,21 +93,120 @@ object CastOverlay {
         controlAllowed = on
     }
 
+    private fun fitScale(): Float {
+        val v = screenView ?: return 1f
+        if (frameW <= 0 || frameH <= 0 || v.width <= 0 || v.height <= 0) return 1f
+        return minOf(v.width.toFloat() / frameW, v.height.toFloat() / frameH)
+    }
+
+    /** [scale, offsetX, offsetY]：画面在视图里的实际缩放与左上角。 */
+    private fun imageRect(): FloatArray? {
+        val v = screenView ?: return null
+        if (frameW <= 0 || frameH <= 0 || v.width <= 0 || v.height <= 0) return null
+        val s = fitScale() * zoom
+        val ox = (v.width - frameW * s) / 2 + panX
+        val oy = (v.height - frameH * s) / 2 + panY
+        return floatArrayOf(s, ox, oy)
+    }
+
+    private fun clampPan() {
+        val v = screenView ?: return
+        val s = fitScale() * zoom
+        val maxPanX = maxOf(0f, (frameW * s - v.width) / 2)
+        val maxPanY = maxOf(0f, (frameH * s - v.height) / 2)
+        panX = panX.coerceIn(-maxPanX, maxPanX)
+        panY = panY.coerceIn(-maxPanY, maxPanY)
+    }
+
+    private fun refreshTransform() {
+        clampPan()
+        zoomLabel?.text = ((fitScale() * zoom * 100).roundToInt()).toString() + "%"
+        screenView?.invalidate()
+    }
+
+    /** 以视图点 (cx, cy) 为锚点缩放：锚点下的画面内容保持不动。 */
+    private fun zoomAt(cx: Float, cy: Float, factor: Float) {
+        val rect = imageRect() ?: return
+        val fit = fitScale()
+        val minZoom = minOf(1f, 1f / fit)
+        val ix = (cx - rect[1]) / rect[0]
+        val iy = (cy - rect[2]) / rect[0]
+        zoom = (zoom * factor).coerceIn(minZoom, 12f)
+        val v = screenView ?: return
+        val s = fit * zoom
+        panX = cx - ix * s - (v.width - frameW * s) / 2
+        panY = cy - iy * s - (v.height - frameH * s) / 2
+        refreshTransform()
+    }
+
+    private fun resetView() {
+        zoom = 1f; panX = 0f; panY = 0f
+        refreshTransform()
+    }
+
+    /** 1:1：画面像素与屏幕像素一一对应（看小字最清晰）。 */
+    private fun nativeScale() {
+        screenView ?: return
+        val fit = fitScale()
+        zoom = (1f / fit).coerceIn(minOf(1f, 1f / fit), 12f)
+        panX = 0f; panY = 0f
+        refreshTransform()
+    }
+
+    /** 视图坐标 → 画面归一化坐标；落在画面外（黑边）返回 null，不注入。 */
+    private fun imageNorm(x: Float, y: Float): DoubleArray? {
+        val rect = imageRect() ?: return null
+        val nx = ((x - rect[1]) / (frameW * rect[0])).toDouble()
+        val ny = ((y - rect[2]) / (frameH * rect[0])).toDouble()
+        if (nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0) return null
+        return doubleArrayOf(nx, ny)
+    }
+
+    private fun dp(activity: Activity, value: Int): Int =
+        (value * activity.resources.displayMetrics.density).roundToInt()
+
     @SuppressLint("ClickableViewAccessibility")
     fun show(address: String, code: String, accent: Int) {
         val activity = activityRef?.get() ?: return
         if (root != null) return
         val container = activity.findViewById<ViewGroup>(android.R.id.content)
+        val accentColor = accent or 0xFF000000.toInt()
+
+        // 沉浸式全屏 + 默认横屏：16:9 电脑画面铺满手机长边，显示面积最大化。
+        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        WindowCompat.setDecorFitsSystemWindows(activity.window, false)
+        WindowInsetsControllerCompat(activity.window, activity.window.decorView).apply {
+            hide(WindowInsetsCompat.Type.systemBars())
+            systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
 
         val overlay = FrameLayout(activity)
         overlay.setBackgroundColor(Color.parseColor("#1c1719"))
         overlay.isClickable = true  // 吞掉触摸，不落到下层网页
+        overlay.keepScreenOn = true
 
-        val image = ImageView(activity)
-        image.scaleType = ImageView.ScaleType.FIT_CENTER
-        overlay.addView(image, FrameLayout.LayoutParams(
+        zoom = 1f; panX = 0f; panY = 0f
+
+        val screen = object : View(activity) {
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val bmp = bitmap ?: return
+                val rect = imageRect() ?: return
+                drawMatrix.reset()
+                drawMatrix.postScale(rect[0], rect[0])
+                drawMatrix.postTranslate(rect[1], rect[2])
+                canvas.drawBitmap(bmp, drawMatrix, drawPaint)
+            }
+
+            override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                super.onSizeChanged(w, h, oldw, oldh)
+                refreshTransform()
+            }
+        }
+        overlay.addView(screen, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        imageView = image
+        screenView = screen
 
         val status = TextView(activity)
         status.setTextColor(Color.WHITE)
@@ -89,48 +215,159 @@ object CastOverlay {
         val statusLp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         statusLp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        statusLp.topMargin = 24
+        statusLp.topMargin = dp(activity, 12)
         overlay.addView(status, statusLp)
         statusView = status
 
-        // 底部工具条：键盘输入 + 关闭
-        val bar = LinearLayout(activity)
-        bar.orientation = LinearLayout.HORIZONTAL
-        bar.gravity = Gravity.CENTER_VERTICAL
-        bar.setPadding(24, 12, 24, 12)
-        bar.setBackgroundColor(Color.parseColor("#241d20"))
+        // 手势说明卡片：点任意处关闭。
+        val help = TextView(activity)
+        help.text = "单指点按 = 左键单击    双击 = 双击左键\n" +
+            "单指按住拖动 = 按住左键拖动（滚动页面 / 框选）\n" +
+            "长按 = 右键\n" +
+            "双指捏合 = 缩放画面    双指拖动 = 平移画面\n" +
+            "三指上下滑 = 滚轮\n\n" +
+            "放大画面后单指照常精准点击；点任意处关闭本说明"
+        help.setTextColor(Color.WHITE)
+        help.textSize = 14f
+        help.setLineSpacing(dp(activity, 4).toFloat(), 1f)
+        help.setBackgroundColor(Color.parseColor("#E6241d20"))
+        help.setPadding(dp(activity, 20), dp(activity, 16), dp(activity, 20), dp(activity, 16))
+        help.visibility = View.GONE
+        help.setOnClickListener { help.visibility = View.GONE }
+        val helpLp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        helpLp.gravity = Gravity.CENTER
+        overlay.addView(help, helpLp)
+
+        // 底部工具条（可横向滚动容纳全部按钮）+ 输入行。
+        val bottom = LinearLayout(activity)
+        bottom.orientation = LinearLayout.VERTICAL
+        bottom.setBackgroundColor(Color.parseColor("#241d20"))
+
+        val inputRow = LinearLayout(activity)
+        inputRow.orientation = LinearLayout.HORIZONTAL
+        inputRow.gravity = Gravity.CENTER_VERTICAL
+        inputRow.setPadding(dp(activity, 12), dp(activity, 6), dp(activity, 12), 0)
+        inputRow.visibility = View.GONE
         val input = EditText(activity)
         input.hint = "输入文字发送到电脑…"
         input.setTextColor(Color.WHITE)
         input.setHintTextColor(Color.parseColor("#8a7a80"))
         input.setBackgroundColor(Color.parseColor("#332a2e"))
-        input.setPadding(20, 14, 20, 14)
+        input.setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
         input.textSize = 13f
         input.imeOptions = EditorInfo.IME_ACTION_SEND
         input.setSingleLine()
-        val inputLp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        bar.addView(input, inputLp)
-        val close = TextView(activity)
-        close.text = "退出"
-        // hub/桥传来的 accent 是不带 alpha 的 RGB，直接 setTextColor 会全透明不可见。
-        close.setTextColor(accent or 0xFF000000.toInt())
-        close.textSize = 14f
-        close.setPadding(32, 14, 16, 14)
-        close.setOnClickListener { hide() }
-        bar.addView(close, LinearLayout.LayoutParams(
+        inputRow.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val sendBtn = TextView(activity)
+        sendBtn.text = "发送"
+        sendBtn.setTextColor(accentColor)
+        sendBtn.textSize = 14f
+        sendBtn.setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 6), dp(activity, 8))
+        fun sendInputText() {
+            val text = input.text.toString()
+            if (text.isNotEmpty()) {
+                sendInput(JSONObject().put("kind", "text").put("text", text))
+                input.setText("")
+            }
+        }
+        sendBtn.setOnClickListener { sendInputText() }
+        inputRow.addView(sendBtn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        val barLp = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        barLp.gravity = Gravity.BOTTOM
-        overlay.addView(bar, barLp)
+        bottom.addView(inputRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        input.setOnEditorActionListener { v, actionId, _ ->
+        val barScroll = HorizontalScrollView(activity)
+        barScroll.isHorizontalScrollBarEnabled = false
+        val bar = LinearLayout(activity)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.gravity = Gravity.CENTER_VERTICAL
+        bar.setPadding(dp(activity, 8), dp(activity, 4), dp(activity, 8), dp(activity, 6))
+        barScroll.addView(bar, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        bottom.addView(barScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        fun barButton(label: String, color: Int = Color.WHITE, onClick: () -> Unit): TextView {
+            val btn = TextView(activity)
+            btn.text = label
+            btn.setTextColor(color)
+            btn.textSize = 13.5f
+            btn.setPadding(dp(activity, 12), dp(activity, 8), dp(activity, 12), dp(activity, 8))
+            btn.setOnClickListener { onClick() }
+            bar.addView(btn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            return btn
+        }
+
+        // 收起后的小圆钮：点按重新展开工具条。
+        val expand = TextView(activity)
+        expand.text = "☰"
+        expand.setTextColor(accentColor)
+        expand.textSize = 18f
+        expand.setBackgroundColor(Color.parseColor("#B3241d20"))
+        expand.setPadding(dp(activity, 12), dp(activity, 8), dp(activity, 12), dp(activity, 8))
+        expand.visibility = View.GONE
+        val expandLp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        expandLp.gravity = Gravity.BOTTOM or Gravity.END
+        expandLp.rightMargin = dp(activity, 10)
+        expandLp.bottomMargin = dp(activity, 10)
+        expand.setOnClickListener {
+            bottom.visibility = View.VISIBLE
+            expand.visibility = View.GONE
+        }
+
+        barButton("键盘") {
+            inputRow.visibility = if (inputRow.visibility == View.GONE) View.VISIBLE else View.GONE
+            if (inputRow.visibility == View.VISIBLE) input.requestFocus()
+        }
+        barButton("手势") {
+            help.visibility = if (help.visibility == View.GONE) View.VISIBLE else View.GONE
+        }
+        barButton("−") {
+            val v = screenView ?: return@barButton
+            zoomAt(v.width / 2f, v.height / 2f, 1f / 1.25f)
+        }
+        val zl = TextView(activity)
+        zl.setTextColor(Color.parseColor("#c9bfc3"))
+        zl.textSize = 12.5f
+        zl.setPadding(dp(activity, 4), 0, dp(activity, 4), 0)
+        bar.addView(zl, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        zoomLabel = zl
+        barButton("+") {
+            val v = screenView ?: return@barButton
+            zoomAt(v.width / 2f, v.height / 2f, 1.25f)
+        }
+        barButton("适应") { resetView() }
+        barButton("1:1") { nativeScale() }
+        val rotate = barButton("竖屏") {
+            val landscape = activity.requestedOrientation !=
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            activity.requestedOrientation = if (landscape)
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            rotateBtn?.text = if (landscape) "横屏" else "竖屏"
+        }
+        rotateBtn = rotate
+        barButton("收起") {
+            bottom.visibility = View.GONE
+            inputRow.visibility = View.GONE
+            expand.visibility = View.VISIBLE
+        }
+        barButton("退出", accentColor) { hide() }
+
+        val bottomLp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        bottomLp.gravity = Gravity.BOTTOM
+        overlay.addView(bottom, bottomLp)
+        overlay.addView(expand, expandLp)
+        refreshTransform()
+
+        input.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEND) {
-                val text = v.text.toString()
-                if (text.isNotEmpty()) {
-                    sendInput(JSONObject().put("kind", "text").put("text", text))
-                    v.text = ""
-                }
+                sendInputText()
                 true
             } else false
         }
@@ -147,67 +384,137 @@ object CastOverlay {
             } else false
         }
 
-        // 触摸 → 鼠标：单指按下拖动 = 按住左键移动；长按 = 右键；双指 = 滚轮。
+        // ---- 手势状态机（RustDesk 触屏模式）----
+        // 单指：按下即按住左键（点按=单击，拖动=按住拖动）；长按先抬起左键再发右键。
+        // 双指：捏合缩放 + 平移画面（进入前抬起左键，取消单击/长按）。
+        // 三指：上下滑 = 滚轮。多指结束后剩余手指不再触发点击，直到全部抬起。
         var downX = 0f; var downY = 0f
-        var moved = false; var longPressed = false; var multi = false
-        var lastY = 0f
+        var moved = false; var longPressed = false
+        var leftHeld = false
+        var multi = false          // 双指及以上：画面变换 / 滚轮
+        var suppressTap = false    // 多指收尾：忽略剩余单指
+        var pinchDist = 0f; var pinchX = 0f; var pinchY = 0f
+        var wheelY = 0f; var wheelAcc = 0f
+        val slop = dp(activity, 10)
         val longPress = Runnable {
-            if (!moved && !multi && controlAllowed) {
+            if (!moved && !multi && !suppressTap) {
                 longPressed = true
-                sendInput(JSONObject().put("kind", "click").put("button", 2))
+                if (controlAllowed) {
+                    if (leftHeld) {
+                        leftHeld = false
+                        sendInput(JSONObject().put("kind", "up").put("button", 0))
+                    }
+                    val norm = imageNorm(downX, downY)
+                    if (norm != null) {
+                        sendInput(JSONObject().put("kind", "click").put("button", 2)
+                            .put("x", norm[0]).put("y", norm[1]))
+                    }
+                }
             }
         }
-        image.setOnTouchListener { v, event ->
+        fun releaseLeft() {
+            if (leftHeld) {
+                leftHeld = false
+                if (controlAllowed) sendInput(JSONObject().put("kind", "up").put("button", 0))
+            }
+        }
+        fun pinchBaseline(event: MotionEvent) {
+            pinchDist = hypot(event.getX(0) - event.getX(1), event.getY(0) - event.getY(1))
+            pinchX = (event.getX(0) + event.getX(1)) / 2
+            pinchY = (event.getY(0) + event.getY(1)) / 2
+        }
+        fun avgY(event: MotionEvent): Float {
+            var sum = 0f
+            for (i in 0 until event.pointerCount) sum += event.getY(i)
+            return sum / event.pointerCount
+        }
+        screen.setOnTouchListener { _, event ->
             if (frameW <= 0 || frameH <= 0) return@setOnTouchListener true
-            val norm = imageNorm(v as ImageView, event.x, event.y)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = event.x; downY = event.y
-                    moved = false; longPressed = false; multi = false
-                    mainHandler.postDelayed(longPress, 550)
+                    moved = false; longPressed = false; multi = false; suppressTap = false
+                    mainHandler.postDelayed(longPress, 450)
+                    val norm = imageNorm(event.x, event.y)
                     if (controlAllowed && norm != null) {
                         sendInput(JSONObject().put("kind", "move").put("x", norm[0]).put("y", norm[1]))
                         sendInput(JSONObject().put("kind", "down").put("button", 0))
+                        leftHeld = true
                     }
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
-                    multi = true
                     mainHandler.removeCallbacks(longPress)
-                    lastY = event.getY(event.actionIndex)
-                    // 双指滚轮前彻底取消单击/长按状态：清长按标记，避免抬起时补发左键 up。
+                    releaseLeft()
                     moved = true
-                    if (controlAllowed) sendInput(JSONObject().put("kind", "up").put("button", 0))
+                    multi = true
+                    if (event.pointerCount == 2) {
+                        pinchBaseline(event)
+                    } else {
+                        wheelY = avgY(event); wheelAcc = 0f
+                    }
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (multi) {
-                        if (event.pointerCount >= 2) {
-                            val y = event.getY(0)
-                            val dy = y - lastY
-                            lastY = y
-                            if (controlAllowed && kotlin.math.abs(dy) > 2) {
-                                sendInput(JSONObject().put("kind", "wheel")
-                                    .put("dy", (dy * 3).toInt()))
+                        if (event.pointerCount >= 3) {
+                            // 三指滚轮：每 24px 折算一格（WHEEL_DELTA=120），
+                            // 手指下滑 = 内容向上滚（负 delta），与遥控页签一致。
+                            val y = avgY(event)
+                            wheelAcc += y - wheelY
+                            wheelY = y
+                            while (abs(wheelAcc) >= 24) {
+                                if (controlAllowed) {
+                                    sendInput(JSONObject().put("kind", "wheel")
+                                        .put("dy", if (wheelAcc > 0) -120 else 120))
+                                }
+                                wheelAcc += if (wheelAcc > 0) -24f else 24f
                             }
+                        } else if (event.pointerCount == 2) {
+                            val dist = hypot(event.getX(0) - event.getX(1),
+                                event.getY(0) - event.getY(1))
+                            val mx = (event.getX(0) + event.getX(1)) / 2
+                            val my = (event.getY(0) + event.getY(1)) / 2
+                            if (pinchDist > 0 && dist > 0) zoomAt(mx, my, dist / pinchDist)
+                            panX += mx - pinchX
+                            panY += my - pinchY
+                            pinchDist = dist; pinchX = mx; pinchY = my
+                            refreshTransform()
                         }
-                    } else {
-                        if (kotlin.math.abs(event.x - downX) + kotlin.math.abs(event.y - downY) > 12) {
+                    } else if (!suppressTap) {
+                        if (abs(event.x - downX) + abs(event.y - downY) > slop) {
                             moved = true
                             mainHandler.removeCallbacks(longPress)
                         }
-                        if (controlAllowed && norm != null && !longPressed) {
-                            sendInput(JSONObject().put("kind", "move")
-                                .put("x", norm[0]).put("y", norm[1]))
+                        if (controlAllowed && leftHeld && !longPressed) {
+                            val norm = imageNorm(event.x, event.y)
+                            if (norm != null) {
+                                sendInput(JSONObject().put("kind", "move")
+                                    .put("x", norm[0]).put("y", norm[1]))
+                            }
                         }
                     }
                 }
                 MotionEvent.ACTION_POINTER_UP -> {
-                    if (event.pointerCount <= 2) multi = false
+                    val remaining = event.pointerCount - 1
+                    if (remaining == 2) {
+                        // 三指 → 双指：重建捏合基线（抬起的手指可能参与均值）。
+                        wheelAcc = 0f
+                        val i = event.actionIndex
+                        val a = if (i == 0) 1 else 0
+                        val b = if (i <= 1) 2 else 1
+                        pinchDist = hypot(event.getX(a) - event.getX(b),
+                            event.getY(a) - event.getY(b))
+                        pinchX = (event.getX(a) + event.getX(b)) / 2
+                        pinchY = (event.getY(a) + event.getY(b)) / 2
+                    } else if (remaining == 1) {
+                        // 双指 → 单指：剩余手指只收尾，不再触发点击/拖动。
+                        multi = false
+                        suppressTap = true
+                    }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(longPress)
-                    if (controlAllowed && !longPressed) {
-                        sendInput(JSONObject().put("kind", "up").put("button", 0))
-                    }
+                    releaseLeft()
+                    multi = false; suppressTap = false
                 }
             }
             true
@@ -263,19 +570,6 @@ object CastOverlay {
         connect()
     }
 
-    /** 把视图坐标换算成画面归一化坐标（FIT_CENTER 有黑边，需扣除）。 */
-    private fun imageNorm(view: ImageView, x: Float, y: Float): DoubleArray? {
-        if (frameW <= 0 || frameH <= 0) return null
-        val vw = view.width.toFloat(); val vh = view.height.toFloat()
-        if (vw <= 0 || vh <= 0) return null
-        val scale = minOf(vw / frameW, vh / frameH)
-        val dw = frameW * scale; val dh = frameH * scale
-        val ox = (vw - dw) / 2; val oy = (vh - dh) / 2
-        val nx = ((x - ox) / dw).toDouble().coerceIn(0.0, 1.0)
-        val ny = ((y - oy) / dh).toDouble().coerceIn(0.0, 1.0)
-        return doubleArrayOf(nx, ny)
-    }
-
     private fun sendInput(payload: JSONObject) {
         ws?.sendJson(payload.put("t", "input").put("target", "pc"))
     }
@@ -297,11 +591,14 @@ object CastOverlay {
                 }
                 try {
                     if (frame.size < 9 || frame[0] != 'L'.code.toByte()) continue
-                    frameW = ((frame[4].toInt() and 0xFF) shl 8) or (frame[5].toInt() and 0xFF)
-                    frameH = ((frame[6].toInt() and 0xFF) shl 8) or (frame[7].toInt() and 0xFF)
+                    val w = ((frame[4].toInt() and 0xFF) shl 8) or (frame[5].toInt() and 0xFF)
+                    val h = ((frame[6].toInt() and 0xFF) shl 8) or (frame[7].toInt() and 0xFF)
                     val bmp = BitmapFactory.decodeByteArray(frame, 8, frame.size - 8) ?: continue
                     mainHandler.post {
-                        imageView?.setImageBitmap(bmp)
+                        val sizeChanged = w != frameW || h != frameH
+                        frameW = w; frameH = h
+                        bitmap = bmp
+                        if (sizeChanged) refreshTransform() else screenView?.invalidate()
                         statusView?.visibility = View.GONE
                     }
                 } catch (_: Exception) {}
@@ -323,9 +620,21 @@ object CastOverlay {
         ws = null
         val overlay = root
         root = null
-        imageView = null
+        screenView = null
         statusView = null
+        zoomLabel = null
+        rotateBtn = null
+        bitmap = null
         frameW = 0; frameH = 0
+        zoom = 1f; panX = 0f; panY = 0f
+        val activity = activityRef?.get()
+        if (activity != null) {
+            // 恢复系统栏与竖屏默认，回到正常网页布局。
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            WindowCompat.setDecorFitsSystemWindows(activity.window, true)
+            WindowInsetsControllerCompat(activity.window, activity.window.decorView)
+                .show(WindowInsetsCompat.Type.systemBars())
+        }
         if (overlay != null) {
             mainHandler.post {
                 (overlay.parent as? ViewGroup)?.removeView(overlay)
