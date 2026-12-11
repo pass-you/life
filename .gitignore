@@ -8,6 +8,9 @@
 
 # 本地音乐库：音频本体永不进 git（元数据在 MD 里）
 /*.music/
+
+# 书架：书本体永不进 git（元数据在 MD 里）
+/*.ebooks/
 .cache/
 .tmp/
 __pycache__/

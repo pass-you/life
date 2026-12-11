@@ -54,16 +54,22 @@ ASSET_DIR_RE = re.compile(r"^[^\\/]{1,80}\.assets$")
 ASSET_MAX_BYTES = 8 * 1024 * 1024
 DATA_URI_RE = re.compile(r"^data:image/[a-z0-9.+-]+;base64,", re.I)
 
-# ---- 本地音乐库（<MD名>.music/ 文件夹，音频永不进 git） ----
+# ---- 本地媒体库（<MD名>.music/ 音频、<MD名>.ebooks/ 书籍，本体永不进 git） ----
+# 书籍库内部分类：ebooks/ 书籍本体、pictures/ 封面；旧分类 files/covers 与平铺文件仍可读（迁移由前端做）。
 MUSIC_MIME = {
     ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac",
     ".flac": "audio/flac", ".ogg": "audio/ogg", ".opus": "audio/ogg",
     ".wav": "audio/wav", ".webm": "audio/webm",
     ".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+    ".epub": "application/epub+zip", ".pdf": "application/pdf",
+    ".mobi": "application/x-mobipocket-ebook", ".azw3": "application/vnd.amazon.ebook",
+    ".fb2": "application/x-fictionbook+xml", ".cbz": "application/vnd.comicbook+zip",
+    ".txt": "text/plain", ".md": "text/markdown",
 }
 MUSIC_NAME_RE = re.compile(
-    r"^[0-9a-f]{16}\.(?:mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)$")
-MUSIC_DIR_RE = re.compile(r"^[^\\/]{1,80}\.music$")
+    r"^[0-9a-f]{16}\.(?:mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp"
+    r"|epub|pdf|mobi|azw3|fb2|cbz|txt|md)$")
+MUSIC_DIR_RE = re.compile(r"^[^\\/]{1,80}\.music$|^[^\\/]{1,80}\.ebooks(?:/(?:ebooks|pictures|files|covers))?$")
 LAN_PORT_DEFAULT = 8766
 MUSIC_KEY_FILE = BASE_DIR / ".run" / "music-key"
 CAST_CODE_FILE = BASE_DIR / ".run" / "cast-code"
@@ -335,15 +341,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": error}, head_only, extra=self.music_cors())
                 return
             files = {}
-            dir_name = folder.name
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            dir_name = (query.get("dir") or [""])[0]
             for base in music_base_dirs():
                 folder = base / dir_name
                 if not folder.is_dir():
                     continue
                 for entry in folder.iterdir():
                     if entry.is_file() and MUSIC_NAME_RE.match(entry.name):
-                        files.setdefault(entry.name, entry.stat().st_size)
-            files = [{"name": name, "size": size} for name, size in sorted(files.items())]
+                        # sub 标记所在子目录；根平铺为 ''（前端据此触发迁移）。
+                        files.setdefault(entry.name, {"size": entry.stat().st_size, "sub": ""})
+                    elif entry.is_dir() and entry.name in ("ebooks", "pictures", "files", "covers"):
+                        for sub in entry.iterdir():
+                            if sub.is_file() and MUSIC_NAME_RE.match(sub.name):
+                                files.setdefault(sub.name, {"size": sub.stat().st_size, "sub": entry.name})
+            files = [{"name": name, "size": info["size"], "sub": info["sub"]}
+                     for name, info in sorted(files.items())]
             body = json.dumps({"ok": True, "files": files}, ensure_ascii=False).encode("utf-8")
             self.send_bytes(200, body, "application/json; charset=utf-8", "no-store",
                             head_only, compress=True, extra=self.music_cors())
@@ -356,11 +369,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": error or "缺少文件名"}, head_only, extra=self.music_cors())
                 return
             if not target.is_file():
-                for base in music_base_dirs()[1:]:
-                    candidate = base / target.parent.name / target.name
-                    if candidate.is_file():
-                        target = candidate
+                # 跨基目录 / 跨布局兜底：新旧分类与根平铺都找（对端可能仍是旧布局）。
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                rel_dir = (query.get("dir") or [""])[0]
+                stem = re.sub(r"/(?:ebooks|pictures|files|covers)$", "", rel_dir)
+                if stem.endswith(".ebooks") and stem != rel_dir:
+                    cover = target.suffix.lower() in (".jpg", ".png", ".webp")
+                    rel_dirs = [stem + ("/pictures" if cover else "/ebooks"),
+                                stem + ("/covers" if cover else "/files"), stem]
+                else:
+                    rel_dirs = [rel_dir]
+                found = None
+                for base in music_base_dirs():
+                    for rd in rel_dirs:
+                        candidate = base / rd / target.name
+                        if candidate.is_file():
+                            found = candidate
+                            break
+                    if found:
                         break
+                if found:
+                    target = found
             self.serve_music_file(target, head_only)
             return
         self.send_json(404, {"error": "not found"}, head_only)
@@ -504,6 +533,12 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             removed += removed_here
+        if payload.get("pruneEmpty") and re.search(r"\.ebooks/(?:files|covers)$", directory):
+            for base in music_base_dirs():
+                try:
+                    (base / directory).rmdir()  # 只删空目录；非空抛 OSError 忽略
+                except OSError:
+                    pass
         self.send_json(200, {"ok": True, "removed": removed})
 
     def local_only(self, what: str) -> bool:

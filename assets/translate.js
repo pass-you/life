@@ -250,10 +250,66 @@ window.LifeTranslate = (function () {
     return /^(text|search|url|email|tel|password|number|)$/.test(el.type || '');
   }
 
+  /* 同源 iframe（阅读器 EPUB 正文等）里的选区：宿主 getSelection 看不到。
+   * foliate-js 的 iframe 藏在 closed shadow root 里，DOM 查询扫不到，
+   * 由 attachFrame 登记窗口；再兜底扫描 light DOM 的 iframe 链。 */
+  const frameWindows = new Set();
+
+  function frameSelection(w) {
+    let sel = null;
+    try { sel = w.getSelection(); } catch (err) { return null; } // 跨源窗口
+    if (sel && sel.rangeCount && !sel.isCollapsed && sel.toString().trim()) {
+      return { win: w, sel: sel };
+    }
+    return null;
+  }
+
+  function findSelection() {
+    const own = window.getSelection();
+    if (own && own.rangeCount && !own.isCollapsed && own.toString().trim()) {
+      return { win: window, sel: own };
+    }
+    for (const w of frameWindows) {
+      if (w.closed) { frameWindows.delete(w); continue; }
+      const hit = frameSelection(w);
+      if (hit) return hit;
+    }
+    const stack = [window];
+    while (stack.length) {
+      const w = stack.pop();
+      let frames;
+      try { frames = w.document.querySelectorAll('iframe'); } catch (err) { continue; }
+      for (let i = 0; i < frames.length; i++) {
+        let cw = null;
+        try { cw = frames[i].contentWindow; } catch (err) { continue; }
+        if (!cw) continue;
+        const hit = frameSelection(cw);
+        if (hit) return hit;
+        stack.push(cw);
+      }
+    }
+    return null;
+  }
+
+  // iframe 视口坐标 → 宿主视口坐标：沿 frameElement 链累加偏移。
+  function toHostRect(rect, win) {
+    let left = rect.left, top = rect.top, w = win;
+    while (w && w !== window && w.frameElement) {
+      const r = w.frameElement.getBoundingClientRect();
+      left += r.left;
+      top += r.top;
+      w = w.parent;
+    }
+    return { left: left, top: top, right: left + rect.width, bottom: top + rect.height,
+      width: rect.width, height: rect.height };
+  }
+
   // 记录唤起时刻的选区：input/textarea 用 selectionStart/End，
   // 富文本（Vditor）与页面文本用 Range；替换译文时按原路写回。
+  // 阅读器正文在同源 iframe 里：选区取自子窗口，坐标换算回宿主；
+  // 书籍正文只读，不提供「替换原文」（ctx 不带 el/editable）。
   function captureContext() {
-    const ctx = { el: null, start: 0, end: 0, range: null, editable: null, text: '' };
+    const ctx = { el: null, start: 0, end: 0, range: null, editable: null, text: '', win: null };
     const ae = document.activeElement;
     if (isTextInput(ae) && ae.selectionStart != null && ae.selectionEnd > ae.selectionStart) {
       ctx.el = ae;
@@ -262,14 +318,17 @@ window.LifeTranslate = (function () {
       ctx.text = ae.value.slice(ctx.start, ctx.end);
       return ctx;
     }
-    const sel = window.getSelection();
-    if (sel && sel.rangeCount && !sel.isCollapsed && sel.toString().trim()) {
-      ctx.range = sel.getRangeAt(0).cloneRange();
-      ctx.text = sel.toString();
-      let node = sel.anchorNode;
-      while (node) {
-        if (node.nodeType === 1 && node.isContentEditable) { ctx.editable = node; break; }
-        node = node.parentNode;
+    const found = findSelection();
+    if (found) {
+      ctx.range = found.sel.getRangeAt(0).cloneRange();
+      ctx.text = found.sel.toString();
+      ctx.win = found.win;
+      if (found.win === window) {
+        let node = found.sel.anchorNode;
+        while (node) {
+          if (node.nodeType === 1 && node.isContentEditable) { ctx.editable = node; break; }
+          node = node.parentNode;
+        }
       }
     }
     return ctx;
@@ -476,6 +535,7 @@ window.LifeTranslate = (function () {
     if (!card) return;
     const el = card;
     card = null;
+    clearTimeout(selectionTimer); // 收起卡片时取消未触发的气泡防抖，避免 Esc 后气泡回弹
     el.remove();
     document.removeEventListener('pointerdown', onCardOutside, true);
     document.removeEventListener('keydown', onCardKey, true);
@@ -490,7 +550,30 @@ window.LifeTranslate = (function () {
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       closeCard();
+    }
+  }
+
+  // iframe 内的按键不冒泡到宿主 document，但浏览器的「未消费按键重派发」会把
+  // iframe 没 preventDefault 的键（Esc / 方向键 / 空格）再发一遍给宿主，
+  // 导致阅读器的 Esc 在卡片自己关掉之后又把阅读器关了。
+  // 卡片打开期间在已桥接的正文文档里拦下这些键：Esc 只收卡片；
+  // 方向键 / 空格 / PageUp / PageDown 在焦点不在输入控件时也不许穿透翻页。
+  function onFrameKeyWhileCard(event) {
+    if (!card) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      closeCard();
+      return;
+    }
+    const el = event.target;
+    const typing = el && el.closest && el.closest('input, textarea, select, [contenteditable]');
+    if (!typing && (event.key === 'ArrowLeft' || event.key === 'ArrowRight' ||
+        event.key === 'PageUp' || event.key === 'PageDown' || event.key === ' ')) {
+      event.preventDefault();
     }
   }
 
@@ -521,7 +604,7 @@ window.LifeTranslate = (function () {
 
     // 定位：优先贴着选区 / 输入框下方，放不下就翻到上方，始终留在视口内。
     let anchor = null;
-    if (ctx.range) anchor = ctx.range.getBoundingClientRect();
+    if (ctx.range) anchor = toHostRect(ctx.range.getBoundingClientRect(), ctx.win || window);
     else if (ctx.el && ctx.el.isConnected) anchor = ctx.el.getBoundingClientRect();
     const w = el.offsetWidth;
     const h = el.offsetHeight;
@@ -550,12 +633,14 @@ window.LifeTranslate = (function () {
 
   function showBubbleForSelection() {
     hideBubble();
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || !sel.rangeCount || !sel.toString().trim()) return;
+    if (card) return; // 卡片开着时不再弹气泡：否则 Esc 收卡片后残留气泡又吞一次 Esc
+    const found = findSelection();
+    if (!found) return;
+    const sel = found.sel;
     const anchorNode = sel.anchorNode && sel.anchorNode.nodeType === 1
       ? sel.anchorNode : sel.anchorNode && sel.anchorNode.parentNode;
     if (anchorNode && anchorNode.closest && anchorNode.closest('.tr-card, .tr-modal, .tr-bubble')) return;
-    const rect = sel.getRangeAt(0).getBoundingClientRect();
+    const rect = toHostRect(sel.getRangeAt(0).getBoundingClientRect(), found.win);
     if (!rect || (rect.width === 0 && rect.height === 0)) return;
     // 选区滚出视口时不显示：避免点气泡触发 scrollIntoView 把页面拽走。
     if (rect.bottom < 0 || rect.top > window.innerHeight) return;
@@ -581,11 +666,12 @@ window.LifeTranslate = (function () {
   }
 
   let selectionTimer = 0;
-  document.addEventListener('selectionchange', function () {
+  function onSelectionChange() {
     if (!touchMode) return;
     clearTimeout(selectionTimer);
     selectionTimer = setTimeout(showBubbleForSelection, 300);
-  });
+  }
+  document.addEventListener('selectionchange', onSelectionChange);
   document.addEventListener('touchstart', function () { touchMode = true; }, { capture: true, passive: true });
   // 气泡自身的 mousedown 不算「换回鼠标」：否则触屏点气泡会先删掉气泡，click 永远到不了。
   document.addEventListener('mousedown', function (event) {
@@ -598,7 +684,7 @@ window.LifeTranslate = (function () {
 
   /* ---------------- 全局快捷键 ---------------- */
 
-  document.addEventListener('keydown', function (event) {
+  function onGlobalKey(event) {
     if (recording || event.isComposing || event.repeat) return;
     const hk = parseHotkey(hotkey);
     if (!hk || !eventMatch(event, hk)) return;
@@ -606,7 +692,38 @@ window.LifeTranslate = (function () {
     event.stopImmediatePropagation();
     if (card) { closeCard(); return; }
     openCard(captureContext());
-  }, true);
+  }
+  document.addEventListener('keydown', onGlobalKey, true);
+
+  /* 同源 iframe（阅读器正文）桥接：iframe 里的按键 / 选区 / 触摸事件不会冒到宿主，
+   * 由宿主模块（book-reader 的 bindNavDoc）在每次正文加载时调用。
+   * 文档随 iframe 销毁，监听器无需解绑；重复调用按文档去重。 */
+  function attachFrame(doc) {
+    if (!doc || doc.__lifeTrAttached) return;
+    try { doc.__lifeTrAttached = true; } catch (err) { return; }
+    if (doc.defaultView) frameWindows.add(doc.defaultView);
+    doc.addEventListener('keydown', onGlobalKey, true);
+    doc.addEventListener('keydown', onFrameKeyWhileCard, true);
+    doc.addEventListener('selectionchange', onSelectionChange);
+    doc.addEventListener('touchstart', function () { touchMode = true; }, { capture: true, passive: true });
+    doc.addEventListener('mousedown', function (event) {
+      if (event.target && event.target.closest && event.target.closest('.tr-bubble')) return;
+      touchMode = false;
+      hideBubble();
+    }, true);
+    // 正文里的点按等同「卡片外点击」：收起卡片，保住拖选。
+    doc.addEventListener('pointerdown', function () { closeCard(); }, true);
+    doc.addEventListener('scroll', hideBubble, true);
+  }
+
+  // 阅读器 Esc 优先收翻译浮层：返回 true 表示刚收起了卡片 / 气泡，宿主不要继续关自己。
+  function dismissCard() {
+    const had = !!(card || bubble);
+    clearTimeout(selectionTimer);
+    closeCard();
+    hideBubble();
+    return had;
+  }
 
   /* ---------------- 翻译面板（入口与记账同款） ---------------- */
 
@@ -634,7 +751,8 @@ window.LifeTranslate = (function () {
       '<button type="button" class="btn btn-sm tr-hotkey-reset">恢复默认</button>' +
       '</div>' +
       '<p class="tr-settings-hint">在任意输入框按下快捷键唤起悬浮翻译卡片；先选中文本再按，会直接翻译选中内容，' +
-      '可一键替换回原文。手机上长按选中文本后点「译」气泡即可。快捷键随日历文件一起同步。</p>' +
+      '可一键替换回原文。读书时同样可用：选中正文按快捷键即译（书籍正文只读，不提供替换）。' +
+      '手机上长按选中文本后点「译」气泡即可。快捷键随日历文件一起同步。</p>' +
       '</section>' +
       '</div>';
     document.body.appendChild(overlay);
@@ -714,6 +832,8 @@ window.LifeTranslate = (function () {
   return {
     open: open,
     openCard: openCard,
+    attachFrame: attachFrame,
+    dismissCard: dismissCard,
     getHotkey: function () { return hotkey; },
     setHotkey: setHotkey,
     restoreHotkey: restoreHotkey,

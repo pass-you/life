@@ -73,7 +73,7 @@ class MainActivity : AppCompatActivity() {
         const val REQ_CAST_PERMS = 1007
         const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
         val ASSET_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(png|jpg|jpeg|gif|webp|bmp|svg|avif|ico)$")
-        val MUSIC_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)$")
+        val MUSIC_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp|epub|pdf|mobi|azw3|fb2|cbz|txt|md)$")
         const val LAN_MUSIC_PORT = 8766
         const val TAG = "LifeCalendar"
         const val VERSION_URL = "https://pass-you.github.io/life/release/version.json"
@@ -399,10 +399,17 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (path == "/api/music/list") {
-            // 汇总所有 *.music 文件夹？安卓 SAF 只授权了一个树：列当前 MD 的音乐文件夹。
-            val dirName = savedName.removeSuffix(".md").removeSuffix(".markdown") + ".music"
-            val listed = listMusic(JSONObject().put("dir", dirName))
-            sendJson("200 OK", listed)
+            // 安卓 SAF 只授权了一个树：列当前 MD 的音乐 + 书籍文件夹（并集）。
+            val stem = savedName.removeSuffix(".md").removeSuffix(".markdown")
+            val files = org.json.JSONArray()
+            var ok = true
+            for (suffix in listOf(".music", ".ebooks")) {
+                val listed = JSONObject(listMusic(JSONObject().put("dir", stem + suffix)))
+                if (!listed.optBoolean("ok")) { ok = false; continue }
+                val arr = listed.optJSONArray("files") ?: continue
+                for (i in 0 until arr.length()) files.put(arr.get(i))
+            }
+            sendJson("200 OK", JSONObject().put("ok", ok).put("files", files).toString())
             return
         }
         val query = (target.rawQuery ?: "").split("&").mapNotNull { pair ->
@@ -416,9 +423,23 @@ class MainActivity : AppCompatActivity() {
             sendJson("400 Bad Request", "{\"ok\":false,\"error\":\"音乐路径不合法\"}")
             return
         }
+        // 跨布局兜底：先按请求目录找，找不到再试新/旧分类目录与根平铺（对端可能未迁移）。
         val tree = assetsTreeUri()
         val folder = if (tree != null) musicFolder(dir, false) else null
-        val doc = if (tree != null && folder != null) findTreeChild(tree, folder, name) else null
+        var doc = if (tree != null && folder != null) findTreeChild(tree, folder, name) else null
+        if (doc == null && tree != null && dir.contains('/')) {
+            val stem = dir.substringBefore('/')
+            val cover = Regex("\\.(jpg|png|webp)$").containsMatchIn(name)
+            val alts = listOf(
+                stem + if (cover) "/pictures" else "/ebooks",
+                stem + if (cover) "/covers" else "/files", stem)
+            for (alt in alts) {
+                if (alt == dir) continue
+                val altFolder = musicFolder(alt, false) ?: continue
+                doc = findTreeChild(tree, altFolder, name)
+                if (doc != null) break
+            }
+        }
         if (doc == null) {
             sendJson("404 Not Found", "{\"ok\":false,\"error\":\"找不到音频文件\"}")
             return
@@ -670,6 +691,7 @@ class MainActivity : AppCompatActivity() {
                 "list_music" -> background(callId) { listMusic(args) }
                 "delete_music" -> background(callId) { deleteMusic(args) }
                 "music_info" -> musicInfo()
+                "fetch_url" -> background(callId) { fetchUrl(args) }
                 "check_update" -> checkUpdate(callId)
                 "apply_update" -> applyUpdate(callId)
                 "cast_info" -> castInfo()
@@ -1146,29 +1168,101 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ---------------- 本地音乐库（<MD名>.music/，SAF 目录树） ----------------
+    // ---------------- 本地媒体库（<MD名>.music/ 音频、<MD名>.ebooks/ 书籍，SAF 目录树） ----------------
 
     private fun musicMime(ext: String): String? = when (ext.lowercase()) {
         "mp3" -> "audio/mpeg"; "m4a" -> "audio/mp4"; "aac" -> "audio/aac"
         "flac" -> "audio/flac"; "ogg", "opus" -> "audio/ogg"
         "wav" -> "audio/wav"; "webm" -> "audio/webm"
         "jpg" -> "image/jpeg"; "png" -> "image/png"; "webp" -> "image/webp"
+        "epub" -> "application/epub+zip"; "pdf" -> "application/pdf"
+        "mobi" -> "application/x-mobipocket-ebook"; "azw3" -> "application/vnd.amazon.ebook"
+        "fb2" -> "application/x-fictionbook+xml"; "cbz" -> "application/vnd.comicbook+zip"
+        "txt" -> "text/plain"; "md" -> "text/markdown"
         else -> null
     }
 
-    private fun musicDirValid(dir: String): Boolean =
-        dir.length > ".music".length && dir.endsWith(".music") &&
-            !dir.contains('/') && !dir.contains('\\') && !dir.contains("..")
+    private fun musicDirValid(dir: String): Boolean {
+        if (dir.contains('\\') || dir.contains("..")) return false
+        if (dir.length > ".music".length && dir.endsWith(".music") && !dir.contains('/')) return true
+        // 书籍库支持分类子目录：ebooks/ 本体、pictures/ 封面；旧分类 files/covers 与根平铺仍合法（旧文件迁移）。
+        return Regex("^[^/]{1,80}\\.ebooks(/(ebooks|pictures|files|covers))?$").matches(dir)
+    }
 
-    /** 在授权目录树里找（或建）音乐文件夹；未授权返回 needTree。 */
+    /** 原生 HTTP GET（不受 WebView CORS 限制）：书源直链下载兜底，只收 http/https。 */
+    private fun fetchUrl(args: JSONObject): String {
+        val url = args.optString("url")
+        if (!Regex("^https?://\\S{1,2048}$").matches(url)) {
+            return "{\"ok\":false,\"error\":\"只支持 http/https 直链\"}"
+        }
+        val requested = args.optLong("maxBytes", 0)
+        val limit = if (requested in 1..(200L * 1024 * 1024)) requested else 200L * 1024 * 1024
+        return try {
+            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            conn.instanceFollowRedirects = true
+            conn.connectTimeout = 30000
+            conn.readTimeout = 120000
+            conn.setRequestProperty("User-Agent", "LifeCalendar/$VERSION")
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.disconnect()
+                return "{\"ok\":false,\"error\":\"下载失败：HTTP $code（链接可能已失效）\"}"
+            }
+            val disposition = conn.getHeaderField("Content-Disposition") ?: ""
+            val mime = conn.getHeaderField("Content-Type") ?: ""
+            val finalUrl = conn.url.toString()
+            val input = conn.inputStream
+            val buffer = java.io.ByteArrayOutputStream()
+            val chunk = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val n = input.read(chunk)
+                if (n < 0) break
+                total += n
+                if (total > limit) {
+                    input.close(); conn.disconnect()
+                    return "{\"ok\":false,\"error\":\"文件超过 200MB 上限，请手动下载后本地导入\"}"
+                }
+                buffer.write(chunk, 0, n)
+            }
+            input.close()
+            conn.disconnect()
+            val bytes = buffer.toByteArray()
+            if (bytes.isEmpty()) return "{\"ok\":false,\"error\":\"下载内容为空\"}"
+            var name = ""
+            val cdMatch = Regex("filename\\*?=(?:UTF-8''|\")?([^\";]+)", RegexOption.IGNORE_CASE).find(disposition)
+            if (cdMatch != null) {
+                name = try { java.net.URLDecoder.decode(cdMatch.groupValues[1].trim().trimEnd('"'), "UTF-8") }
+                    catch (e: Exception) { "" }
+            }
+            if (name.isEmpty()) {
+                name = try {
+                    java.net.URLDecoder.decode(finalUrl.substringBefore('?').trimEnd('/').substringAfterLast('/'), "UTF-8")
+                } catch (e: Exception) { "" }
+            }
+            val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            JSONObject().put("ok", true)
+                .put("dataUrl", "data:application/octet-stream;base64,$b64")
+                .put("name", name).put("mime", mime).toString()
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", "下载失败：${e.message}").toString()
+        }
+    }
+
+    /** 在授权目录树里找（或建）媒体文件夹，支持 .ebooks/ebooks 这类一级子目录；未授权返回 needTree。 */
     private fun musicFolder(dir: String, create: Boolean): Uri? {
         val tree = assetsTreeUri() ?: return null
         val root = DocumentsContract.buildDocumentUriUsingTree(
             tree, DocumentsContract.getTreeDocumentId(tree))
-        val existing = findTreeChild(tree, root, dir)
-        if (existing != null || !create) return existing
-        return DocumentsContract.createDocument(
-            contentResolver, root, DocumentsContract.Document.MIME_TYPE_DIR, dir)
+        var current = root
+        for (part in dir.split('/')) {
+            val existing = findTreeChild(tree, current, part)
+            if (existing != null) { current = existing; continue }
+            if (!create) return null
+            current = DocumentsContract.createDocument(
+                contentResolver, current, DocumentsContract.Document.MIME_TYPE_DIR, part) ?: return null
+        }
+        return current
     }
 
     private fun saveMusic(args: JSONObject): String {
@@ -1272,9 +1366,31 @@ class MainActivity : AppCompatActivity() {
                 val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
                 while (c.moveToNext()) {
                     val name = c.getString(nameIdx) ?: continue
-                    if (!MUSIC_NAME_REGEX.matches(name)) continue
-                    if (c.getString(mimeIdx) == DocumentsContract.Document.MIME_TYPE_DIR) continue
-                    items.put(JSONObject().put("name", name).put("size", c.getLong(sizeIdx)))
+                    val isDir = c.getString(mimeIdx) == DocumentsContract.Document.MIME_TYPE_DIR
+                    if (isDir && (name == "ebooks" || name == "pictures" || name == "files" || name == "covers")) {
+                        // 分类子目录：列出其中的书籍/封面，sub 标记来源子目录。
+                        val subDir = findTreeChild(tree, folder, name) ?: continue
+                        val subChildren = DocumentsContract.buildChildDocumentsUriUsingTree(
+                            tree, DocumentsContract.getDocumentId(subDir))
+                        contentResolver.query(
+                            subChildren,
+                            arrayOf(
+                                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                                DocumentsContract.Document.COLUMN_SIZE
+                            ), null, null, null
+                        )?.use { sc ->
+                            val sNameIdx = sc.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                            val sSizeIdx = sc.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                            while (sc.moveToNext()) {
+                                val sName = sc.getString(sNameIdx) ?: continue
+                                if (!MUSIC_NAME_REGEX.matches(sName)) continue
+                                items.put(JSONObject().put("name", sName).put("size", sc.getLong(sSizeIdx)).put("sub", name))
+                            }
+                        }
+                        continue
+                    }
+                    if (isDir || !MUSIC_NAME_REGEX.matches(name)) continue
+                    items.put(JSONObject().put("name", name).put("size", c.getLong(sizeIdx)).put("sub", ""))
                 }
             }
         } catch (e: Exception) {
@@ -1301,6 +1417,12 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 Log.w(TAG, "删除音频失败: ${e.message}")
             }
+        }
+        if (removed > 0 && args.optBoolean("pruneEmpty") &&
+            Regex("\\.ebooks/(files|covers)$").containsMatchIn(dir)) {
+            // 旧分类目录清空后连目录一并移除；非空时系统拒绝删除，自动保留。
+            try { DocumentsContract.deleteDocument(contentResolver, folder) }
+            catch (e: Exception) { Log.w(TAG, "清理空旧目录失败: ${e.message}") }
         }
         return "{\"ok\":true,\"removed\":$removed}"
     }

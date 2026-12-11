@@ -107,7 +107,8 @@ def _music_name_re():
     if MUSIC_NAME_RE is None:
         import re
         MUSIC_NAME_RE = re.compile(
-            r"[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)")
+            r"[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp"
+            r"|epub|pdf|mobi|azw3|fb2|cbz|txt|md)")
     return MUSIC_NAME_RE
 
 
@@ -143,7 +144,7 @@ def lan_addresses(port: int) -> list:
 
 
 def music_dir_candidates() -> list:
-    """MD 同目录 + 资源目录下的所有 *.music 文件夹（换 MD 前的库也能被拉取）。"""
+    """MD 同目录 + 资源目录下的所有 *.music / *.ebooks 文件夹（换 MD 前的库也能被拉取）。"""
     bases = []
     for base in (MUSIC_BASE_DIR, RESOURCE_DIR):
         if base not in bases:
@@ -152,7 +153,7 @@ def music_dir_candidates() -> list:
     for base in bases:
         try:
             for entry in base.iterdir():
-                if entry.is_dir() and entry.name.endswith(".music") and entry not in folders:
+                if entry.is_dir() and (entry.name.endswith(".music") or entry.name.endswith(".ebooks")) and entry not in folders:
                     folders.append(entry)
         except OSError:
             pass
@@ -163,9 +164,11 @@ def find_music_file(name: str):
     if not _music_name_re().fullmatch(name):
         return None
     for folder in music_dir_candidates():
-        target = folder / name
-        if target.is_file():
-            return target
+        # 书籍库分类子目录（ebooks/ 本体、pictures/ 封面）、旧分类 files/covers 与旧版平铺位置都找。
+        for target in (folder / "ebooks" / name, folder / "pictures" / name,
+                       folder / name, folder / "files" / name, folder / "covers" / name):
+            if target.is_file():
+                return target
     return None
 
 
@@ -248,11 +251,16 @@ class MusicLanHandler(BaseHTTPRequestHandler):
                 try:
                     for entry in folder.iterdir():
                         if entry.is_file() and _music_name_re().fullmatch(entry.name):
-                            files[entry.name] = entry.stat().st_size
+                            files.setdefault(entry.name, {"size": entry.stat().st_size, "sub": ""})
+                        elif entry.is_dir() and entry.name in ("ebooks", "pictures", "files", "covers"):
+                            for sub in entry.iterdir():
+                                if sub.is_file() and _music_name_re().fullmatch(sub.name):
+                                    files.setdefault(sub.name, {"size": sub.stat().st_size, "sub": entry.name})
                 except OSError:
                     pass
             self._json(200, {"ok": True, "files": [
-                {"name": name, "size": size} for name, size in sorted(files.items())]}, cors=True)
+                {"name": name, "size": info["size"], "sub": info["sub"]}
+                for name, info in sorted(files.items())]}, cors=True)
             return
         name = (query.get("name") or [""])[0]
         target = find_music_file(name)
@@ -629,13 +637,18 @@ class Bridge:
             return result(False, error="写入失败：" + str(exc))
         return result()
 
-    # ---- 本地音乐库（<MD名>.music/，音频永不进 git） ----
+    # ---- 本地媒体库（<MD名>.music/ 音频、<MD名>.ebooks/ 书籍，本体永不进 git） ----
 
-    MUSIC_EXTS = ("mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "webm")
+    MEDIA_NAME_PATTERN = (r"[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp"
+                          r"|epub|pdf|mobi|azw3|fb2|cbz|txt|md)")
     MUSIC_MIME = {
         "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac", "flac": "audio/flac",
         "ogg": "audio/ogg", "opus": "audio/ogg", "wav": "audio/wav", "webm": "audio/webm",
         "jpg": "image/jpeg", "png": "image/png", "webp": "image/webp",
+        "epub": "application/epub+zip", "pdf": "application/pdf",
+        "mobi": "application/x-mobipocket-ebook", "azw3": "application/vnd.amazon.ebook",
+        "fb2": "application/x-fictionbook+xml", "cbz": "application/vnd.comicbook+zip",
+        "txt": "text/plain", "md": "text/markdown",
     }
 
     def _music_base(self) -> Path:
@@ -648,16 +661,18 @@ class Bridge:
         MUSIC_BASE_DIR = Path(self.saved_path).parent if self.saved_path else RESOURCE_DIR
 
     def _music_check(self, args):
-        """返回 (目标路径, 错误)。目录固定为 <MD名>.music，文件名必须是 哈希.ext。"""
+        """返回 (目标路径, 错误)。目录为 <MD名>.music / <MD名>.ebooks（书籍可带 ebooks/pictures 分类子目录，旧 files/covers 兼容），文件名必须是 哈希.ext。"""
         import re
         dir_name = args.get("dir")
-        expected = (Path(self.saved_path).stem if self.saved_path else "人生日历") + ".music"
-        if (not isinstance(dir_name, str) or dir_name != expected
-                or "/" in dir_name or "\\" in dir_name or ".." in dir_name):
+        stem = Path(self.saved_path).stem if self.saved_path else "人生日历"
+        allowed = (stem + ".music", stem + ".ebooks",
+                   stem + ".ebooks/ebooks", stem + ".ebooks/pictures",
+                   stem + ".ebooks/files", stem + ".ebooks/covers")
+        if (not isinstance(dir_name, str) or dir_name not in allowed
+                or "\\" in dir_name or ".." in dir_name):
             return None, "音乐目录名不合法"
         name = args.get("name")
-        if not isinstance(name, str) or not re.fullmatch(
-                r"[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)", name):
+        if not isinstance(name, str) or not re.fullmatch(self.MEDIA_NAME_PATTERN, name):
             return None, "音乐文件名不合法"
         return self._music_base() / dir_name / name, ""
 
@@ -714,33 +729,41 @@ class Bridge:
     def op_list_music(self, args) -> str:
         import re
         dir_name = args.get("dir") or ""
-        if not isinstance(dir_name, str) or not re.fullmatch(r"[^\\/]{1,80}\.music", dir_name):
+        if not isinstance(dir_name, str) or not re.fullmatch(r"[^\\/]{1,80}\.(music|ebooks)", dir_name):
             return result(False, error="音乐目录名不合法")
         folder = self._music_base() / dir_name
         files = []
         if folder.is_dir():
             for entry in sorted(folder.iterdir()):
-                if entry.is_file() and re.fullmatch(
-                        r"[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)", entry.name):
-                    files.append({"name": entry.name, "size": entry.stat().st_size})
+                if entry.is_file() and re.fullmatch(self.MEDIA_NAME_PATTERN, entry.name):
+                    files.append({"name": entry.name, "size": entry.stat().st_size, "sub": ""})
+                elif entry.is_dir() and entry.name in ("ebooks", "pictures", "files", "covers"):
+                    for sub in sorted(entry.iterdir()):
+                        if sub.is_file() and re.fullmatch(self.MEDIA_NAME_PATTERN, sub.name):
+                            files.append({"name": sub.name, "size": sub.stat().st_size, "sub": entry.name})
         return result(files=files, path=str(folder))
 
     def op_delete_music(self, args) -> str:
         import re
         dir_name = args.get("dir") or ""
         names = args.get("names")
-        if not isinstance(dir_name, str) or not re.fullmatch(r"[^\\/]{1,80}\.music", dir_name):
+        if not isinstance(dir_name, str) or not re.fullmatch(
+                r"[^\\/]{1,80}\.music|[^\\/]{1,80}\.ebooks(?:/(?:ebooks|pictures|files|covers))?", dir_name):
             return result(False, error="音乐目录名不合法")
         if not isinstance(names, list) or not names or len(names) > 5000:
             return result(False, error="删除清单不合法")
         removed = 0
         for name in names:
-            if not isinstance(name, str) or not re.fullmatch(
-                    r"[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp)", name):
+            if not isinstance(name, str) or not re.fullmatch(self.MEDIA_NAME_PATTERN, name):
                 continue
             try:
                 (self._music_base() / dir_name / name).unlink()
                 removed += 1
+            except OSError:
+                pass
+        if args.get("pruneEmpty") and re.search(r"\.ebooks/(?:files|covers)$", dir_name):
+            try:
+                (self._music_base() / dir_name).rmdir()  # 只删空目录；非空抛 OSError 忽略
             except OSError:
                 pass
         return result(removed=removed)
@@ -748,6 +771,36 @@ class Bridge:
     def op_music_info(self, args) -> str:
         return result(serve=True, key=music_pair_key(), lan=lan_addresses(LAN_MUSIC_PORT),
                       lanPort=LAN_MUSIC_PORT, dir=str(self._music_base()))
+
+    def op_fetch_url(self, args) -> str:
+        """原生 HTTP GET（不受网页 CORS 限制）：书源直链下载兜底，只收 http/https。"""
+        import base64
+        import re
+        url = args.get("url")
+        if not isinstance(url, str) or not re.fullmatch(r"https?://\S{1,2048}", url):
+            return result(False, error="只支持 http/https 直链")
+        max_bytes = args.get("maxBytes")
+        limit = int(max_bytes) if isinstance(max_bytes, (int, float)) and 0 < max_bytes <= 200 * 1024 * 1024 else 200 * 1024 * 1024
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "LifeCalendar/" + VERSION})
+            with urllib.request.urlopen(request, timeout=120) as response:
+                data = response.read(limit + 1)
+                mime = response.headers.get("Content-Type", "") or ""
+                disposition = response.headers.get("Content-Disposition", "") or ""
+                final_url = response.geturl()
+        except Exception as exc:  # noqa: BLE001 网络失败如实上报
+            return result(False, error="下载失败：" + str(exc))
+        if len(data) > limit:
+            return result(False, error="文件超过 200MB 上限，请手动下载后本地导入")
+        name = ""
+        import urllib.parse
+        match = re.search(r"filename\*?=(?:UTF-8''|\")?([^\";]+)", disposition, re.I)
+        if match:
+            name = urllib.parse.unquote(match.group(1).strip().rstrip('"'))
+        if not name:
+            name = urllib.parse.unquote(final_url.split("?")[0].rstrip("/").rsplit("/", 1)[-1])
+        return result(dataUrl="data:application/octet-stream;base64," + base64.b64encode(data).decode("ascii"),
+                      name=name, mime=mime)
 
     def _release_url(self, relative_or_url: str) -> str:
         if relative_or_url.startswith("http"):
