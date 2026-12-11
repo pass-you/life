@@ -520,7 +520,8 @@
   function peerBase(address) {
     let value = String(address || '').trim().replace(/\/+$/, '');
     if (!/^https?:\/\//.test(value)) value = 'http://' + value;
-    if (!/:\d+$/.test(value.replace(/^https?:\/\//, ''))) value += ':8765';
+    // 互取走局域网只读端口（serve.py / 桌面 / 安卓壳都是 8766）；主站 8765 默认只绑回环，局域网不可达。
+    if (!/:\d+$/.test(value.replace(/^https?:\/\//, ''))) value += ':8766';
     return value;
   }
 

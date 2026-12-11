@@ -12949,7 +12949,8 @@
       (archiveMode ? '' :
         '<button type="button" class="btn btn-sm" id="book-import-btn">导入书籍</button>' +
         '<button type="button" class="btn btn-sm" id="book-url-btn">直链下载</button>' +
-        '<button type="button" class="btn btn-sm" id="book-sources-btn" aria-expanded="false">书源</button>') +
+        '<button type="button" class="btn btn-sm" id="book-sources-btn" aria-expanded="false">书源</button>' +
+        '<button type="button" class="btn btn-sm" id="book-pair-btn" aria-expanded="false">设备配对</button>') +
       '<button type="button" class="expense-close book-close" aria-label="关闭书架">×</button>' +
       '</div></div>' +
       '<div class="movie-scroll book-scroll">' +
@@ -12977,6 +12978,19 @@
         '<button type="button" class="btn btn-sm" id="book-source-clear">清空</button>' +
         '</div><p class="book-panel-hint" id="book-source-hint" role="status" aria-live="polite"></p>' +
         '<div class="book-source-list" id="book-source-list"></div>' +
+        '</div>' +
+        '<div class="book-pairpanel" id="book-pairpanel" hidden>' +
+        '<p class="book-panel-title">设备配对（局域网拉取书籍）</p>' +
+        '<p class="book-panel-text">两台设备连同一个 Wi-Fi，对方开着应用（桌面版 / serve.py / 手机 App）。' +
+        '本机信息可在音乐页「同步」面板查看；填对方的地址与配对码并连接后，书卡上的「设备拉取」即可用。配对与音乐互取共用。</p>' +
+        '<p class="book-panel-text" id="book-pair-self">正在读取本机配对信息…</p>' +
+        '<div class="book-pair-form">' +
+        '<input id="book-pair-address" type="text" placeholder="对方地址，如 192.168.1.5:8766" spellcheck="false" ' +
+        'autocomplete="off" aria-label="对方设备地址">' +
+        '<input id="book-pair-key" type="text" placeholder="对方的 16 位配对码" spellcheck="false" ' +
+        'autocomplete="off" aria-label="对方设备配对码">' +
+        '<button type="button" class="btn btn-sm btn-primary" id="book-pair-go">连接并保存</button>' +
+        '</div><p class="book-panel-hint" id="book-pair-hint" role="status" aria-live="polite"></p>' +
         '</div>' +
         '<div class="book-feed" id="book-feed" hidden></div>' +
         '<div class="movie-controls book-controls">' +
@@ -13049,6 +13063,52 @@
         (actions ? '<div class="book-card-actions">' + actions + '</div>' : '') +
         '</div></article>';
     }
+
+    /* ---- 设备配对：与音乐互取共用一份配对记录（MusicLocal.peers） ---- */
+    const pairBtn = overlay.querySelector('#book-pair-btn');
+    const pairPanel = overlay.querySelector('#book-pairpanel');
+    const pairAddress = overlay.querySelector('#book-pair-address');
+    const pairKey = overlay.querySelector('#book-pair-key');
+    const pairGo = overlay.querySelector('#book-pair-go');
+    const pairHint = overlay.querySelector('#book-pair-hint');
+    const pairSelf = overlay.querySelector('#book-pair-self');
+    if (pairBtn) pairBtn.addEventListener('click', function () {
+      pairPanel.hidden = !pairPanel.hidden;
+      pairBtn.setAttribute('aria-expanded', String(!pairPanel.hidden));
+      if (pairPanel.hidden) return;
+      const saved = window.MusicLocal ? MusicLocal.peers() : [];
+      if (saved[0]) {
+        pairAddress.value = saved[0].address || '';
+        pairKey.value = saved[0].key || '';
+      }
+      if (!window.MusicLocal) { pairSelf.textContent = '当前环境不支持设备互取。'; return; }
+      MusicLocal.localInfo().then(function (info) {
+        if (!pairSelf.isConnected) return;
+        if (!info || !info.key) {
+          pairSelf.textContent = '当前环境没有配对服务：本机运行 serve.py 或桌面版 / 手机 App 后可互取。';
+          return;
+        }
+        pairSelf.textContent = '本机地址：' + ((info.lan || []).join('、') || '未检测到局域网地址') +
+          ' · 配对码：' + info.key + '（告诉另一台设备即可拉取）';
+      });
+    });
+    if (pairGo) pairGo.addEventListener('click', async function () {
+      const address = pairAddress.value.trim();
+      const key = pairKey.value.trim();
+      if (!address || !key) { pairHint.textContent = '请先填对方地址和配对码。'; return; }
+      pairGo.disabled = true;
+      pairHint.textContent = '正在连接对方设备…';
+      try {
+        // peerList 走音乐目录探测连通性；书籍拉取用同一份配对记录。
+        await MusicLocal.peerList(address, key);
+        MusicLocal.savePeers([{ address: address, key: key }]);
+        pairHint.textContent = '已连接并保存 · 书卡上的「设备拉取」现在可用。';
+      } catch (err) {
+        pairHint.textContent = '连不上：' + (err && err.message ? err.message : '检查地址 / 配对码 / 是否同一 Wi-Fi');
+      } finally {
+        pairGo.disabled = false;
+      }
+    });
 
     function render() {
       const list = currentList();
@@ -13515,19 +13575,29 @@
         if (!item) return;
         pull.disabled = true;
         pull.textContent = '拉取中…';
+        const restore = function () { pull.disabled = false; pull.textContent = '设备拉取'; };
         try {
           const res = await BookLocal.pullMissing([item], null);
           if (res.pulled > 0) {
             setNotice('已从配对设备拉取《' + item.title + '》', false);
             refreshPresence();
+          } else if (res.noPeers) {
+            // 没有配对记录时不再静默失败：直接打开配对面板引导填写。
+            if (pairBtn && pairPanel && pairPanel.hidden) {
+              pairBtn.click();
+              setNotice('还没有配对设备 · 已打开「设备配对」面板，填对方地址和配对码后再拉取', true);
+            } else {
+              setNotice('还没有配对设备 · 请在书架页「设备配对」里填对方地址和配对码后再拉取', true);
+            }
+            restore();
           } else {
-            setNotice('配对设备也没有这本书的文件；可用来源链接重新下载或本地导入', true);
-            pull.disabled = false;
-            pull.textContent = '设备拉取';
+            const detail = res.errors && res.errors.length ? '（' + res.errors[0] + '）' : '';
+            setNotice('配对设备上没有这本书的文件' + detail + '；可用来源链接重新下载或本地导入', true);
+            restore();
           }
         } catch (err) {
-          pull.disabled = false;
-          pull.textContent = '设备拉取';
+          setNotice(err && err.message ? err.message : '设备拉取失败', true);
+          restore();
         }
         return;
       }

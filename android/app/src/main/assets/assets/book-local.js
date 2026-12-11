@@ -624,13 +624,30 @@
   /* ---------------- 局域网互取（复用音乐配对码链路） ---------------- */
 
   function peers() {
-    return root && root.MusicLocal ? MusicLocal.peers() : [];
+    return window.MusicLocal ? window.MusicLocal.peers() : [];
+  }
+
+  /* 带超时的 fetch：AbortController 覆盖连接与下载全程，对端不可达时快速失败，
+   * 不再无限挂起（此前表现为点「设备拉取」长时间没反应）。 */
+  async function fetchTimed(url, options, ms, read) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(function () { ctrl.abort(); }, ms);
+    try {
+      const resp = await fetch(url, Object.assign({}, options, { signal: ctrl.signal }));
+      return await read(resp);
+    } catch (err) {
+      if (ctrl.signal.aborted) throw new Error('超时（' + Math.round(ms / 1000) + ' 秒），设备不可达或传输中断');
+      throw err;
+    } finally { clearTimeout(timer); }
   }
 
   async function pullMissing(items, onProgress) {
-    if (!root || !root.MusicLocal) return { pulled: 0, failed: [] };
+    const errors = [];
+    if (!window.MusicLocal) {
+      return { pulled: 0, failed: [], total: 0, errors: ['当前环境不支持设备拉取'] };
+    }
     await listPresent(true);
-    const info = await MusicLocal.localInfo();
+    const info = await window.MusicLocal.localInfo();
     const selfKey = info && info.key ? info.key : '';
     const list = peers().filter(function (peer) { return !selfKey || peer.key !== selfKey; });
     const wanted = [];
@@ -639,35 +656,59 @@
       if (!present.has(name)) wanted.push(name);
       if (item.cover && !present.has(item.cover)) wanted.push(item.cover);
     });
+    if (!list.length) {
+      return { pulled: 0, failed: wanted.slice(), total: wanted.length, noPeers: true, errors: errors };
+    }
+    // 先探测哪些对端在线（5 秒超时）：不可达的设备不参与下载，避免逐文件长时间挂起。
+    const alive = [];
+    for (let pi = 0; pi < list.length; pi += 1) {
+      let base = String(list[pi].address || '').trim().replace(/\/+$/, '');
+      if (!/^https?:\/\//.test(base)) base = 'http://' + base;
+      // 互取走局域网只读端口（serve.py / 桌面 / 安卓壳都是 8766），不是主站 8765。
+      if (!/:\d+$/.test(base.replace(/^https?:\/\//, ''))) base += ':8766';
+      try {
+        const probe = await fetchTimed(base + '/api/music/list?dir=' + encodeURIComponent(dirName()), {
+          headers: { 'X-Music-Key': String(list[pi].key || '') }, cache: 'no-store'
+        }, 5000, async function (resp) {
+          const data = await resp.json().catch(function () { return null; });
+          return { ok: resp.ok && !!(data && data.ok), error: data && data.error };
+        });
+        if (probe.ok) alive.push({ base: base, key: String(list[pi].key || '') });
+        else errors.push(list[pi].address + '：' + (probe.error || '配对码不正确'));
+      } catch (err) {
+        errors.push(list[pi].address + '：' + (err && err.message ? err.message : '连接失败'));
+      }
+    }
     let pulled = 0;
     const failed = [];
     for (let index = 0; index < wanted.length; index += 1) {
       const name = wanted[index];
       if (onProgress) onProgress(index, wanted.length, name);
       let ok = false;
-      for (let pi = 0; pi < list.length && !ok; pi += 1) {
+      for (let pi = 0; pi < alive.length && !ok; pi += 1) {
         try {
-          let base = String(list[pi].address || '').trim().replace(/\/+$/, '');
-          if (!/^https?:\/\//.test(base)) base = 'http://' + base;
-          if (!/:\d+$/.test(base.replace(/^https?:\/\//, ''))) base += ':8765';
-          let resp = null;
+          let bytes = null;
           for (const path of readDirsFor(name)) { // 对端可能是旧目录布局，逐位置试
-            const tried = await fetch(base + '/api/music/file?dir=' + encodeURIComponent(path) +
-              '&name=' + encodeURIComponent(name), { headers: { 'X-Music-Key': String(list[pi].key || '') } });
-            if (tried.ok) { resp = tried; break; }
+            bytes = await fetchTimed(alive[pi].base + '/api/music/file?dir=' + encodeURIComponent(path) +
+              '&name=' + encodeURIComponent(name), { headers: { 'X-Music-Key': alive[pi].key } },
+              120000, async function (resp) {
+                return resp.ok ? new Uint8Array(await resp.arrayBuffer()) : null;
+              });
+            if (bytes) break;
           }
-          if (!resp) continue;
-          const bytes = new Uint8Array(await resp.arrayBuffer());
+          if (!bytes) continue;
           const ext = name.split('.').pop();
           await saveFile(name, bytes, BOOK_MIME[ext] || 'image/jpeg');
           pulled += 1;
           ok = true;
-        } catch (err) { /* 试下一台 */ }
+        } catch (err) {
+          errors.push(err && err.message ? err.message : '拉取失败');
+        }
       }
       if (!ok) failed.push(name);
     }
     if (onProgress) onProgress(wanted.length, wanted.length, '');
-    return { pulled: pulled, failed: failed, total: wanted.length };
+    return { pulled: pulled, failed: failed, total: wanted.length, errors: errors };
   }
 
   return {

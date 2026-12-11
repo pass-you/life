@@ -12298,7 +12298,8 @@ body.modal-open {
 
 .book-controls { padding-top: 14px; }
 
-.book-grid { padding: 0 var(--movie-gutter) 32px; }
+/* .movie-scroll 已带左右留白，书卡墙不再二次缩进（曾比搜索栏多缩一层 gutter，整墙偏右）。 */
+.book-grid { padding: 0 0 32px; }
 
 .book-cover { aspect-ratio: 3 / 4; }
 
@@ -12327,7 +12328,7 @@ body.modal-open {
 
 .book-marks:empty { display: none; }
 
-/* 书卡次行操作：重新下载 / 设备拉取 / 删除同一行等宽排布，宽度不够时整颗换行。 */
+/* 书卡次行操作：等宽排布（basis 0，不再按文字长短分宽），放不下整颗换行、换行后占满整行。 */
 .book-card-actions {
   display: flex;
   flex-wrap: wrap;
@@ -12336,7 +12337,8 @@ body.modal-open {
 }
 
 .book-card-actions > button {
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-width: 72px;
   margin-top: 0;
 }
 
@@ -12360,13 +12362,38 @@ body.modal-open {
 .book-redl:disabled { opacity: 0.6; cursor: default; }
 
 .book-urlpanel,
-.book-sourcepanel {
-  margin: 14px var(--movie-gutter) 0;
+.book-sourcepanel,
+.book-pairpanel {
+  margin: 14px 0 0;
   padding: 14px 16px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--surface);
 }
+
+/* 设备配对面板与直链 / 书源同款卡片（上方共用规则）。 */
+
+.book-pair-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.book-pair-form input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.book-pair-form input:focus { border-color: var(--accent); }
 
 .book-panel-title {
   margin: 0 0 4px;
@@ -12467,7 +12494,7 @@ body.modal-open {
 .book-source-del:hover { border-color: var(--accent); color: var(--accent-ink); }
 
 .book-import-status {
-  margin: 10px var(--movie-gutter) 0;
+  margin: 10px 0 0;
   font-size: 12.5px;
   color: var(--accent-ink);
 }
@@ -12493,7 +12520,7 @@ body.modal-open {
 }
 
 /* OPDS 浏览。display 覆盖会压过 UA 的 [hidden] 规则，隐藏态必须显式声明。 */
-.book-feed { padding: 14px var(--movie-gutter) 32px; display: grid; gap: 10px; }
+.book-feed { padding: 14px 0 32px; display: grid; gap: 10px; }
 .book-feed[hidden],
 .book-grid[hidden],
 .book-controls[hidden] { display: none; }
@@ -12744,5 +12771,5 @@ body.book-reader-open { overflow: hidden; }
   .book-reader-nav { width: 36px; height: 36px; font-size: 18px; opacity: 0.45; }
   .book-reader-nav-prev { left: 6px; }
   .book-reader-nav-next { right: 6px; }
-  .book-grid { grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 18px 12px; }
+  .book-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 12px; }
 }
