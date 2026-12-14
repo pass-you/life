@@ -537,7 +537,7 @@ window.LifeTranslate = (function () {
     card = null;
     clearTimeout(selectionTimer); // 收起卡片时取消未触发的气泡防抖，避免 Esc 后气泡回弹
     el.remove();
-    document.removeEventListener('pointerdown', onCardOutside, true);
+    document.removeEventListener('pointerdown', onCardOutsideGuarded, true);
     document.removeEventListener('keydown', onCardKey, true);
     window.removeEventListener('resize', closeCard);
     window.removeEventListener('hashchange', closeCard);
@@ -546,6 +546,7 @@ window.LifeTranslate = (function () {
   function onCardOutside(event) {
     if (card && !card.contains(event.target) && !(bubble && bubble.contains(event.target))) closeCard();
   }
+  const onCardOutsideGuarded = LifeOutside.guard(onCardOutside);
   function onCardKey(event) {
     if (event.key === 'Escape') {
       event.preventDefault();
@@ -618,7 +619,7 @@ window.LifeTranslate = (function () {
     el.style.top = top + 'px';
 
     el.querySelector('.tr-card-close').addEventListener('click', closeCard);
-    document.addEventListener('pointerdown', onCardOutside, true);
+    document.addEventListener('pointerdown', onCardOutsideGuarded, true);
     document.addEventListener('keydown', onCardKey, true);
     window.addEventListener('resize', closeCard);
     window.addEventListener('hashchange', closeCard);
@@ -712,7 +713,7 @@ window.LifeTranslate = (function () {
       hideBubble();
     }, true);
     // 正文里的点按等同「卡片外点击」：收起卡片，保住拖选。
-    doc.addEventListener('pointerdown', function () { closeCard(); }, true);
+    doc.addEventListener('pointerdown', LifeOutside.guard(function () { closeCard(); }), true);
     doc.addEventListener('scroll', hideBubble, true);
   }
 

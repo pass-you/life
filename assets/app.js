@@ -8283,6 +8283,7 @@
       overlay.remove();
       document.removeEventListener('keydown', onKey);
     }
+    overlay.__dtpClose = close;
     function onKey(event) {
       if (event.key === 'Escape') close();
     }
@@ -8758,6 +8759,9 @@
       if (document.querySelector('.img-lightbox')) return;
       if (document.querySelector('.plan-dtp-overlay')) return;
       if (document.querySelector('.plan-graph-modal')) return;
+      // 编辑视图先返回列表（草稿自动提交），与返回手势同层级。
+      const backBtn = overlay.querySelector('#plan-back');
+      if (backBtn) { backBtn.click(); return; }
       close();
     }
     overlay.querySelector('.expense-close').addEventListener('click', close);
@@ -17002,15 +17006,19 @@
   }
 
   /* 安卓壳返回手势 / 返回键入口：按层级逐层退出，返回 false 表示已无可退层级，
-   * 壳会提示「再按一次退出」。层级：电影笔记 → 影片详情 → 想看/看过清单 → Key 面板 →
-   * 当前弹窗 → 日 → 月 → 年 → 年份选择。全部复用现有按钮的关闭逻辑，
-   * 编辑器落盘、清单刷新等副作用与点关闭按钮完全一致。 */
+   * 壳会提示「再按一次退出」。层级：阅读器（翻译卡 → 目录 → 本体）→ 翻译卡 / 气泡 →
+   * 同步面板 → 播放器 → 图片放大 → 快捷插入菜单 → 日期选择器 → 最上层弹窗的内部子页
+   * （语言学习学习页 / 世界搜索、图源、国家详情 / 互联预览、全屏 / 电影笔记、详情、清单、Key /
+   * 计划编辑）→ 弹窗 → 颜色面板 → 日 → 月 → 年 → 年份选择。
+   * 全部复用现有按钮的关闭逻辑，编辑器落盘、清单刷新等副作用与点关闭按钮完全一致。 */
   window.__lifeBack = function () {
-    // 阅读器在最上层：返回手势先关阅读器（进度落盘与点「‹ 书架」一致）。
+    // 阅读器在最上层：翻译卡 / 气泡 → 目录 → 阅读器本体（与 Esc 一致，进度落盘）。
     if (window.BookReader && BookReader.isOpen()) {
-      BookReader.close();
+      BookReader.back();
       return true;
     }
+    // 翻译卡片 / 选中气泡可浮在任何页面之上，先收它们。
+    if (window.LifeTranslate && LifeTranslate.dismissCard()) return true;
     const syncPanel = document.querySelector('.local-sync-overlay');
     if (syncPanel) {
       const syncClose = syncPanel.querySelector('[data-sync-close]');
@@ -17025,9 +17033,32 @@
       const zoomClose = lightbox.querySelector('.img-lightbox-close');
       if (zoomClose) { zoomClose.click(); return true; }
     }
+    // 快捷插入菜单（主菜单 / 语法 / 图片二级）开着时先收菜单，不退页面。
+    if (window.MdQuick && MdQuick.dismiss()) return true;
+    // 计划日期选择器浮在计划弹窗之上：返回只收选择器，不动编辑草稿。
+    const dtp = document.querySelector('.plan-dtp-overlay');
+    if (dtp) {
+      if (dtp.__dtpClose) dtp.__dtpClose(); else dtp.remove();
+      return true;
+    }
     const modals = document.querySelectorAll('.expense-modal');
     const modal = modals.length ? modals[modals.length - 1] : null;
     if (modal) {
+      // 语言学习：学习 / 随身听 / 完成页先回书目首页，首页才关模块（与 Esc 一致）。
+      if (modal.classList.contains('lang-modal')) {
+        if (window.LangStudy) { LangStudy.back(); return true; }
+        const langClose = modal.querySelector('[data-lang-close]');
+        if (langClose) { langClose.click(); return true; }
+      }
+      // 世界地图：搜索结果 → 图源面板 → 国家详情 → 地图（与 Esc 一致）。
+      const searchList = modal.querySelector('.world-search-list');
+      if (searchList && !searchList.hidden) { searchList.hidden = true; return true; }
+      const sourcePanel = modal.querySelector('.world-source-panel');
+      if (sourcePanel && !sourcePanel.hidden) {
+        const sourceBtn = modal.querySelector('[data-source-btn]');
+        if (sourceBtn) sourceBtn.click(); else sourcePanel.hidden = true;
+        return true;
+      }
       const countryPanel = modal.querySelector('.world-country');
       if (countryPanel && !countryPanel.hidden) {
         const countryClose = countryPanel.querySelector('.world-country-close');
@@ -17035,6 +17066,16 @@
       }
       const worldClose = modal.querySelector('.world-close');
       if (worldClose) { worldClose.click(); return true; }
+      // 互联：照片预览 → 退出全屏 → 关面板（与 Esc 一致）。
+      const castLightbox = modal.querySelector('.cast-lightbox');
+      if (castLightbox) {
+        const castLightboxClose = castLightbox.querySelector('.cast-lightbox-close');
+        if (castLightboxClose) { castLightboxClose.click(); return true; }
+      }
+      if (modal.querySelector('.cast-view.is-full')) {
+        const fullBtn = modal.querySelector('.cast-full-btn');
+        if (fullBtn) { fullBtn.click(); return true; }
+      }
       const detail = modal.querySelector('.movie-detail');
       if (detail && !detail.hidden) {
         if (closeFilmNoteIfOpen(detail)) return true;
@@ -17064,10 +17105,15 @@
         const graphClose = modal.querySelector('.expense-close');
         if (graphClose) { graphClose.click(); return true; }
       }
+      // 计划编辑视图：先返回列表（草稿自动提交），不直接关掉整个计划。
+      const planBack = modal.querySelector('#plan-back');
+      if (planBack) { planBack.click(); return true; }
       const close = modal.querySelector('.expense-close');
       if (close) { close.click(); return true; }
       return false;
     }
+    // 主页颜色面板开着时先收面板，再走日期层级。
+    if (!colorPanel.hidden) { closeColorPanel(); return true; }
     const route = parseRoute();
     if (route.level === 'day') location.hash = '#/' + route.y + '/' + route.m;
     else if (route.level === 'month') location.hash = '#/' + route.y;

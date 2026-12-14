@@ -7,7 +7,7 @@
       本机页面  ws://127.0.0.1:<主端口>/api/cast/hub   （回环 + Origin 校验）
       手机设备  ws://<局域网IP>:8766/api/cast/hub      （6 位配对码鉴权）
   - 电脑屏幕采集：Pillow ImageGrab（无 Pillow 时投屏电脑不可用，面板如实提示）。
-  - 电脑输入注入：ctypes SendInput（仅配对手机 + 面板「允许操作」开关打开时）。
+  - 电脑输入注入：ctypes SendInput（凭配对码连接的手机即可操作，无需额外确认开关）。
   - 手机屏幕帧（JPEG 二进制）经枢纽转发给观看中的本机页面；
     本机页面的鼠标/键盘事件经枢纽转发给手机（安卓无障碍服务执行）。
 
@@ -609,7 +609,6 @@ class CastHub:
         self.host_name = host_name or "电脑"
         self.lock = threading.RLock()
         self.clients: dict[str, _Client] = {}
-        self.allow_control = False
         self.capture_thread: threading.Thread | None = None
         self.capture_stop: threading.Event | None = None  # 每代独立 Event：只 set 不 clear，旧线程不会被新代复活
         self.join_attempts: dict[str, list[float]] = {}
@@ -669,10 +668,9 @@ class CastHub:
             return {"ok": True, "serve": True, "cast": True}
         with self.lock:
             clients = [self._client_state(c) for c in self.clients.values()]
-            allow = self.allow_control
             clip_sync = self.clip_sync
         return {"ok": True, "cast": True, "code": self._code, "port": lan_port,
-                "lan": lan, "host": self.host_name, "allowControl": allow,
+                "lan": lan, "host": self.host_name,
                 "capture": capture_available(), "clipSync": clip_sync, "clients": clients}
 
     def _client_state(self, c: _Client) -> dict:
@@ -683,7 +681,7 @@ class CastHub:
 
     def _state_payload(self) -> dict:
         with self.lock:
-            return {"t": "state", "allowControl": self.allow_control,
+            return {"t": "state",
                     "capture": capture_available(),
                     "pcStreaming": self.capture_thread is not None,
                     "watchingPc": self._watching_pc_on(),
@@ -758,8 +756,7 @@ class CastHub:
                 conn.send_json(dict(self._state_payload(), t="hello-ack", id=client.id))
             else:
                 conn.send_json({"t": "joined", "id": client.id, "host": self.host_name,
-                                "token": client.stream_token,
-                                "allowControl": self.allow_control})
+                                "token": client.stream_token})
                 with self.lock:
                     push_on = client.native and self._watching_pc_on()
                 if push_on:
@@ -1005,18 +1002,6 @@ class CastHub:
                         client.conn.send_binary(frame)
             except OSError:
                 client.conn.alive = False
-        elif t == "allow-control" and client.role == "ui" and not client.paired:
-            # 只有本机页面能改「允许操作」开关；远端浮层不得自行提权。
-            with self.lock:
-                self.allow_control = bool(msg.get("on"))
-            self._broadcast_state()
-            with self.lock:
-                phones = [c for c in self.clients.values() if c.role == "phone"]
-            for c in phones:
-                try:
-                    c.conn.send_json({"t": "allow-control", "on": self.allow_control})
-                except OSError:
-                    c.conn.alive = False
         elif t == "watching-pc" and client.role in ("phone", "ui"):
             # 本机页面「把电脑投给手机」/ 手机浮层退出都会发这条：
             # 意图按连接记账（wants_pc_push），一个浮层退出不撤销其他手机的投屏。
@@ -1078,7 +1063,7 @@ class CastHub:
         elif t == "files-list" and client.role == "ui" and not client.paired:
             self._files_list(client)
         elif t == "file-open" and client.role == "ui" and not client.paired:
-            # 本机操作与 allow-control/clip-sync 同门槛：配对远端（手机浮层也是 role=ui）
+            # 本机操作与 clip-sync 同门槛：配对远端（手机浮层也是 role=ui）
             # 不得列目录/打开/删除电脑文件，否则 file-begin 落盘 + file-open 构成免开关执行链。
             self._file_open(client, msg)
         elif t == "file-delete" and client.role == "ui" and not client.paired:
@@ -1123,9 +1108,7 @@ class CastHub:
                     c.conn.alive = False
         elif target == "pc" and client.paired:
             # 凭配对码认证的手机控制连接 / 观看浮层可注入（浮层经 adb 转发也是回环，
-            # 不能按地址区分）；本机页面 hello/ui 未配对，不允许。
-            if not self.allow_control:
-                return
+            # 不能按地址区分）；本机页面 hello/ui 未配对，不允许。连接即可操作。
             try:
                 inject_event(msg)
             except Exception:

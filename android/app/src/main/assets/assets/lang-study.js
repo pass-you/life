@@ -324,6 +324,15 @@ window.LangStudy = (function () {
     renderHome();
   }
 
+  /* 安卓返回手势入口：与 Esc 同层级——学习 / 随身听 / 完成页先回书目首页，
+   * 首页才关闭模块。返回 false 表示模块已关闭，壳继续退外层。 */
+  function back() {
+    if (!overlay) return false;
+    if (view === 'study' || view === 'listen' || view === 'done') { goHome(); return true; }
+    close();
+    return true;
+  }
+
   function onKey(ev) {
     if (ev.key === 'Escape') {
       ev.stopPropagation();
@@ -1771,6 +1780,7 @@ window.LangStudy = (function () {
     init: init,
     open: open,
     close: close,
+    back: back,
     isOpen: function () { return !!overlay; }
   };
 })();

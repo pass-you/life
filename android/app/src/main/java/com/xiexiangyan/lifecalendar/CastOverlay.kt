@@ -50,7 +50,7 @@ object CastBridge {
  *   三指上下滑 = 滚轮。
  * 显示：沉浸式全屏（隐藏状态栏/导航栏）+ 默认横屏铺满 16:9 画面，可切回竖屏；
  * 工具条可收起，提供 键盘/手势说明/缩放/适应/1:1/旋转/退出。
- * 电脑侧「允许操作」关闭时只看不控（缩放平移仍可用）。
+ * 凭配对码连接即可操作电脑（无需额外确认开关）。
  */
 object CastOverlay {
     private var activityRef: WeakReference<Activity>? = null
@@ -61,7 +61,6 @@ object CastOverlay {
     private var statusView: TextView? = null
     private var zoomLabel: TextView? = null
     private var rotateBtn: TextView? = null
-    private var controlAllowed = false
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var frameW = 0
     @Volatile private var frameH = 0
@@ -88,10 +87,6 @@ object CastOverlay {
     }
 
     val isShowing: Boolean get() = root != null
-
-    fun setControlAllowed(on: Boolean) {
-        controlAllowed = on
-    }
 
     private fun fitScale(): Float {
         val v = screenView ?: return 1f
@@ -399,23 +394,21 @@ object CastOverlay {
         val longPress = Runnable {
             if (!moved && !multi && !suppressTap) {
                 longPressed = true
-                if (controlAllowed) {
-                    if (leftHeld) {
-                        leftHeld = false
-                        sendInput(JSONObject().put("kind", "up").put("button", 0))
-                    }
-                    val norm = imageNorm(downX, downY)
-                    if (norm != null) {
-                        sendInput(JSONObject().put("kind", "click").put("button", 2)
-                            .put("x", norm[0]).put("y", norm[1]))
-                    }
+                if (leftHeld) {
+                    leftHeld = false
+                    sendInput(JSONObject().put("kind", "up").put("button", 0))
+                }
+                val norm = imageNorm(downX, downY)
+                if (norm != null) {
+                    sendInput(JSONObject().put("kind", "click").put("button", 2)
+                        .put("x", norm[0]).put("y", norm[1]))
                 }
             }
         }
         fun releaseLeft() {
             if (leftHeld) {
                 leftHeld = false
-                if (controlAllowed) sendInput(JSONObject().put("kind", "up").put("button", 0))
+                sendInput(JSONObject().put("kind", "up").put("button", 0))
             }
         }
         fun pinchBaseline(event: MotionEvent) {
@@ -436,7 +429,7 @@ object CastOverlay {
                     moved = false; longPressed = false; multi = false; suppressTap = false
                     mainHandler.postDelayed(longPress, 450)
                     val norm = imageNorm(event.x, event.y)
-                    if (controlAllowed && norm != null) {
+                    if (norm != null) {
                         sendInput(JSONObject().put("kind", "move").put("x", norm[0]).put("y", norm[1]))
                         sendInput(JSONObject().put("kind", "down").put("button", 0))
                         leftHeld = true
@@ -462,10 +455,8 @@ object CastOverlay {
                             wheelAcc += y - wheelY
                             wheelY = y
                             while (abs(wheelAcc) >= 24) {
-                                if (controlAllowed) {
-                                    sendInput(JSONObject().put("kind", "wheel")
-                                        .put("dy", if (wheelAcc > 0) -120 else 120))
-                                }
+                                sendInput(JSONObject().put("kind", "wheel")
+                                    .put("dy", if (wheelAcc > 0) -120 else 120))
                                 wheelAcc += if (wheelAcc > 0) -24f else 24f
                             }
                         } else if (event.pointerCount == 2) {
@@ -484,7 +475,7 @@ object CastOverlay {
                             moved = true
                             mainHandler.removeCallbacks(longPress)
                         }
-                        if (controlAllowed && leftHeld && !longPressed) {
+                        if (leftHeld && !longPressed) {
                             val norm = imageNorm(event.x, event.y)
                             if (norm != null) {
                                 sendInput(JSONObject().put("kind", "move")
@@ -540,10 +531,9 @@ object CastOverlay {
                     when (msg.optString("t")) {
                         "hello-ack", "state" -> {
                             if (ws !== holder) return
-                            controlAllowed = msg.optBoolean("allowControl")
                             mainHandler.post {
                                 if (ws !== holder) return@post
-                                status.text = if (controlAllowed) "已连接 · 可操作电脑" else "已连接 · 仅观看（电脑端未允许操作）"
+                                status.text = "已连接 · 可操作电脑"
                             }
                         }
                         "error" -> mainHandler.post {

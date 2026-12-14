@@ -1902,7 +1902,8 @@
       if (!overlay.contains(ev.target) || !ev.target.closest('.world-search')) searchList.hidden = true;
       if (!ev.target.closest || !ev.target.closest('.world-tools')) closeSourcePanel();
     }
-    document.addEventListener('pointerdown', onDocPointerDown);
+    var onDocPointerDownGuarded = LifeOutside.guard(onDocPointerDown);
+    document.addEventListener('pointerdown', onDocPointerDownGuarded);
 
     /* ----- 国家详情页 ----- */
 
@@ -2193,7 +2194,7 @@
       dropUnderlay();
       window.removeEventListener('hashchange', close);
       document.removeEventListener('keydown', onKey);
-      document.removeEventListener('pointerdown', onDocPointerDown);
+      document.removeEventListener('pointerdown', onDocPointerDownGuarded);
       resizeObserver.disconnect();
       overlay.remove();
       document.body.classList.remove('modal-open');
@@ -2204,7 +2205,8 @@
 
     function onKey(ev) {
       if (ev.key !== 'Escape') return;
-      if (!sourcePanel.hidden) { closeSourcePanel(); ev.stopPropagation(); }
+      if (!searchList.hidden) { searchList.hidden = true; ev.stopPropagation(); }
+      else if (!sourcePanel.hidden) { closeSourcePanel(); ev.stopPropagation(); }
       else if (!countryEl.hidden) { closeCountry(); ev.stopPropagation(); }
       else close();
     }

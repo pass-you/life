@@ -302,15 +302,21 @@
     state.close = closeReader;
     current = state;
 
+    // 安卓返回手势与 Esc 共用：翻译卡 / 气泡 → 目录 → 阅读器本体。
+    function back() {
+      if (state.closed) return;
+      if (root.LifeTranslate && root.LifeTranslate.dismissCard && root.LifeTranslate.dismissCard()) return;
+      if (tocPanel && !tocPanel.hidden) { toggleToc(false); return; }
+      closeReader();
+    }
+    state.back = back;
+
     function onKey(event) {
       if (state.closed) return;
       if (event.key === 'Escape') {
         event.stopPropagation();
         event.preventDefault();
-        // Esc 先收翻译卡片 / 气泡，其次目录，最后才是阅读器本体。
-        if (root.LifeTranslate && root.LifeTranslate.dismissCard && root.LifeTranslate.dismissCard()) return;
-        if (tocPanel && !tocPanel.hidden) { toggleToc(false); return; }
-        closeReader();
+        back();
         return;
       }
       // 焦点在翻译卡片输入框等控件里时，方向键 / 空格留给控件本身，不翻页。
@@ -474,6 +480,7 @@
   return {
     open: open,
     close: close,
+    back: function () { if (current && current.back) current.back(); else close(); },
     isOpen: isOpen,
     clearPos: clearPos
   };

@@ -446,6 +446,7 @@
     }
     return {
       hasSub: function () { return !!sub; },
+      isOpen: function () { return !!sub && !sub.hidden; },
       open: function () {
         if (sub) sub.hidden = false;
         else picker.click();
@@ -458,27 +459,45 @@
   }
 
   // 开合与外部点击关闭；返回 close / openImage / openSyntax 供 actions 收起面板。
+  // LIVE_MENUS 登记全部实例：安卓返回手势（MdQuick.dismiss）收最上层开着的菜单。
+  const LIVE_MENUS = [];
   function bindMenu(btn, menu, img, syn) {
     function close() {
       menu.hidden = true;
       btn.setAttribute('aria-expanded', 'false');
       img.closeSub();
       syn.close();
-      document.removeEventListener('pointerdown', onDocDown, true);
+      document.removeEventListener('pointerdown', onDocDownGuarded, true);
+      document.removeEventListener('keydown', onEsc, true);
     }
     function onDocDown(event) {
       if (!menu.contains(event.target) && event.target !== btn && !btn.contains(event.target) &&
           !img.contains(event.target) && !syn.contains(event.target)) close();
     }
+    const onDocDownGuarded = LifeOutside.guard(onDocDown);
+    // Esc 只收菜单，不穿透去关宿主弹窗（与返回手势同层级）。
+    // 宿主弹窗销毁后菜单已脱离文档：解绑并放行，不吞这次 Esc。
+    function onEsc(event) {
+      if (event.key !== 'Escape') return;
+      if (!menu.isConnected) { close(); return; }
+      event.stopPropagation();
+      close();
+    }
+    function armOutside() {
+      // 触屏合成点击先派发 pointerdown 再 click：立即挂外部关闭监听会把
+      // 本次点击当成「点了外面」，菜单开了即关。下一拍再挂监听。
+      setTimeout(function () {
+        if (!menu.hidden || syn.isOpen() || img.isOpen()) {
+          document.addEventListener('pointerdown', onDocDownGuarded, true);
+          document.addEventListener('keydown', onEsc, true);
+        }
+      }, 0);
+    }
     btn.addEventListener('click', function () {
       if (!menu.hidden || syn.isOpen()) { close(); return; }
       menu.hidden = false;
       btn.setAttribute('aria-expanded', 'true');
-      // 触屏合成点击先派发 pointerdown 再 click：立即挂外部关闭监听会把
-      // 本次点击当成「点了外面」，菜单开了即关。下一拍再挂监听。
-      setTimeout(function () {
-        if (!menu.hidden || syn.isOpen()) document.addEventListener('pointerdown', onDocDown, true);
-      }, 0);
+      armOutside();
     });
     // 图片项：触屏展开二级面板（主菜单收起），桌面直接弹系统文件选择。
     function openImage() {
@@ -486,9 +505,7 @@
         menu.hidden = true;
         btn.setAttribute('aria-expanded', 'false');
         img.open();
-        setTimeout(function () {
-          if (img.hasSub()) document.addEventListener('pointerdown', onDocDown, true);
-        }, 0);
+        armOutside();
       } else {
         close();
         img.open();
@@ -500,11 +517,25 @@
       // 二级选项卡仍属本按钮的弹出层：aria-expanded 保持 true。
       btn.setAttribute('aria-expanded', 'true');
       syn.open();
-      setTimeout(function () {
-        if (syn.isOpen()) document.addEventListener('pointerdown', onDocDown, true);
-      }, 0);
+      armOutside();
     }
-    return { close: close, openImage: openImage, openSyntax: openSyntax };
+    const ctl = {
+      close: close, openImage: openImage, openSyntax: openSyntax,
+      isOpen: function () { return !menu.hidden || syn.isOpen() || img.isOpen(); },
+      isConnected: function () { return menu.isConnected; }
+    };
+    LIVE_MENUS.push(ctl);
+    return ctl;
+  }
+
+  // 安卓返回手势：收最上层开着的快捷菜单；没有开着的返回 false，壳继续退外层。
+  function dismiss() {
+    for (let i = LIVE_MENUS.length - 1; i >= 0; i -= 1) {
+      const ctl = LIVE_MENUS[i];
+      if (!ctl.isConnected()) { LIVE_MENUS.splice(i, 1); continue; }
+      if (ctl.isOpen()) { ctl.close(); return true; }
+    }
+    return false;
   }
 
   function menuAction(menu, ctl) {
@@ -665,5 +696,5 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
   else start();
 
-  root.MdQuick = { attachPlain: attachPlain, attachVditor: attachVditor, SYNTAX: SYNTAX, flankWrap: flankWrap, transformLines: transformLines };
+  root.MdQuick = { attachPlain: attachPlain, attachVditor: attachVditor, dismiss: dismiss, SYNTAX: SYNTAX, flankWrap: flankWrap, transformLines: transformLines };
 })(typeof window !== 'undefined' ? window : null);

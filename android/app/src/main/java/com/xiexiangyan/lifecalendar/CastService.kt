@@ -250,11 +250,7 @@ class CastService : Service() {
                 if (wantCast) openStream()
             }
             "error" -> notifyStatus(msg.optString("error", "连接失败"))
-            "allow-control" -> CastOverlay.setControlAllowed(msg.optBoolean("on"))
-            "input" -> {
-                if (!msg.optBoolean("allow", true)) return
-                CastControlService.instance?.handleInput(msg)
-            }
+            "input" -> CastControlService.instance?.handleInput(msg)
             "watching-pc" -> {
                 // 电脑页面「把电脑投给手机」：自动开/关本机的电脑画面浮层。
                 val on = msg.optBoolean("on")

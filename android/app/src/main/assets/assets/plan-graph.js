@@ -1730,7 +1730,8 @@
           !event.target.closest('#plan-graph-filter-btn')) closeFilter();
       if (ctxMenu && !event.target.closest('.plan-graph-ctxmenu')) closeCtxMenu();
     }
-    document.addEventListener('pointerdown', onDocPointerDown, true);
+    var onDocPointerDownGuarded = LifeOutside.guard(onDocPointerDown);
+    document.addEventListener('pointerdown', onDocPointerDownGuarded, true);
 
     /* ----- 筛选：级联菜单（MiCo eO：时间/类型两个子菜单） ----- */
 
@@ -2403,7 +2404,7 @@
       closeFilter();
       closeCtxMenu();
       document.removeEventListener('keydown', onKey);
-      document.removeEventListener('pointerdown', onDocPointerDown, true);
+      document.removeEventListener('pointerdown', onDocPointerDownGuarded, true);
       window.removeEventListener('hashchange', close);
       overlay.remove();
       if (!document.querySelector('.expense-modal')) {

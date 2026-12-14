@@ -43,7 +43,6 @@
   var phoneWs = null;
   var phoneTimer = null;
   var phoneJoinedFlag = false;
-  var phoneAllowFlag = false;
   var phoneFatal = '';
   var phoneWant = false;
   var phonePeerKey = '';
@@ -428,17 +427,12 @@
         try { msg = JSON.parse(event.data); } catch (err) { return; }
         if (msg.t === 'joined') {
           phoneJoinedFlag = true;
-          phoneAllowFlag = !!msg.allowControl;
           setConnStatus('已连接电脑（互联通道）');
         } else if (msg.t === 'error') {
           // 配对码错误等致命问题：不再自动重连，提示去投屏页签修正。
           phoneFatal = msg.error || '连接出错';
           setConnStatus(phoneFatal + '（请到「投屏」页签核对地址与配对码）');
           try { ws.close(); } catch (err) { /* ignore */ }
-        } else if (msg.t === 'state') {
-          if (typeof msg.allowControl === 'boolean') phoneAllowFlag = msg.allowControl;
-        } else if (msg.t === 'allow-control') {
-          phoneAllowFlag = !!msg.on;
         }
         phoneMsgHandlers.forEach(function (fn) { fn(msg); });
       } else {
@@ -1479,7 +1473,6 @@
     pane.setAttribute('aria-label', '遥控');
     pane.innerHTML =
       '<section class="cast-card">' +
-      '<p class="cast-hint cast-remote-gate" role="status"></p>' +
       '<div class="cast-remote-padrow">' +
       '<div class="cast-pad" tabindex="0" role="application" aria-label="触摸板：滑动移动鼠标，轻点单击，方向键微调">触摸板</div>' +
       '<div class="cast-wheel" tabindex="0" role="slider" aria-label="滚轮：上下拖动滚动" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0"><span>滚轮</span></div>' +
@@ -1522,7 +1515,6 @@
       '</div></div>' +
       '</section>';
 
-    var gateEl = pane.querySelector('.cast-remote-gate');
     var sensInput = pane.querySelector('.cast-sens');
     var sensVal = pane.querySelector('.cast-sens-val');
     var sens = 1.5;
@@ -1536,19 +1528,8 @@
       try { localStorage.setItem(REMOTE_SENS_KEY, String(sens)); } catch (err) { /* ignore */ }
     });
 
-    function updateGate() {
-      gateEl.textContent = phoneAllowFlag
-        ? '' : '电脑侧未允许操作：请在电脑互联面板打开「允许手机操作电脑」。';
-    }
-    updateGate();
-    ctx.phoneMsg(function (msg) {
-      if (msg.t === 'state' || msg.t === 'allow-control' || msg.t === 'joined') updateGate();
-    });
-
     function sendInput(payload) {
       if (!ctx.ensurePhone()) return false;
-      // joined/state 到达前 allowControl 未知：乐观发送，由枢纽门控兜底。
-      if (phoneJoinedFlag && !phoneAllowFlag) { updateGate(); return false; }
       payload.t = 'input';
       payload.target = 'pc';
       ctx.phoneSend(payload);
@@ -1840,7 +1821,7 @@
       form.hidden = true;
     });
 
-    ctx.onActivate(function () { ctx.ensurePhone(); updateGate(); });
+    ctx.onActivate(function () { ctx.ensurePhone(); });
     return pane;
   }
 
@@ -2001,7 +1982,6 @@
     cleanups = [];
     phoneWs = null;
     phoneJoinedFlag = false;
-    phoneAllowFlag = false;
     phoneFatal = '';
     phoneWant = false;
     phonePeerKey = '';
@@ -2039,9 +2019,7 @@
       '<div class="cast-actions">' +
       '<button type="button" class="btn btn-primary cast-watch-phone">看手机屏幕</button>' +
       '<button type="button" class="btn cast-watch-pc">把电脑投给手机</button>' +
-      '<label class="cast-allow"><input type="checkbox" class="cast-allow-input">' +
-      '<span>允许手机操作电脑</span></label>' +
-      '<p class="cast-hint cast-control-hint">手机操作电脑需要本机运行桌面版或本地服务；关闭开关时手机只能观看。</p>' +
+      '<p class="cast-hint cast-control-hint">手机连接后即可互相投屏与操作，无需额外确认；电脑操作手机需手机启用无障碍服务。</p>' +
       '</div>' +
       '</section>' +
       '</aside>' +
@@ -2079,7 +2057,6 @@
     var barEl = overlay.querySelector('.cast-view-bar');
     var viewLabel = overlay.querySelector('.cast-view-label');
     var controlInput = overlay.querySelector('.cast-control-input');
-    var allowInput = overlay.querySelector('.cast-allow-input');
     var keyInput = overlay.querySelector('.cast-key-input');
     var watchPhoneBtn = overlay.querySelector('.cast-watch-phone');
     var watchPcBtn = overlay.querySelector('.cast-watch-pc');
@@ -2244,7 +2221,6 @@
 
     function renderState(msg) {
       state = msg;
-      allowInput.checked = !!msg.allowControl;
       var pushOn = !!msg.watchingPc;
       watchPcBtn.textContent = pushOn ? '停止投给手机' : '把电脑投给手机';
       watchPcBtn.classList.toggle('btn-primary', pushOn);
@@ -2453,9 +2429,6 @@
       sendHub({ t: 'input', target: 'phone', id: watchPhoneId, kind: 'text', text: text });
       keyInput.value = '';
     });
-    allowInput.addEventListener('change', function () {
-      sendHub({ t: 'allow-control', on: allowInput.checked });
-    });
 
     watchPhoneBtn.addEventListener('click', function () {
       var phones = state && state.clients ? state.clients.filter(function (c) { return c.role === 'phone'; }) : [];
@@ -2607,6 +2580,9 @@
     overlay.querySelector('.cast-close').addEventListener('click', close);
     overlay.addEventListener('keydown', function (event) {
       if (event.key !== 'Escape' || document.activeElement === keyInput) return;
+      // 照片预览在最上层：先收预览，再退全屏，最后才关面板（与返回手势一致）。
+      var lb = overlay.querySelector('.cast-lightbox');
+      if (lb) { lb.querySelector('.cast-lightbox-close').click(); return; }
       if (viewMain.classList.contains('is-full')) { setFull(false); return; }
       close();
     });
