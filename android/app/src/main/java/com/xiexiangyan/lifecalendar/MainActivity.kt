@@ -1460,10 +1460,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun musicPairKey(): String {
         val existing = prefs().getString("musicPairKey", null)
-        if (existing != null && Regex("^[0-9a-f]{16}$").matches(existing)) return existing
-        val bytes = ByteArray(8)
-        java.security.SecureRandom().nextBytes(bytes)
-        val key = bytes.joinToString("") { "%02x".format(it) }
+        if (existing != null && Regex("^\\d{6}$").matches(existing)) return existing
+        // 旧 16 位码不再识别：升级后换新 6 位码并覆写。
+        val key = "%06d".format(java.security.SecureRandom().nextInt(1000000))
         prefs().edit().putString("musicPairKey", key).apply()
         return key
     }

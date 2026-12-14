@@ -285,7 +285,7 @@
       '<div class="local-sync-form">' +
       '<label>对方地址<input type="text" data-peer-address placeholder="192.168.1.5:8766" value="' +
       esc(peers[0] ? peers[0].address : '') + '"></label>' +
-      '<label>配对码<input type="text" data-peer-key placeholder="对方的 16 位配对码" value="' +
+      '<label>配对码<input type="text" data-peer-key placeholder="对方的 6 位配对码" value="' +
       esc(peers[0] ? peers[0].key : '') + '"></label>' +
       '<button type="button" class="btn btn-sm btn-primary" data-sync-pull>拉取缺失音频</button>' +
       '</div><p class="local-sync-info" data-sync-pull-status role="status" aria-live="polite"></p></section>' +

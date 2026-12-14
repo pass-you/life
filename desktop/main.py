@@ -144,11 +144,12 @@ def music_pair_key() -> str:
     key_file = CONFIG_DIR / "music-key"
     try:
         value = key_file.read_text(encoding="utf-8").strip()
-        if re.fullmatch(r"[0-9a-f]{16}", value):
+        if re.fullmatch(r"[0-9]{6}", value):
             return value
     except OSError:
         pass
-    value = secrets.token_hex(8)
+    # 旧 16 位码不再识别：升级后换新 6 位码并覆写。
+    value = "%06d" % secrets.randbelow(1000000)
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         key_file.write_text(value, encoding="utf-8")

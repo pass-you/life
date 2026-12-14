@@ -654,6 +654,8 @@
     // 自定义颜色圈：「+」选定的颜色自动收进颜色圈（数量不限，全部保留），
     // 随 MD 头部「自定义颜色」行导出 / 导入恢复；展开面板后右键 / 长按删除。
     customColors: [],
+    // 自定义记账分类：进入下拉与月/年统计，随 MD 头部「记账分类」行导出 / 导入。
+    expenseCats: [],
     // 界面字体：'default' 即 CSS 默认字体栈；其余 id 见 FONT_PRESETS。
     font: 'default',
     fontName: '', // 自定义导入字体的显示名（随 MD「界面字体名」行导出 / 恢复）
@@ -922,14 +924,7 @@
     if (typeof node.highlights !== 'string') node.highlights = '';
     if (typeof node.next !== 'string') node.next = '';
     if (!Array.isArray(node.expenses)) node.expenses = [];
-    node.expenses = node.expenses.map(function (item) {
-      return {
-        name: item && typeof item.name === 'string' ? item.name : '',
-        price: item && Number.isFinite(item.price) ? Math.max(0, Math.round(item.price)) : 0,
-        // 'in' 表示进账（退款、报销等），其余一律按支出处理（兼容旧文件）。
-        type: item && item.type === 'in' ? 'in' : 'out'
-      };
-    }).filter(function (item) {
+    node.expenses = node.expenses.map(normalizeExpenseItem).filter(function (item) {
       return !!(item.name || item.price);
     });
     normalizedDays.add(node);
@@ -1536,19 +1531,102 @@
     return (value < 0 ? '-¥' : '¥') + (Math.abs(value) / 100).toFixed(2);
   }
 
+  // 支出分类：内置 7 类 + 用户自定义（state.expenseCats，随 MD 头部「记账分类」行同步）。
+  const EXPENSE_CATS = ['早饭', '午饭', '晚饭', '买菜', '零食', '水果', '生活用品'];
+  // 旧版固定分类：读旧文件时自动注册为自定义分类，历史统计不丢；「其他」并入未分类。
+  const LEGACY_EXPENSE_CATS = ['衣服', '话费', '牛奶', '其他'];
+
+  // 自定义分类名：1–12 个中英文或数字（不含分隔符，MD 行与尾段正则安全）；
+  // 「其他」是未分类归集桶、「未分类」是空选项文案，均为保留名。
+  function validExpenseCatName(name) {
+    return typeof name === 'string' && /^[A-Za-z0-9\u4e00-\u9fa5]{1,12}$/.test(name) &&
+      name !== '其他' && name !== '未分类';
+  }
+
+  function registerExpenseCat(name) {
+    if (!validExpenseCatName(name)) return false;
+    if (EXPENSE_CATS.indexOf(name) < 0 && state.expenseCats.indexOf(name) < 0) {
+      state.expenseCats.push(name);
+    }
+    return true;
+  }
+
+  function isExpenseCat(cat) {
+    return EXPENSE_CATS.indexOf(cat) >= 0 || state.expenseCats.indexOf(cat) >= 0;
+  }
+
+  function allExpenseCats() {
+    return EXPENSE_CATS.concat(state.expenseCats);
+  }
+
+  // 统计类型 = 可选分类 + 「其他」（未分类归集，不作为下拉选项）。
+  function statsCats() {
+    return allExpenseCats().concat('其他');
+  }
+
+  // 三处（运行时 / 导入 / 弹窗关闭）共用的规范化；cat 只认已注册分类。
+  function normalizeExpenseItem(item) {
+    return {
+      name: item && typeof item.name === 'string' ? item.name : '',
+      price: item && Number.isFinite(item.price) ? Math.max(0, Math.round(item.price)) : 0,
+      // 'in' 表示进账（退款、报销等），其余一律按支出处理（兼容旧文件）。
+      type: item && item.type === 'in' ? 'in' : 'out',
+      cat: item && item.cat !== '其他' && isExpenseCat(item.cat) ? item.cat : ''
+    };
+  }
+
+  // 分类推断（下拉显示与统计共用）：显式分类优先，其次物品名恰为分类名；
+  // 不做关键词猜测，不改写存量数据。
+  function inferExpenseCat(item) {
+    if (item && isExpenseCat(item.cat)) return item.cat;
+    const name = item ? String(item.name || '').trim() : '';
+    return isExpenseCat(name) ? name : '';
+  }
+
+  // 统计口径：未分类归「其他」。
+  function expenseCatOf(item) {
+    return inferExpenseCat(item) || '其他';
+  }
+
   function parseExpenseLines(value) {
     const items = [];
+    // 尾段认内置 + 旧版分类 + 自定义；旧分类读到时注册为自定义，统计不丢。
+    const tailRe = new RegExp('(?:^|\\s*[·:：]\\s*)分类=(' +
+      EXPENSE_CATS.concat(LEGACY_EXPENSE_CATS, state.expenseCats).join('|') + ')\\s*$');
     String(value || '').split('\n').forEach(function (line) {
       // 行首 + 表示进账（退款、报销等），无符号或 - 均为支出。
       // 小数位不设限：手写 3 位以上小数按分四舍五入，不再整行静默丢弃。
       const match = /^\s*-\s*([+-]?)(\d+(?:\.\d+)?)\s*元(?:\s*[·:：]\s*(.*))?\s*$/.exec(line);
       if (!match) return;
-      const name = (match[3] || '').trim();
+      let name = (match[3] || '').trim();
+      let cat = '';
+      const tail = tailRe.exec(name);
+      if (tail) {
+        cat = tail[1];
+        name = name.slice(0, tail.index).trim();
+        if (cat === '其他') cat = ''; // 「其他”即未分类归集桶，不落显式分类
+        else if (EXPENSE_CATS.indexOf(cat) < 0) registerExpenseCat(cat);
+      }
       const price = Math.max(0, amountToCents(match[2]));
       const type = match[1] === '+' ? 'in' : 'out';
-      if (name || price) items.push({ name: name, price: price, type: type });
+      if (name || price) items.push({ name: name, price: price, type: type, cat: cat });
     });
     return items;
+  }
+
+  // 月度分类合计（毛支出，进账不冲抵）；年口径由 12 个月累加。
+  function catTotalsOfMonth(mNode) {
+    const totals = {};
+    statsCats().forEach(function (cat) { totals[cat] = 0; });
+    if (!mNode || !mNode.days) return totals;
+    Object.keys(mNode.days).forEach(function (key) {
+      const dNode = mNode.days[key];
+      (dNode && Array.isArray(dNode.expenses) ? dNode.expenses : []).forEach(function (item) {
+        if (!item || item.type === 'in' || !Number.isFinite(item.price)) return;
+        totals[expenseCatOf(item)] += item.price;
+      });
+    });
+    return totals;
   }
 
   // 电影行解析见 film-record.js（与 node 测试共用）。
@@ -3255,6 +3333,8 @@
       state.customColors = parsed.customColors;
       buildSwatches();
     }
+    // 自定义记账分类随文件走：文件里有就用文件的；没有则保留本机并随下次落盘补写。
+    if (parsed.expenseCats) state.expenseCats = parsed.expenseCats;
     // 界面字体随文件走：文件里有就用文件的；没有则保留本机选择并随下次落盘补写。
     // 自定义字体 id 也接受：本机没有字体文件时先按默认显示，导入后自动接回。
     if (parsed.font) {
@@ -7404,6 +7484,25 @@
     });
   }
 
+  // 分类统计块：毛支出口径（进账不冲抵），占比条纯 CSS 随主题色。
+  function catStatsMarkup(totals, label) {
+    const cats = statsCats();
+    const sum = cats.reduce(function (s, c) { return s + totals[c]; }, 0);
+    const rows = cats.map(function (cat) {
+      const cents = totals[cat];
+      const pct = sum > 0 ? cents / sum * 100 : 0;
+      return '<div class="finance-cat' + (cents ? '' : ' is-zero') + '">' +
+        '<span class="finance-cat-name">' + cat + '</span>' +
+        '<span class="finance-cat-bar"><i style="width:' + pct.toFixed(1) + '%"></i></span>' +
+        '<strong class="finance-cat-val">' + formatCents(cents) + '</strong>' +
+        '<span class="finance-cat-pct">' + (cents ? Math.round(pct) + '%' : '—') + '</span></div>';
+    }).join('');
+    return '<div class="finance-cats">' +
+      '<div class="finance-cats-head"><span class="finance-days-label">' + label + '</span>' +
+      '<span class="finance-cats-note">毛支出 · 进账不冲抵' +
+      (sum ? ' · 合计 ' + formatCents(sum) : '') + '</span></div>' + rows + '</div>';
+  }
+
   function openMonthFinanceModal(year, month) {
     if (document.querySelector('.expense-modal')) return;
     const node = monthNode(year, month);
@@ -7442,7 +7541,8 @@
       '<div class="finance-stat"><span>净收入</span><strong id="finance-month-net" class="' +
       (net < 0 ? 'is-negative' : '') + '">' + formatCents(net) + '</strong></div></div>' +
       '<div class="finance-days"><span class="finance-days-label">每日支出</span>' +
-      (days || '<span class="finance-empty">本月暂无支出</span>') + '</div></div>';
+      (days || '<span class="finance-empty">本月暂无支出</span>') + '</div>' +
+      catStatsMarkup(catTotalsOfMonth(node), '支出分类') + '</div>';
 
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
@@ -7511,12 +7611,16 @@
     let income = 0;
     let expense = 0;
     let rows = '';
+    const yearCats = {};
+    statsCats().forEach(function (cat) { yearCats[cat] = 0; });
     for (let m = 1; m <= 12; m += 1) {
       const mNode = monthNode(year, m);
       const monthIncome = monthIncomeCents(mNode);
       const monthExpense = monthExpenseCents(mNode);
       income += monthIncome;
       expense += monthExpense;
+      const monthCats = catTotalsOfMonth(mNode);
+      statsCats().forEach(function (cat) { yearCats[cat] += monthCats[cat]; });
       rows += '<tr><th scope="row">' + m + ' 月</th><td>' +
         formatCents(monthExpense) + '</td><td>' + formatCents(monthIncome) + '</td></tr>';
     }
@@ -7540,7 +7644,8 @@
       (net < 0 ? 'is-negative' : '') + '">' + formatCents(net) + '</strong></div></div>' +
       '<div class="finance-table-wrap"><table class="finance-table">' +
       '<thead><tr><th>月份</th><th>支出</th><th>收入</th></tr></thead>' +
-      '<tbody>' + rows + '</tbody></table></div></div>';
+      '<tbody>' + rows + '</tbody></table></div>' +
+      catStatsMarkup(yearCats, '全年支出分类') + '</div>';
 
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
@@ -7874,6 +7979,8 @@
     wireLangEntry();
   }
 
+  /* ---------------- 记账 ---------------- */
+
   function wireExpenseEntry(year, month, day) {
     const button = app.querySelector('[data-expense-open]');
     if (!button) return;
@@ -7885,7 +7992,9 @@
   function openExpenseModal(year, month, day) {
     if (document.querySelector('.expense-modal')) return;
     const node = dayNode(year, month, day, true);
-    if (!node.expenses.length) node.expenses.push({ name: '', price: 0, type: 'out' });
+    if (!node.expenses.length) {
+      node.expenses.push({ name: '', price: 0, type: 'out', cat: '' });
+    }
     // 打开时快照：纯浏览关闭不触发全量生成+写盘+云端推送。
     const openSnapshot = JSON.stringify(node.expenses);
 
@@ -7931,15 +8040,22 @@
       countEl.textContent = count + ' 笔';
     }
 
-    function renderRows(focusIndex) {
+    function renderRows(focusIndex, focusPrice) {
       if (!node.expenses.length) {
         list.innerHTML = '<p class="expense-empty">还没有记账，添加第一笔。</p>';
       } else {
         list.innerHTML = node.expenses.map(function (item, index) {
           const isIn = item.type === 'in';
+          const shown = inferExpenseCat(item);
           return '<div class="expense-row' + (isIn ? ' is-in' : '') + '" data-index="' + index + '">' +
             '<input class="expense-name" type="text" value="' + esc(item.name) +
             '" placeholder="物品名称" aria-label="第 ' + (index + 1) + ' 笔物品名称">' +
+            '<select class="expense-cat" aria-label="第 ' + (index + 1) + ' 笔分类">' +
+            '<option value=""' + (shown ? '' : ' selected') + '>未分类</option>' +
+            allExpenseCats().map(function (cat) {
+              return '<option value="' + esc(cat) + '"' + (shown === cat ? ' selected' : '') + '>' + esc(cat) + '</option>';
+            }).join('') +
+            '<option value="__new__">＋ 自定义…</option></select>' +
             '<div class="expense-price">' +
             '<button type="button" class="expense-sign" data-sign-toggle ' +
             'aria-label="第 ' + (index + 1) + ' 笔，' + (isIn ? '进账' : '支出') +
@@ -7955,7 +8071,7 @@
       updateTotals();
       if (focusIndex !== undefined && focusIndex !== null) {
         const row = list.querySelector('.expense-row[data-index="' + focusIndex + '"]');
-        if (row) row.querySelector('.expense-name').focus();
+        if (row) row.querySelector(focusPrice ? '.expense-price-input' : '.expense-name').focus();
       }
     }
 
@@ -7965,7 +8081,8 @@
         return {
           name: String(item.name || '').trim(),
           price: Math.max(0, Math.round(item.price || 0)),
-          type: item.type === 'in' ? 'in' : 'out'
+          type: item.type === 'in' ? 'in' : 'out',
+          cat: item.cat !== '其他' && isExpenseCat(item.cat) ? item.cat : ''
         };
       }).filter(function (item) {
         return item.name || item.price;
@@ -7993,6 +8110,7 @@
     }
 
     list.addEventListener('input', function (event) {
+      if (event.target.classList.contains('expense-cat')) return; // select 走 change
       const row = event.target.closest('.expense-row');
       if (!row) return;
       const item = node.expenses[Number(row.dataset.index)];
@@ -8003,6 +8121,45 @@
         item.price = Math.max(0, amountToCents(event.target.value));
       }
       updateTotals();
+      markDirty();
+    });
+
+    list.addEventListener('change', function (event) {
+      if (!event.target.classList.contains('expense-cat')) return;
+      const row = event.target.closest('.expense-row');
+      const item = row ? node.expenses[Number(row.dataset.index)] : null;
+      if (!item) return;
+      if (event.target.value === '__new__') {
+        // 自定义分类：下拉原位换成小输入框，Enter / 失焦提交，Esc 取消。
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'expense-cat expense-cat-new';
+        input.maxLength = 12;
+        input.placeholder = '新分类名';
+        input.title = '1–12 个中英文或数字，回车确认，Esc 取消';
+        input.setAttribute('aria-label', '自定义分类名称，回车确认');
+        event.target.replaceWith(input);
+        input.focus();
+        let done = false;
+        function finish(commit) {
+          if (done) return;
+          done = true;
+          const name = input.value.trim();
+          if (commit && validExpenseCatName(name)) {
+            registerExpenseCat(name);
+            item.cat = name;
+            markDirty();
+          }
+          renderRows();
+        }
+        input.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); finish(true); }
+          else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
+        });
+        input.addEventListener('blur', function () { finish(true); });
+        return;
+      }
+      item.cat = isExpenseCat(event.target.value) ? event.target.value : '';
       markDirty();
     });
 
@@ -8034,7 +8191,7 @@
     });
 
     addButton.addEventListener('click', function () {
-      node.expenses.push({ name: '', price: 0, type: 'out' });
+      node.expenses.push({ name: '', price: 0, type: 'out', cat: '' });
       renderRows(node.expenses.length - 1);
       markDirty();
     });
@@ -12991,7 +13148,7 @@
         '<div class="book-pair-form">' +
         '<input id="book-pair-address" type="text" placeholder="对方地址，如 192.168.1.5:8766" spellcheck="false" ' +
         'autocomplete="off" aria-label="对方设备地址">' +
-        '<input id="book-pair-key" type="text" placeholder="对方的 16 位配对码" spellcheck="false" ' +
+        '<input id="book-pair-key" type="text" placeholder="对方的 6 位配对码" spellcheck="false" ' +
         'autocomplete="off" aria-label="对方设备配对码">' +
         '<button type="button" class="btn btn-sm btn-primary" id="book-pair-go">连接并保存</button>' +
         '</div><p class="book-panel-hint" id="book-pair-hint" role="status" aria-live="polite"></p>' +
@@ -15497,7 +15654,8 @@
       state.customColors.join(','),
       state.font,
       state.fontName,
-      window.LifeTranslate ? LifeTranslate.getHotkey() : ''
+      window.LifeTranslate ? LifeTranslate.getHotkey() : '',
+      state.expenseCats.join(',')
     ];
     // 导出时间戳分钟级变化：命中缓存但分钟翻了时只替换该行，不重建整片。
     if (sliceHit(mdSlices.header, fields)) {
@@ -15513,7 +15671,7 @@
       '',
       '> 此文件由「人生日历」生成，可直接导入网站恢复记录。',
       '',
-      '- 格式版本：21',
+      '- 格式版本：23',
       // 导出时间行每次生成都取当前时间：digest 比对会剔除该行，不影响判重。
       '- 导出时间：' + nowStamp(),
       '- 主题色：' + state.color
@@ -15530,6 +15688,9 @@
     const trHotkey = window.LifeTranslate ? LifeTranslate.getHotkey() : '';
     if (trHotkey && !LifeTranslate.isDefaultHotkey(trHotkey)) {
       parts.push('- 翻译快捷键：' + trHotkey);
+    }
+    if (state.expenseCats.length) {
+      parts.push('- 记账分类：' + state.expenseCats.join(','));
     }
     if (state.birthday) {
       parts.push('- 生日：' + state.birthday.y + '-' + pad2(state.birthday.m) + '-' + pad2(state.birthday.d));
@@ -15606,7 +15767,7 @@
 
   function buildDaySlice(year, month, day, dNode, cache) {
     const expenseSig = (dNode.expenses || []).map(function (item) {
-      return item ? item.type + ':' + item.price + ':' + item.name : '';
+      return item ? item.type + ':' + item.price + ':' + item.name + ':' + (item.cat || '') : '';
     }).join('\u0002');
     const fields = [dNode.mood, dNode.weather, dNode.journal, dNode.highlights, dNode.next, expenseSig];
     if (sliceHit(cache, fields)) return cache.text;
@@ -15621,7 +15782,8 @@
       return item && (item.name || item.price);
     }).map(function (item) {
       return '- ' + (item.type === 'in' ? '+' : '') + centsToYuan(item.price) + ' 元' +
-        (item.name ? ' · ' + item.name : '');
+        (item.name ? ' · ' + item.name : '') +
+        (item.cat ? ' · 分类=' + item.cat : '');
     }).join('\n');
     pushField(parts, '##### 今日支出', expenseLines);
     pushField(parts, '##### 明日计划', dNode.next);
@@ -15885,6 +16047,10 @@
     state.localMusic = [];
     const previousBooks = state.books;
     state.books = [];
+    // 解析期分类注册进临时表：导入取消 / 失败不污染本机自定义分类。
+    const previousExpenseCats = state.expenseCats;
+    state.expenseCats = [];
+    let expenseCatsHeader = false;
     const bookHashes = new Set();
     const localHashes = new Set(); // 本地音乐按 hash 判重：Set 替代逐条 some 的 O(n²)
     let color = null;
@@ -15980,13 +16146,8 @@
       if (typeof dNode.highlights !== 'string') dNode.highlights = '';
       if (typeof dNode.next !== 'string') dNode.next = '';
       if (!Array.isArray(dNode.expenses)) dNode.expenses = [];
-      dNode.expenses = dNode.expenses.map(function (item) {
-        return {
-          name: item && typeof item.name === 'string' ? item.name : '',
-          price: item && Number.isFinite(item.price) ? Math.max(0, Math.round(item.price)) : 0,
-          type: item && item.type === 'in' ? 'in' : 'out'
-        };
-      }).filter(function (item) { return !!(item.name || item.price); });
+      dNode.expenses = dNode.expenses.map(normalizeExpenseItem)
+        .filter(function (item) { return !!(item.name || item.price); });
       // 旧版「今日电影」字段改由解析器迁移进「看过的电影」。
       delete dNode.movies;
       return dNode;
@@ -16198,6 +16359,12 @@
           if (match) fontName = match[1];
           match = /^-\s*翻译快捷键：\s*([A-Za-z0-9+]{2,40})\s*$/.exec(line);
           if (match && window.LifeTranslate && LifeTranslate.normalizeHotkey(match[1])) translateHotkey = match[1];
+          match = /^-\s*记账分类：\s*(.+?)\s*$/.exec(line);
+          if (match) {
+            // 自定义分类随文件走：先于支出行注册进临时表；旧「记账快捷键」行不再识别。
+            expenseCatsHeader = true;
+            match[1].split(',').forEach(function (part) { registerExpenseCat(part.trim()); });
+          }
           match = /^-\s*生日：\s*(\d{4})-(\d{1,2})-(\d{1,2})\s*$/.exec(line);
           if (match) {
             birthday = { y: Number(match[1]), m: Number(match[2]), d: Number(match[3]) };
@@ -16602,6 +16769,10 @@
       state.localMusic = previousLocalMusic;
       const books = window.BookRecord ? BookRecord.uniqueBooks(state.books) : state.books;
       state.books = previousBooks;
+      // 头部行 + 正文旧分类的注册结果都保留；都没有则沿用本机列表。
+      const parsedExpenseCats = (expenseCatsHeader || state.expenseCats.length)
+        ? state.expenseCats.slice() : null;
+      state.expenseCats = previousExpenseCats;
       if (bookSourceLines) {
         if (window.BookRecord) parsedBookSources = BookRecord.parseSourceLines(bookSourceLines.join('\n'));
         bookSourceLines = null;
@@ -16618,6 +16789,7 @@
         font: font,
         fontName: fontName,
         translateHotkey: translateHotkey,
+        expenseCats: parsedExpenseCats,
         birthday: birthday,
         birthdayType: birthdayType,
         tmdbKey: tmdbKey,

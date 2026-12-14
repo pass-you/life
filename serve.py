@@ -102,11 +102,11 @@ _MUSIC_KEY_CACHE = ""  # music_key() 的内存缓存：配对码文件写不进�
 
 
 def music_key() -> str:
-    """局域网互取配对码：生成一次持久保存，三端凭它互相拉取音频。"""
+    """局域网互取配对码：6 位数字，与投屏配对码同款式；生成一次持久保存。"""
     global _MUSIC_KEY_CACHE
     try:
         value = MUSIC_KEY_FILE.read_text(encoding="utf-8").strip()
-        if re.fullmatch(r"[0-9a-f]{16}", value):
+        if re.fullmatch(r"[0-9]{6}", value):
             _MUSIC_KEY_CACHE = value
             return value
     except OSError:
@@ -114,7 +114,8 @@ def music_key() -> str:
     # 落盘失败也复用同一配对码（内存缓存），否则每次调用换新码，对端永远配不上。
     if _MUSIC_KEY_CACHE:
         return _MUSIC_KEY_CACHE
-    value = secrets.token_hex(8)
+    # 旧 16 位码文件不再识别：升级后换新 6 位码并覆写，对端按面板新码重配一次。
+    value = "%06d" % secrets.randbelow(1000000)
     _MUSIC_KEY_CACHE = value
     try:
         MUSIC_KEY_FILE.parent.mkdir(exist_ok=True)
