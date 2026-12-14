@@ -703,6 +703,10 @@ window.LifeNotepaper = (function () {
             el.innerHTML = html;
             el.classList.add('md-body');
             if (hooks.decorate) hooks.decorate(el);
+            // 磁贴里的任务复选框保持只读展示：点击不写回（进编辑器才可勾选）。
+            el.querySelectorAll('input[type="checkbox"]').forEach(function (box) {
+              box.disabled = true;
+            });
           }).catch(function () { /* 保留纯文本预览 */ });
         });
       }, { root: box, rootMargin: '200px' });
@@ -1180,6 +1184,10 @@ window.LifeNotepaper = (function () {
       if (!ed || ed.renderEpoch !== epoch) return;
       ed.preview.innerHTML = html || '<p class="np-preview-empty">（空）</p>';
       if (hooks.decorate) hooks.decorate(ed.preview);
+      // Lute 产出的任务复选框带 disabled：花笺预览允许直接勾选写回。
+      ed.preview.querySelectorAll('input[type="checkbox"]').forEach(function (box) {
+        box.disabled = false;
+      });
       // 图片异步解码完成后高度会变：加载事件触发重测。
       ed.preview.querySelectorAll('img').forEach(function (img) {
         if (!img.complete) img.addEventListener('load', function () { scheduleMeasure(); }, { once: true });

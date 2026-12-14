@@ -1,16 +1,16 @@
 {
-  "version": "1.2.44",
-  "notes": "记账分类列表改版：移除独立分类管理区，点记账行分类按钮弹出主题色分类列表（配色随网页主题色，替换灰色原生下拉），列表内直接选中/×删除任意分类（含内置）/＋新增自定义分类，日/月/年同步并随MD保存",
+  "version": "1.2.45",
+  "notes": "v1.2.45",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 43611495,
-    "sha256": "f2ae4e68e2b6478754370f04204b30f595c4c28e4b8ca1c262af121a2e33962c"
+    "size": 43643163,
+    "sha256": "4887b53774958c39a3e7efda6c61db62b6f1ecec318352ebeeb647b9f08fcbfd"
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 12377451,
-    "sha256": "55e45e59052b28f3a30e4482d961210abcb82368096c717b83ed5e4af7bbb312"
+    "size": 12411782,
+    "sha256": "b4cc237665ac806e1f7f5e7926aca9449c94f8907c5e673c53202ebeedeb0f77"
   }
 }
