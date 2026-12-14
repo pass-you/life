@@ -199,7 +199,13 @@ object CastOverlay {
                 refreshTransform()
             }
         }
-        overlay.addView(screen, FrameLayout.LayoutParams(
+        // 画面与工具条垂直分栏：工具条占布局空间而非叠在画面上，
+        // 「适应」时电脑任务栏完整可见、可点；收起工具条后画面自动占满。
+        val column = LinearLayout(activity)
+        column.orientation = LinearLayout.VERTICAL
+        column.addView(screen, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        overlay.addView(column, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         screenView = screen
 
@@ -353,10 +359,9 @@ object CastOverlay {
         }
         barButton("退出", accentColor) { hide() }
 
-        val bottomLp = FrameLayout.LayoutParams(
+        val bottomLp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        bottomLp.gravity = Gravity.BOTTOM
-        overlay.addView(bottom, bottomLp)
+        column.addView(bottom, bottomLp)
         overlay.addView(expand, expandLp)
         refreshTransform()
 
