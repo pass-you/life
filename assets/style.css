@@ -2817,6 +2817,48 @@ input.expense-cat-new {
   background: var(--accent-ghost);
 }
 
+/* 删除撤销条：误删后出现，一键恢复最近一笔；连续删除可逐笔撤销（Ctrl+Z 同效）。 */
+.expense-undo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 9px;
+  padding: 8px 12px;
+  border: 1px solid var(--accent-line);
+  border-radius: 10px;
+  background: var(--accent-ghost);
+  font-size: 12.5px;
+}
+
+.expense-undo[hidden] {
+  display: none;
+}
+
+.expense-undo-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.expense-undo-btn {
+  flex: none;
+  padding: 5px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.expense-undo-btn:hover {
+  background: var(--accent-ink);
+}
+
 .expense-empty {
   margin: 6px 0;
   font-size: 13px;
@@ -2828,6 +2870,94 @@ input.expense-cat-new {
   font-size: 11.5px;
   line-height: 1.6;
   color: var(--muted);
+}
+
+/* 分类管理区：chip 一览 + × 删除 + ＋ 新增（日/月/年共用一份分类列表） */
+.expense-cats-manage {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.expense-cats-label {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.expense-cats-label em {
+  margin-left: 6px;
+  font-style: normal;
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.expense-cat-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.expense-cat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.expense-cat-chip-del {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.expense-cat-chip-del:hover {
+  color: #b4554c;
+  background: rgba(180, 85, 76, 0.1);
+}
+
+.expense-cat-chip-add {
+  padding: 4px 10px;
+  border: 1px dashed var(--accent-line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--accent-ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.expense-cat-chip-add:hover {
+  background: var(--accent-ghost);
+}
+
+input.expense-cat-chip-input {
+  width: 110px;
+  padding: 4px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .finance-card {
@@ -3008,7 +3138,7 @@ input.expense-cat-new {
 
 .finance-cat {
   display: grid;
-  grid-template-columns: 64px minmax(0, 1fr) 84px 40px;
+  grid-template-columns: 64px minmax(0, 1fr) 84px 40px 22px;
   gap: 10px;
   align-items: center;
   padding: 4px 0;
@@ -3049,6 +3179,32 @@ input.expense-cat-new {
   text-align: right;
   font-size: 11.5px;
   color: var(--muted);
+}
+
+.finance-cat-del,
+.finance-cat-del-spacer {
+  width: 20px;
+  height: 20px;
+}
+
+.finance-cat-del {
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.finance-cat-del:hover {
+  color: #b4554c;
+  background: rgba(180, 85, 76, 0.1);
+}
+
+.finance-cat.is-zero .finance-cat-del {
+  opacity: 1;
 }
 
 @media (max-width: 720px) {
