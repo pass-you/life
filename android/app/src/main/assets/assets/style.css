@@ -13755,6 +13755,15 @@ body.book-reader-open { overflow: hidden; }
 .np-preview {
   font-size: var(--np-font, 15px);
   word-break: break-word;
+  /* 覆盖 .md-body 的回顾卡片限高：花笺预览随滚动 pane 完整展开。 */
+  max-height: none;
+  overflow: visible;
+}
+
+/* 覆盖 .md-body 的只读复选框：花笺预览可直接勾选任务，写回正文。 */
+.np-preview input[type="checkbox"] {
+  pointer-events: auto;
+  cursor: pointer;
 }
 
 .np-preview-empty {

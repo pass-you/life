@@ -745,6 +745,25 @@ window.LifeNotepaper = (function () {
     if (!overlay) return;
     if (view === 'list') renderNoteCards();
     else if (view === 'trash') renderTrash();
+    else if (view === 'editor') {
+      // 编辑器里通过菜单改分类 / 钉住 / 底色：同步头部控件状态。
+      var note = findNote(currentId);
+      if (note) {
+        var select = overlay.querySelector('[data-np-cat]');
+        if (select) {
+          select.innerHTML = '<option value="">未分类</option>' + data().cats.map(function (cat) {
+            return '<option value="' + esc(cat) + '">' + esc(cat) + '</option>';
+          }).join('');
+          select.value = note.category;
+        }
+        var pinBtn = overlay.querySelector('[data-np-pin]');
+        if (pinBtn) {
+          pinBtn.classList.toggle('is-on', note.pinned);
+          pinBtn.setAttribute('aria-pressed', String(note.pinned));
+          pinBtn.title = note.pinned ? '取消钉住' : '钉住置顶';
+        }
+      }
+    }
     updateCount();
   }
 
@@ -1103,6 +1122,7 @@ window.LifeNotepaper = (function () {
   function markEditorDirty() {
     dirty = true;
     setSaveState('未保存', 'is-dirty');
+    updateCount();
     var words = overlay && overlay.querySelector('[data-np-words]');
     if (words && ed) words.textContent = R.countChars(ed.textarea.value) + ' 字';
     schedulePreviewRender();

@@ -275,7 +275,8 @@
 
   function noteLines(note) {
     const lines = [];
-    const bits = [lineText(note.title, TITLE_MAX) || '无标题花笺', note.id];
+    const title = lineText(note.title, TITLE_MAX);
+    const bits = title ? [title, note.id] : [note.id];
     if (note.category) bits.push('分类=' + cleanCat(note.category));
     bits.push('创建=' + note.createdAt);
     bits.push('更新=' + note.updatedAt);
