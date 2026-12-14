@@ -24,6 +24,7 @@
   var reconnectTimer = null;
   var hubLiveProbe = null;     // 实时流需求探测（open() 注册）：仅观看/收听时启用静默看门狗
   var PEERS_KEY = 'life.cast.peers';
+  var PHONE_PEER_KEY = 'life.cast.phonePeer';   // 电脑侧记住的手机地址/配对码（主动拨号用）
   var REMOTE_BTNS_KEY = 'life.cast.remoteButtons';
   var REMOTE_SENS_KEY = 'life.cast.remoteSens';
   var FRAME_MAGIC = [0x4c, 0x43, 0x46, 0x31]; // 'LCF1'
@@ -91,8 +92,13 @@
     var viaBridge = await bridgeCall('cast_info', {});
     if (viaBridge && viaBridge.ok) {
       // 安卓壳没有本地枢纽：配对信息来自用户填写的对端地址。
+      // 对称化：电脑邀请连接后原生记住的对端信息，其他页签免手填。
+      if (viaBridge.peerAddress && viaBridge.peerCode) {
+        rememberPeer(viaBridge.peerAddress, viaBridge.peerCode);
+      }
       return { platform: 'android', controlReady: !!viaBridge.controlReady,
-               connected: !!viaBridge.connected, streaming: !!viaBridge.streaming };
+               connected: !!viaBridge.connected, streaming: !!viaBridge.streaming,
+               key: viaBridge.key || '', lan: viaBridge.lan || [] };
     }
     try {
       var resp = await fetch('/api/cast/info', { cache: 'no-store' });
@@ -2011,6 +2017,13 @@
       '<div class="cast-pair-info"><span class="cast-pair-label">电脑地址</span>' +
       '<span class="cast-addr">检测中…</span></div>' +
       '</section>' +
+      '<section class="cast-card cast-dial-card">' +
+      '<h3>主动连接手机</h3>' +
+      '<p class="cast-hint">也可以由电脑发起：填手机 App 互联面板上显示的地址与配对码，手机确认屏幕采集授权后自动连接。</p>' +
+      '<div class="cast-form-row"><input type="text" class="cast-dial-addr" placeholder="手机地址，如 192.168.1.8:8766" inputmode="url" spellcheck="false"></div>' +
+      '<div class="cast-form-row"><input type="text" class="cast-dial-code" placeholder="手机配对码（6 位数字）" maxlength="6" inputmode="numeric"></div>' +
+      '<div class="cast-form-btns"><button type="button" class="btn btn-primary cast-dial-btn">连接手机</button></div>' +
+      '</section>' +
       '<section class="cast-card">' +
       '<h3>设备</h3><div class="cast-devices"><p class="cast-hint">还没有设备连接。</p></div>' +
       '</section>' +
@@ -2085,6 +2098,14 @@
       if (msg.t === 'hello-ack' && watching === 'phone') {
         sendHub({ t: 'watch', target: 'phone', id: watchPhoneId });
       }
+    });
+    // 电脑主动拨号手机的结果回执（cast_hub dial-phone → dial-result）。
+    hubMsgHandlers.push(function (msg) {
+      if (msg.t !== 'dial-result') return;
+      var btn = overlay.querySelector('.cast-dial-btn');
+      if (btn) { btn.disabled = false; btn.textContent = '连接手机'; }
+      if (msg.ok) setStatus('邀请已送达：手机确认屏幕采集授权后自动连接（手机在后台时点通知确认）');
+      else setStatus(msg.error || '连接手机失败');
     });
     // 看门狗启用条件：观看/收听时才有持续帧流，静默才异常；空闲连接不检测，避免误杀。
     hubLiveProbe = function () {
@@ -2432,7 +2453,7 @@
 
     watchPhoneBtn.addEventListener('click', function () {
       var phones = state && state.clients ? state.clients.filter(function (c) { return c.role === 'phone'; }) : [];
-      if (!phones.length) { setStatus('还没有手机连接：先在手机 App 输入配对码'); return; }
+      if (!phones.length) { setStatus('还没有手机连接：在手机 App 输入配对码，或用「主动连接手机」'); return; }
       var live = phones.filter(function (c) { return c.streaming; });
       startWatchPhone((live[0] || phones[0]).id);
     });
@@ -2455,7 +2476,7 @@
       if (!state) { setStatus('本地服务未运行：请先启动 serve.py 或桌面版'); return; }
       if (!state.capture) { setStatus('当前环境缺少屏幕采集组件（Pillow），无法投出电脑屏幕'); return; }
       var phones = (state.clients || []).filter(function (c) { return c.role === 'phone'; });
-      if (!phones.length) { setStatus('还没有手机连接：先在手机 App 输入配对码'); return; }
+      if (!phones.length) { setStatus('还没有手机连接：在手机 App 输入配对码，或用「主动连接手机」'); return; }
       var on = !state.watchingPc;
       var accentHex = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#e26a8d';
       sendHub({ t: 'watching-pc', on: on,
@@ -2597,9 +2618,17 @@
       if (!session || session.overlay !== overlay) return; // 探测期间面板已被关闭
       if (info && info.platform === 'android') {
         platform = 'android';
-        codeEl.textContent = '—';
-        addrEl.textContent = '在下方填写电脑地址';
-        overlay.querySelector('.cast-pair-card').hidden = true;
+        // 互联对称化：展示本机配对码与地址，电脑可凭它们主动连入。
+        codeEl.textContent = info.key || '—';
+        addrEl.textContent = (info.lan && info.lan[0]) || '无局域网地址';
+        var pairCard = overlay.querySelector('.cast-pair-card');
+        pairCard.querySelector('h3').textContent = '本机配对信息';
+        pairCard.querySelector('.cast-hint').textContent =
+          '电脑在互联面板填上面的地址与配对码即可主动连接本机；也可以在下方主动连接电脑。';
+        var pairLabels = pairCard.querySelectorAll('.cast-pair-label');
+        if (pairLabels[0]) pairLabels[0].textContent = '本机配对码';
+        if (pairLabels[1]) pairLabels[1].textContent = '本机地址';
+        overlay.querySelector('.cast-dial-card').hidden = true;
         overlay.querySelector('.cast-actions-card').hidden = true;
         overlay.querySelector('.cast-devices').closest('.cast-card').hidden = true;
         overlay.querySelector('.cast-view').hidden = true;
@@ -2627,6 +2656,41 @@
       renderState(info);
       connectHub(renderState, onFrame, setStatus);
       setupTabs(TAB_DEFS_PC);
+      // 电脑主动拨号手机：表单绑定 + 回填上次成功填写的手机地址/配对码。
+      var dialBtn = overlay.querySelector('.cast-dial-btn');
+      var dialAddr = overlay.querySelector('.cast-dial-addr');
+      var dialCode = overlay.querySelector('.cast-dial-code');
+      try {
+        var savedPhone = JSON.parse(localStorage.getItem(PHONE_PEER_KEY) || 'null');
+        if (savedPhone) {
+          dialAddr.value = savedPhone.address || '';
+          dialCode.value = savedPhone.code || '';
+        }
+      } catch (err) { /* 隐私模式 */ }
+      var dialTimer = null;
+      hubMsgHandlers.push(function (msg) {
+        if (msg.t === 'dial-result') clearTimeout(dialTimer);
+      });
+      dialBtn.addEventListener('click', function () {
+        var addr = dialAddr.value.trim();
+        var code = dialCode.value.trim();
+        if (!/^[0-9.]+:\d{2,5}$/.test(addr)) { setStatus('手机地址格式应为 IP:端口，如 192.168.1.8:8766'); return; }
+        if (!/^\d{6}$/.test(code)) { setStatus('手机配对码是手机 App 互联面板上的 6 位数字'); return; }
+        try { localStorage.setItem(PHONE_PEER_KEY, JSON.stringify({ address: addr, code: code })); } catch (err) { /* ignore */ }
+        dialBtn.disabled = true;
+        dialBtn.textContent = '连接中…';
+        setStatus('正在连接手机…');
+        sendHub({ t: 'dial-phone', address: addr, code: code,
+                  callback: (info.lan && info.lan[0]) || '' });
+        clearTimeout(dialTimer);
+        dialTimer = setTimeout(function () {
+          if (!dialBtn.disabled) return;
+          dialBtn.disabled = false;
+          dialBtn.textContent = '连接手机';
+          setStatus('手机未应答：请确认手机 App 已打开且与电脑同一 Wi-Fi');
+        }, 15000);
+      });
+      cleanups.push(function () { clearTimeout(dialTimer); });
       if (!info.capture) {
         watchPcBtn.disabled = true;
         watchPcBtn.title = '缺少屏幕采集组件（Pillow）';
@@ -2646,6 +2710,15 @@
     if (event === 'status') {
       var statusEl = session.overlay.querySelector('.cast-status');
       if (statusEl && data.text) statusEl.textContent = data.text;
+    }
+    if (event === 'invite' && data.address && data.code) {
+      // 电脑主动邀请：记住对端信息并刷新已打开的表单，其他页签免手填。
+      rememberPeer(data.address, data.code);
+      var form = session.overlay.querySelector('.cast-android-form');
+      if (form) {
+        form.querySelector('.cast-addr-input').value = data.address;
+        form.querySelector('.cast-code-input').value = data.code;
+      }
     }
   };
 

@@ -561,7 +561,14 @@
     const menu = makeMenu();
     parent.appendChild(btn);
     parent.appendChild(menu);
-    const img = makeImagePicker(parent, function () {
+    const img = makeImagePicker(parent, function (files) {
+      // 宿主可给纯文本框挂图片入库钩子（花笺编辑器）：与粘贴同链路。
+      if (typeof el.__quickImageHook === 'function') {
+        Promise.resolve(el.__quickImageHook(files)).catch(function () {
+          notice('插入图片失败，请重试', true);
+        });
+        return;
+      }
       // 普通输入框没有图片入库链路（那是富文本记录框专属）：给出可操作提示。
       notice('这个输入框是纯文本，不支持图片；请在日 / 月 / 年记录、计划内容等记录框里插入图片', false);
     }, notice);

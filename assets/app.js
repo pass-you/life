@@ -682,6 +682,8 @@
     plans: [],
     // 语言学习：SM-2 卡片进度 + 每日新词配额 + 打卡记录（lang-record.js 编解码）。
     lang: (window.LangRecord ? LangRecord.emptyData() : { daily: {}, days: {}, cards: {} }),
+    // 花笺：便签 + 分类 + 回收站 + 偏好（notepaper-record.js 编解码，Floral Notepaper 移植）。
+    notepaper: (window.NotepaperRecord ? NotepaperRecord.emptyData() : { cats: [], notes: [], trash: [], prefs: {} }),
     // 未识别的二级章节（未来功能 / 新版数据）：原样保留并写回，绝不能在导入时丢弃。
     passthrough: []
   };
@@ -2035,6 +2037,20 @@
     });
   }
 
+  // 花笺模块：便签读写走 state.notepaper；渲染 / 图片入库 / 提示复用宿主链路。
+  if (window.LifeNotepaper && window.NotepaperRecord) {
+    window.LifeNotepaper.init({
+      getData: function () { return state.notepaper; },
+      onChange: markDirty,
+      hooks: {
+        renderMd: renderMarkdown,
+        decorate: decorateMarkdown,
+        ingestImage: ingestImageBlob,
+        notice: setNotice
+      }
+    });
+  }
+
   function updateReconnectButton() {
     const btn = document.getElementById('settings-reconnect');
     if (btn) btn.hidden = !pendingHandle;
@@ -3353,6 +3369,12 @@
     state.plans = parsed.plans || [];
     // 语言学习进度随文件走：导入即恢复卡片间隔、每日配额与打卡记录。
     state.lang = window.LangRecord ? LangRecord.normalizeData(parsed.lang) : state.lang;
+    // 花笺随文件走：导入即恢复便签 / 分类 / 回收站 / 偏好；文件里没有章节则保留本机。
+    if (window.NotepaperRecord) {
+      state.notepaper = NotepaperRecord.normalizeData(parsed.notepaper || state.notepaper);
+      if (parsed.notepaperHotkey && window.LifeNotepaper) LifeNotepaper.restoreHotkey(parsed.notepaperHotkey);
+      if (window.LifeNotepaper) LifeNotepaper.refresh();
+    }
     // 未识别章节同样随文件走：读回即保留，写回不丢。
     state.passthrough = parsed.passthrough || [];
     if (parsed.color) state.color = parsed.color;
@@ -7469,6 +7491,7 @@
       castEntryMarkup() +
       translateEntryMarkup() +
       langEntryMarkup() +
+      notepaperEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (!yearReachable(prevYear) ? ' disabled' : '') + '>回顾上一年</button>' +
       '<div class="stepper">' +
@@ -7498,6 +7521,7 @@
     wireCastEntry();
     wireTranslateEntry();
     wireLangEntry();
+    wireNotepaperEntry();
     wireMovieEntry(year);
     wireMusicEntry(year);
     wireRecipeEntry(year);
@@ -7834,6 +7858,7 @@
       castEntryMarkup() +
       translateEntryMarkup() +
       langEntryMarkup() +
+      notepaperEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (prev ? '' : ' disabled') + '>回顾上个月</button>' +
       '<div class="stepper">' +
@@ -7867,6 +7892,7 @@
     wireMovieEntry(year, month);
     wireMusicEntry(year, month);
     wireLangEntry();
+    wireNotepaperEntry();
     wireRecipeEntry(year, month);
     wireBookEntry(year, month);
     wireReview('month', year, month);
@@ -7948,6 +7974,7 @@
       castEntryMarkup() +
       translateEntryMarkup() +
       langEntryMarkup() +
+      notepaperEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (prev ? '' : ' disabled') + '>回顾昨天</button>' +
       '<div class="stepper">' +
@@ -8043,6 +8070,7 @@
     wireRecipeEntry(year, month, day);
     wireBookEntry(year, month, day);
     wireLangEntry();
+    wireNotepaperEntry();
   }
 
   /* ---------------- 记账 ---------------- */
@@ -8572,6 +8600,30 @@
     if (!button) return;
     button.addEventListener('click', function () {
       if (window.LangStudy) window.LangStudy.open();
+    });
+  }
+
+  // 花笺入口与记账同款小圆按钮：打开便签面板（Floral Notepaper 移植，
+  // 列表 / 分类 / 分栏编辑 / 磁贴 / 回收站）；全局快捷键悬浮卡片在 notepaper.js。
+  const NOTEPAPER_ICON =
+    '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<path d="M6 3.5h9.5L19 7v13.5H6z"/>' +
+    '<path d="M15.5 3.5V7H19"/>' +
+    '<path d="M9 12.2c1.8-1.7 4.2-1.7 6 0-1.8 1.7-4.2 1.7-6 0Z"/>' +
+    '<path d="M12 10.3v3.8M9.5 17h5"/>' +
+    '</svg>';
+
+  function notepaperEntryMarkup() {
+    return '<button type="button" class="expense-entry np-entry" data-notepaper-open' +
+      ' aria-haspopup="dialog" title="花笺 · 便签与随手记"' +
+      ' aria-label="花笺，便签与随手记">' + NOTEPAPER_ICON + '</button>';
+  }
+
+  function wireNotepaperEntry() {
+    const button = app.querySelector('[data-notepaper-open]');
+    if (!button) return;
+    button.addEventListener('click', function () {
+      if (window.LifeNotepaper) window.LifeNotepaper.open();
     });
   }
 
@@ -15869,7 +15921,7 @@
     mealWish: sliceCache(), mealCooked: sliceCache(),
     myRecipes: sliceCache(), localMusic: sliceCache(),
     books: sliceCache(), bookSources: sliceCache(),
-    plans: sliceCache(), lang: sliceCache(), passthrough: sliceCache(),
+    plans: sliceCache(), lang: sliceCache(), notepaper: sliceCache(), passthrough: sliceCache(),
     years: new Map()   // year -> {months: Map<month, {days: Map<day, cache>}>}
   };
 
@@ -15898,6 +15950,7 @@
       state.font,
       state.fontName,
       window.LifeTranslate ? LifeTranslate.getHotkey() : '',
+      window.LifeNotepaper ? LifeNotepaper.getHotkey() : '',
       state.expenseCats.join(','),
       state.expenseCatsRemoved.join(',')
     ];
@@ -15932,6 +15985,10 @@
     const trHotkey = window.LifeTranslate ? LifeTranslate.getHotkey() : '';
     if (trHotkey && !LifeTranslate.isDefaultHotkey(trHotkey)) {
       parts.push('- 翻译快捷键：' + trHotkey);
+    }
+    const npHotkey = window.LifeNotepaper ? LifeNotepaper.getHotkey() : '';
+    if (npHotkey && !LifeNotepaper.isDefaultHotkey(npHotkey)) {
+      parts.push('- 花笺快捷键：' + npHotkey);
     }
     if (state.expenseCats.length) {
       parts.push('- 记账分类：' + state.expenseCats.join(','));
@@ -16156,6 +16213,23 @@
         mdSlices.lang.sig = '';
       }
       yield;
+      const np = state.notepaper;
+      if (window.NotepaperRecord && np && NotepaperRecord.hasContent(np)) {
+        const sig = JSON.stringify(np);
+        if (mdSlices.notepaper.sig !== sig) {
+          const npLines = NotepaperRecord.buildNotepaperLines(np);
+          const parts = ['## 花笺', ''];
+          npLines.forEach(function (line) { parts.push(line); });
+          parts.push('');
+          mdSlices.notepaper.sig = sig;
+          sliceStore(mdSlices.notepaper, [sig], parts.join('\n'));
+        }
+        push(mdSlices.notepaper.text);
+      } else if (mdSlices.notepaper.text) {
+        sliceStore(mdSlices.notepaper, [], '');
+        mdSlices.notepaper.sig = '';
+      }
+      yield;
       const pass = state.passthrough || [];
       const passFields = [pass].concat(pass.map(function (s) { return s.heading + '\u0001' + s.lines.join('\n'); }));
       if (!sliceHit(mdSlices.passthrough, passFields)) {
@@ -16339,6 +16413,9 @@
     let parsedPlans = [];
     let langLines = null; // 「## 语言学习」章节的原始行
     let parsedLang = null;
+    let notepaperLines = null; // 「## 花笺」章节的原始行
+    let parsedNotepaper = null;
+    let notepaperHotkey = null;
     // 未识别章节原样保留：旧版逻辑丢弃「## 计划」正是数据丢失的根因，
     // 任何本版不认识的二级章节（未来功能 / 其他设备新版数据）都必须原样读回写回。
     const passthrough = [];
@@ -16430,6 +16507,7 @@
           else if (myRecipeLines) myRecipeLines.push(line);
           else if (planLines) planLines.push(line);
           else if (langLines) langLines.push(line);
+          else if (notepaperLines) notepaperLines.push(line);
           else if (otherLines) otherLines.push(line);
           else if (target) target.lines.push(line);
           return;
@@ -16440,6 +16518,7 @@
           else if (planLines) planLines.push(line);
           else if (otherLines) otherLines.push(line);
           else if (langLines) langLines.push(line);
+          else if (notepaperLines) notepaperLines.push(line);
           else if (target) target.lines.push(line);
           return;
         }
@@ -16467,6 +16546,10 @@
           }
           if (langLines) {
             langLines.push(line);
+            return;
+          }
+          if (notepaperLines) {
+            notepaperLines.push(line);
             return;
           }
           if (otherLines) {
@@ -16553,6 +16636,17 @@
           return;
         }
       }
+      // 「## 花笺」章节结束：### 便签块属于章节内部，其他结构标题终止收集。
+      if (notepaperLines) {
+        if (/^##\s/.test(line) || /^###\s*(?:年度计划|月份\s*[·・])/.test(line) ||
+            /^####\s*(?:日期\s*[·・]|月计划|本月收入)/.test(line)) {
+          if (window.NotepaperRecord) parsedNotepaper = NotepaperRecord.parseNotepaper(notepaperLines);
+          notepaperLines = null;
+        } else {
+          notepaperLines.push(line);
+          return;
+        }
+      }
       // 「## 我的食谱」章节结束：任意其他二级标题终止收集；### 菜名块属于章节内部。
       if (myRecipeLines) {
         if (/^##\s/.test(line) || /^###\s*(?:年度计划|月份\s*[·・])/.test(line) ||
@@ -16610,6 +16704,8 @@
           if (match) fontName = match[1];
           match = /^-\s*翻译快捷键：\s*([A-Za-z0-9+]{2,40})\s*$/.exec(line);
           if (match && window.LifeTranslate && LifeTranslate.normalizeHotkey(match[1])) translateHotkey = match[1];
+          match = /^-\s*花笺快捷键：\s*([A-Za-z0-9+]{2,40})\s*$/.exec(line);
+          if (match && window.LifeNotepaper && LifeNotepaper.normalizeHotkey(match[1])) notepaperHotkey = match[1];
           match = /^-\s*记账分类：\s*(.+?)\s*$/.exec(line);
           if (match) {
             // 自定义分类随文件走：先于支出行注册进临时表；旧「记账快捷键」行不再识别。
@@ -16692,8 +16788,22 @@
         return;
       }
 
+      if (/^##\s*花笺\s*$/.test(line)) {
+        flush();
+        endOther();
+        recognized = true;
+        year = null;
+        month = null;
+        day = null;
+        movieSection = null;
+        musicSection = null;
+        mealSection = null;
+        notepaperLines = [];
+        return;
+      }
+
       // 其他未识别的二级标题：进入原样保留模式（含子标题与正文）。
-      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|电影笔记|想听的音乐|听过的音乐|想做的食谱|做过的食谱|我的食谱|本地音乐|书架|书源|语言学习|年度\s*[·・])/.test(line)) {
+      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|电影笔记|想听的音乐|听过的音乐|想做的食谱|做过的食谱|我的食谱|本地音乐|书架|书源|语言学习|花笺|年度\s*[·・])/.test(line)) {
         flush();
         endOther();
         recognized = true;
@@ -17013,6 +17123,10 @@
         parsedLang = LangRecord.parseLang(langLines);
         langLines = null;
       }
+      if (notepaperLines && window.NotepaperRecord) {
+        parsedNotepaper = NotepaperRecord.parseNotepaper(notepaperLines);
+        notepaperLines = null;
+      }
       if (myRecipeLines) {
         parsedMyRecipes = parseMyRecipes(myRecipeLines);
         myRecipeLines = null;
@@ -17079,6 +17193,8 @@
         bookSources: parsedBookSources,
         plans: parsedPlans,
         lang: parsedLang,
+        notepaper: parsedNotepaper,
+        notepaperHotkey: notepaperHotkey,
         passthrough: passthrough
       };
     };
@@ -17463,6 +17579,12 @@
     }
     // 翻译卡片 / 选中气泡可浮在任何页面之上，先收它们。
     if (window.LifeTranslate && LifeTranslate.dismissCard()) return true;
+    // 花笺悬浮快捷卡片同样可浮在任何页面之上（关闭前自动保存草稿）。
+    const npFloat = document.querySelector('.np-card-float');
+    if (npFloat) {
+      const npFloatClose = npFloat.querySelector('[data-card-close]');
+      if (npFloatClose) { npFloatClose.click(); return true; }
+    }
     const syncPanel = document.querySelector('.local-sync-overlay');
     if (syncPanel) {
       const syncClose = syncPanel.querySelector('[data-sync-close]');
@@ -17488,6 +17610,12 @@
     const modals = document.querySelectorAll('.expense-modal');
     const modal = modals.length ? modals[modals.length - 1] : null;
     if (modal) {
+      // 花笺：编辑 / 回收站 / 设置先回列表，列表才关模块（与 Esc 一致）。
+      if (modal.classList.contains('np-modal')) {
+        if (window.LifeNotepaper) { LifeNotepaper.back(); return true; }
+        const npClose = modal.querySelector('[data-np-close]');
+        if (npClose) { npClose.click(); return true; }
+      }
       // 语言学习：学习 / 随身听 / 完成页先回书目首页，首页才关模块（与 Esc 一致）。
       if (modal.classList.contains('lang-modal')) {
         if (window.LangStudy) { LangStudy.back(); return true; }
@@ -17768,6 +17896,8 @@
   window.addEventListener('life:amap-change', markDirty);
   // 翻译快捷键变更（翻译面板）：置脏后随既有通道落盘与云同步。
   window.addEventListener('life:translate-change', markDirty);
+  // 花笺快捷键变更（花笺设置页）：置脏后随既有通道落盘与云同步。
+  window.addEventListener('life:notepaper-change', markDirty);
   render();
   if (window.MusicPlayerUI) MusicPlayerUI.mountMiniBar();
   openMovieFromQuery();

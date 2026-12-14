@@ -2,7 +2,12 @@ package com.xiexiangyan.lifecalendar
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
+import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -282,6 +287,7 @@ class MainActivity : AppCompatActivity() {
         restoreSavedUri()
         cleanupUpdateLeftovers()
         startMusicLanServer()
+        consumeCastInvite(intent)
     }
 
     /** 更新完成后清理残留：上次更新下载的安装包在新版启动时删除，不留在磁盘。 */
@@ -299,6 +305,11 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         foreground = true
         CastService.running?.onAppForeground()
+        // 通知拉回/冷启动携带的电脑邀请：前台就绪后再弹采集授权。
+        pendingInvite?.let {
+            pendingInvite = null
+            startCastFromInvite(it.first, it.second)
+        }
         // 从「安装未知应用」设置页返回时，权限已放开就直接安装，省掉二次下载与二次点击。
         val apk = pendingInstallApk ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -312,6 +323,19 @@ class MainActivity : AppCompatActivity() {
             startInstaller(apk)
         } catch (e: Exception) {
             Log.w(TAG, "授权后自动安装失败: ${e.message}")
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeCastInvite(intent)
+        // 已在前台时 onResume 不会再走：直接消费邀请。
+        if (foreground) {
+            pendingInvite?.let {
+                pendingInvite = null
+                startCastFromInvite(it.first, it.second)
+            }
         }
     }
 
@@ -364,6 +388,15 @@ class MainActivity : AppCompatActivity() {
         val method = parts[0]
         val target = java.net.URI(parts[1])
         val path = target.path ?: ""
+        // 互联对称化：电脑凭配对码主动拨号到手机（/api/cast/pair），校验后走既有出站会话。
+        if (path == "/api/cast/pair") {
+            val handled = CastPairServer.handle(client, reader, headers,
+                verify = { it == musicPairKey() },
+                onPaired = { address, hubCode ->
+                    runOnUiThread { startCastFromInvite(address, hubCode) }
+                })
+            if (handled) return
+        }
         val out = client.getOutputStream()
 
         fun sendJson(status: String, body: String) {
@@ -721,12 +754,17 @@ class MainActivity : AppCompatActivity() {
 
     private var pendingCastAddress = ""
     private var pendingCastCode = ""
+    /** 通知拉回/冷启动携带的电脑邀请：等 onResume（前台）再弹采集授权。 */
+    private var pendingInvite: Pair<String, String>? = null
 
     private fun castInfo(): String {
         val svc = CastService.running
         return "{\"ok\":true,\"platform\":\"android\"," +
             "\"controlReady\":${CastService.controlReady()}," +
             "\"connected\":${svc != null},\"streaming\":${svc?.isStreaming() == true}," +
+            "\"key\":\"${musicPairKey()}\",\"lan\":${lanIps()},\"lanPort\":$LAN_MUSIC_PORT," +
+            "\"peerAddress\":${JSONObject.quote(prefs().getString("castPeerAddress", "") ?: "")}," +
+            "\"peerCode\":${JSONObject.quote(prefs().getString("castPeerCode", "") ?: "")}," +
             "\"caps\":${svc?.capsSnapshot() ?: JSONObject()}}"
     }
 
@@ -744,11 +782,74 @@ class MainActivity : AppCompatActivity() {
         }
         pendingCastAddress = address
         pendingCastCode = code
+        requestProjection(callId)
+        return "{\"__async\":true}"
+    }
+
+    /** 前台弹 MediaProjection 授权（互联对称化：手机主动连接与电脑邀请共用）。 */
+    private fun requestProjection(callId: String) {
         val mgr = getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE)
             as android.media.projection.MediaProjectionManager
-        pendingCalls[PICK_PROJECTION] = Pending(callId)
+        // 邀请路径 callId 为空：不注册网页 Promise，授权结果只用于启动 CastService。
+        if (callId.isNotEmpty()) pendingCalls[PICK_PROJECTION] = Pending(callId)
         startActivityForResult(mgr.createScreenCaptureIntent(), PICK_PROJECTION)
-        return "{\"__async\":true}"
+    }
+
+    /**
+     * 互联对称化：电脑凭本机配对码主动拨号（/api/cast/pair）校验通过后调用。
+     * 前台直接弹屏幕采集授权（用户点「立即开始」即建立与手机主动连接完全一致的会话）；
+     * 后台发高优先级通知拉回 App 确认——Android 不允许后台弹采集授权框。
+     */
+    private fun startCastFromInvite(address: String, hubCode: String) {
+        if (isDestroyed || isFinishing) return
+        pendingCastAddress = address
+        pendingCastCode = hubCode
+        // 对称化：记住电脑地址与配对码，其他页签 /「看电脑屏幕」不再需要手填。
+        prefs().edit().putString("castPeerAddress", address)
+            .putString("castPeerCode", hubCode).apply()
+        CastBridge.emit("invite", JSONObject().put("address", address).put("code", hubCode))
+        CastBridge.emit("status", JSONObject().put("text", "电脑请求互联：请在手机上确认屏幕采集授权"))
+        if (foreground) {
+            requestProjection("")
+        } else {
+            postInviteNotification(address, hubCode)
+        }
+    }
+
+    private fun postInviteNotification(address: String, hubCode: String) {
+        val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= 26) {
+            mgr.createNotificationChannel(NotificationChannel(
+                "cast-invite", "互联邀请", NotificationManager.IMPORTANCE_HIGH))
+        }
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra("castInviteAddress", address)
+            putExtra("castInviteCode", hubCode)
+        }
+        val pi = PendingIntent.getActivity(this, 1, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val builder = if (Build.VERSION.SDK_INT >= 26)
+            Notification.Builder(this, "cast-invite")
+        else @Suppress("DEPRECATION") Notification.Builder(this)
+        val n = builder
+            .setContentTitle("电脑请求互联")
+            .setContentText("点按确认屏幕采集授权，即可互相投屏与操作")
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        mgr.notify(43, n)
+    }
+
+    /** 通知拉回 / 冷启动携带邀请：onCreate 与 onNewIntent 共用。 */
+    private fun consumeCastInvite(intent: Intent?) {
+        val address = intent?.getStringExtra("castInviteAddress") ?: return
+        val code = intent.getStringExtra("castInviteCode") ?: return
+        intent.removeExtra("castInviteAddress")
+        intent.removeExtra("castInviteCode")
+        // 只暂存：onResume / onNewIntent（前台）消费，避免冷启动时误发二次通知。
+        pendingInvite = address to code
     }
 
     private fun castStart(): String {

@@ -76,6 +76,25 @@ def ws_encode(payload: bytes, opcode: int) -> bytes:
     return bytes(head) + payload
 
 
+def ws_encode_client(payload: bytes, opcode: int = 0x1) -> bytes:
+    """客户端 → 服务端：RFC6455 要求掩码。电脑主动拨号手机配对端点时用。"""
+    head = bytearray([0x80 | opcode])
+    n = len(payload)
+    if n < 126:
+        head.append(0x80 | n)
+    elif n < 65536:
+        head.append(0x80 | 126)
+        head.extend(struct.pack(">H", n))
+    else:
+        head.append(0x80 | 127)
+        head.extend(struct.pack(">Q", n))
+    mask = os.urandom(4)
+    if n:
+        m = (mask * (n // 4 + 1))[:n]
+        payload = (int.from_bytes(payload, "little")
+                   ^ int.from_bytes(m, "little")).to_bytes(n, "little")
+    return bytes(head) + mask + payload
+
 class WsConn:
     """一条已握手的连接：rfile/wfile 来自 BaseHTTPRequestHandler（保留缓冲）。"""
 
@@ -1086,6 +1105,9 @@ class CastHub:
                 self._broadcast_state()
         elif t == "audio-watch":
             self._audio_watch(client, msg)
+        elif t == "dial-phone" and client.role == "ui" and not client.paired:
+            # 互联对称化：本机页面凭手机配对码主动拨号手机的 /api/cast/pair。
+            self._dial_phone(client, msg)
 
     def _handle_input(self, client: _Client, msg: dict) -> None:
         target = msg.get("target")
@@ -1113,6 +1135,99 @@ class CastHub:
                 inject_event(msg)
             except Exception:
                 pass
+
+    # ---- 互联对称化：电脑主动拨号手机 ----
+
+    def _dial_reply(self, client: _Client, ok: bool, error: str | None = None) -> None:
+        payload = {"t": "dial-result", "ok": ok}
+        if error:
+            payload["error"] = error
+        try:
+            client.conn.send_json(payload)
+        except OSError:
+            client.conn.alive = False
+
+    def _dial_phone(self, client: _Client, msg: dict) -> None:
+        address = str(msg.get("address") or "").strip()
+        code = str(msg.get("code") or "").strip()
+        callback = str(msg.get("callback") or "").strip()
+        if not re.fullmatch(r"[0-9.]+:\d{2,5}", address) or not re.fullmatch(r"\d{6}", code):
+            self._dial_reply(client, False, "手机地址或配对码格式不正确")
+            return
+        if not 1 <= int(address.rsplit(":", 1)[1]) <= 65535:
+            self._dial_reply(client, False, "手机端口超出范围")
+            return
+        if callback and (not re.fullmatch(r"[0-9.]+:\d{2,5}", callback)
+                         or not 1 <= int(callback.rsplit(":", 1)[1]) <= 65535):
+            callback = ""
+        threading.Thread(target=self._dial_worker,
+                         args=(client, address, code, callback), daemon=True).start()
+
+    def _dial_worker(self, client: _Client, address: str, code: str, callback: str) -> None:
+        host, port_s = address.rsplit(":", 1)
+        port = int(port_s)
+        if not callback:
+            # 未给回连地址：用 UDP 探测通往手机的局域网出口 IP，端口取标准 8766。
+            try:
+                probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                probe.connect((host, port))
+                ip = probe.getsockname()[0]
+                probe.close()
+                callback = "%s:8766" % ip
+            except OSError:
+                self._dial_reply(client, False, "无法确定本机局域网地址")
+                return
+        sock = None
+        try:
+            sock = socket.create_connection((host, port), timeout=5)
+            sock.settimeout(8)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = ("GET /api/cast/pair HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n"
+                   "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+                   "Sec-WebSocket-Version: 13\r\n\r\n" % (address, key))
+            sock.sendall(req.encode("ascii"))
+            rfile = sock.makefile("rb")
+            status = rfile.readline().decode("ascii", "ignore")
+            if "101" not in status:
+                self._dial_reply(client, False, "手机未开启配对接收（请保持 App 打开在同一 Wi-Fi）")
+                return
+            while True:
+                line = rfile.readline()
+                if line in (b"\r\n", b"\n", b""):
+                    break
+            payload = json.dumps({"t": "pair", "code": code, "address": callback,
+                                  "hubCode": self._code}, ensure_ascii=False).encode("utf-8")
+            sock.sendall(ws_encode_client(payload))
+            head = rfile.read(2)
+            if len(head) < 2:
+                self._dial_reply(client, False, "手机未应答配对请求")
+                return
+            length = head[1] & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", rfile.read(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", rfile.read(8))[0]
+            if length > 65536:
+                self._dial_reply(client, False, "手机应答异常")
+                return
+            body = rfile.read(length) if length else b""
+            try:
+                reply = json.loads(body.decode("utf-8"))
+            except ValueError:
+                self._dial_reply(client, False, "手机应答异常")
+                return
+            if reply.get("t") == "pair-ok":
+                self._dial_reply(client, True)
+            else:
+                self._dial_reply(client, False, str(reply.get("error") or "手机拒绝配对"))
+        except (OSError, ValueError, struct.error):
+            self._dial_reply(client, False, "无法连接手机：请确认同一 Wi-Fi 且 App 已打开")
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     # ---- 电脑屏幕采集线程 ----
 
