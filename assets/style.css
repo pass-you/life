@@ -2708,27 +2708,46 @@ body.modal-open {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-/* 分类下拉：原生 select（小尺寸），内置 + 自定义 + 「＋ 自定义…」入口 */
+/* 分类按钮：点开主题色分类列表（列表内选中 / × 删除 / ＋ 新增），替代原生 select */
 .expense-cat {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
   width: 100%;
-  padding: 10px 4px;
-  border: 1px solid var(--line);
+  padding: 10px 8px;
+  border: 1px solid var(--accent-line);
   border-radius: 10px;
   background: var(--surface);
-  color: var(--text);
+  color: var(--accent-ink);
   font: inherit;
   font-size: 12.5px;
   outline: none;
   cursor: pointer;
 }
 
-/* 「＋ 自定义…」原位输入框：与下拉同宽同高 */
-input.expense-cat-new {
-  padding: 10px 6px;
-  cursor: text;
+.expense-cat-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.expense-cat:focus {
+.expense-cat-caret {
+  flex: none;
+  font-size: 10px;
+  color: var(--accent-ink);
+  opacity: 0.6;
+}
+
+.expense-cat:hover,
+.expense-cat.is-open {
+  border-color: var(--accent);
+  background: var(--accent-ghost);
+}
+
+.expense-cat:focus-visible,
+.expense-cat.is-open {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
@@ -2872,70 +2891,85 @@ input.expense-cat-new {
   color: var(--muted);
 }
 
-/* 分类管理区：chip 一览 + × 删除 + ＋ 新增（日/月/年共用一份分类列表） */
-.expense-cats-manage {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
+/* 分类列表弹层：主题色浅底，列表内选中 / × 删除 / ＋ 新增（日/月/年共用一份分类列表） */
+.cat-picker {
+  position: fixed;
+  z-index: 1100;
+  min-width: 190px;
+  max-width: 240px;
+  max-height: min(340px, 60vh);
+  overflow: auto;
+  padding: 6px;
+  border: 1px solid var(--accent-line);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 12px 32px -12px var(--accent-glow), 0 4px 16px rgba(60, 40, 45, 0.12);
+  animation: panelIn 0.16s ease both;
 }
 
-.expense-cats-label {
-  display: block;
-  margin-bottom: 8px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.expense-cats-label em {
-  margin-left: 6px;
-  font-style: normal;
-  font-weight: 400;
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.expense-cat-chips {
+.cat-picker-item {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.expense-cat-chip {
-  display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 4px 6px 4px 10px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--surface);
-  color: var(--text);
-  font-size: 12px;
-  line-height: 1.4;
+  border-radius: 9px;
 }
 
-.expense-cat-chip-del {
-  width: 18px;
-  height: 18px;
+.cat-picker-item.is-active {
+  background: var(--accent-soft);
+}
+
+.cat-picker-item:hover {
+  background: var(--accent-ghost);
+}
+
+.cat-picker-name {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--accent-ink);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.cat-picker-item.is-active .cat-picker-name {
+  font-weight: 600;
+}
+
+.cat-picker-del {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin-right: 4px;
   padding: 0;
   border: 0;
   border-radius: 50%;
   background: transparent;
-  color: var(--muted);
+  color: var(--accent-ink);
+  opacity: 0.55;
   font-size: 13px;
   line-height: 1;
   cursor: pointer;
 }
 
-.expense-cat-chip-del:hover {
+.cat-picker-del:hover {
   color: #b4554c;
   background: rgba(180, 85, 76, 0.1);
+  opacity: 1;
 }
 
-.expense-cat-chip-add {
-  padding: 4px 10px;
+.cat-picker-add {
+  width: 100%;
+  margin-top: 4px;
+  padding: 7px 8px;
   border: 1px dashed var(--accent-line);
-  border-radius: 999px;
+  border-radius: 9px;
   background: transparent;
   color: var(--accent-ink);
   font: inherit;
@@ -2943,15 +2977,16 @@ input.expense-cat-new {
   cursor: pointer;
 }
 
-.expense-cat-chip-add:hover {
+.cat-picker-add:hover {
   background: var(--accent-ghost);
 }
 
-input.expense-cat-chip-input {
-  width: 110px;
-  padding: 4px 10px;
+input.cat-picker-input {
+  width: 100%;
+  margin-top: 4px;
+  padding: 7px 8px;
   border: 1px solid var(--accent);
-  border-radius: 999px;
+  border-radius: 9px;
   background: var(--surface);
   color: var(--text);
   font: inherit;
@@ -3192,7 +3227,8 @@ input.expense-cat-chip-input {
   border: 0;
   border-radius: 50%;
   background: transparent;
-  color: var(--muted);
+  color: var(--accent-ink);
+  opacity: 0.55;
   font-size: 14px;
   line-height: 1;
   cursor: pointer;
@@ -3204,7 +3240,7 @@ input.expense-cat-chip-input {
 }
 
 .finance-cat.is-zero .finance-cat-del {
-  opacity: 1;
+  opacity: 0.75;
 }
 
 @media (max-width: 720px) {

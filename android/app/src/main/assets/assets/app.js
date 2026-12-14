@@ -8083,10 +8083,7 @@
       '<div class="expense-list" id="expense-list"></div>' +
       '<div class="expense-undo" id="expense-undo" hidden></div>' +
       '<button type="button" class="expense-add">＋ 添加一笔</button>' +
-      '<div class="expense-cats-manage">' +
-      '<span class="expense-cats-label">分类管理 <em>日/月/年同步</em></span>' +
-      '<div class="expense-cat-chips" id="expense-cat-chips"></div></div>' +
-      '<p class="expense-hint">点 −¥ 可切换成 +¥ 记进账（退款、报销等）；误删一笔可点「撤销」（或 Ctrl+Z）恢复；月收入在月页面填写，记账内容会随日历一起同步。</p>' +
+      '<p class="expense-hint">点分类可切换 / 新增 / 删除（日/月/年同步）；点 −¥ 可切换成 +¥ 记进账（退款、报销等）；误删一笔可点「撤销」（或 Ctrl+Z）恢复；月收入在月页面填写，记账内容会随日历一起同步。</p>' +
       '</div>';
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
@@ -8097,42 +8094,96 @@
     const countEl = overlay.querySelector('#expense-count');
     const addButton = overlay.querySelector('.expense-add');
     const closeButton = overlay.querySelector('.expense-close');
-    const chipsEl = overlay.querySelector('#expense-cat-chips');
     const undoBar = overlay.querySelector('#expense-undo');
 
-    // 分类管理区：全部可选分类以 chip 展示，点 × 删除（内置/自定义均可），
-    // 「＋ 新增分类」原位输入；删除/新增即全局生效并随 MD 同步。
-    function renderChips() {
-      chipsEl.innerHTML = allExpenseCats().map(function (cat) {
-        return '<span class="expense-cat-chip">' + esc(cat) +
-          '<button type="button" class="expense-cat-chip-del" data-cat="' + esc(cat) +
-          '" aria-label="删除分类「' + esc(cat) + '」" title="删除分类「' + esc(cat) + '」">×</button></span>';
-      }).join('') +
-        '<button type="button" class="expense-cat-chip-add">＋ 新增分类</button>';
+    // 分类选择器：点每行的分类按钮弹出主题色列表，列表内直接选中 / × 删除 / ＋ 新增，
+    // 不再有独立「分类管理」区；增删即全局生效并随 MD 同步（日/月/年共用一份列表）。
+    let catPicker = null;
+
+    function closeCatPicker() {
+      if (!catPicker) return;
+      const p = catPicker;
+      catPicker = null;
+      p.panel.remove();
+      if (p.trigger && p.trigger.isConnected) {
+        p.trigger.classList.remove('is-open');
+        p.trigger.setAttribute('aria-expanded', 'false');
+      }
+      document.removeEventListener('mousedown', onPickerOutside, true);
+      document.removeEventListener('scroll', onPickerScroll, true);
+      window.removeEventListener('resize', closeCatPicker);
     }
 
-    chipsEl.addEventListener('click', function (event) {
-      const del = event.target.closest('.expense-cat-chip-del');
-      if (del) {
-        const cat = del.dataset.cat;
-        if (!isExpenseCat(cat)) return;
-        if (!window.confirm('删除分类「' + cat + '」？日/月/年页面会同步移除，历史记账金额归入「其他」，重新添加同名分类可恢复归属。')) return;
-        removeExpenseCat(cat);
-        renderChips();
-        renderRows();
-        markDirty();
-        return;
-      }
-      const add = event.target.closest('.expense-cat-chip-add');
-      if (!add) return;
+    function onPickerOutside(event) {
+      if (!catPicker) return;
+      if (catPicker.panel.contains(event.target)) return;
+      if (catPicker.trigger && catPicker.trigger.contains(event.target)) return;
+      closeCatPicker();
+    }
+
+    function onPickerScroll(event) {
+      if (!catPicker) return;
+      if (catPicker.panel.contains(event.target)) return;
+      closeCatPicker();
+    }
+
+    function positionPicker() {
+      if (!catPicker) return;
+      const trigger = catPicker.trigger;
+      if (!trigger || !trigger.isConnected) return;
+      const panel = catPicker.panel;
+      const rect = trigger.getBoundingClientRect();
+      const width = panel.offsetWidth;
+      const height = panel.offsetHeight;
+      let left = Math.min(Math.max(8, rect.left), window.innerWidth - 8 - width);
+      let top = rect.bottom + 6;
+      if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - 6 - height);
+      panel.style.left = Math.max(8, left) + 'px';
+      panel.style.top = top + 'px';
+    }
+
+    function renderPickerList() {
+      if (!catPicker) return;
+      const current = inferExpenseCat(catPicker.item);
+      catPicker.panel.innerHTML =
+        '<div class="cat-picker-item' + (current ? '' : ' is-active') +
+        '" role="option" aria-selected="' + (current ? 'false' : 'true') + '">' +
+        '<button type="button" class="cat-picker-name" data-pick="">未分类</button></div>' +
+        allExpenseCats().map(function (cat) {
+          const active = current === cat;
+          return '<div class="cat-picker-item' + (active ? ' is-active' : '') +
+            '" role="option" aria-selected="' + active + '">' +
+            '<button type="button" class="cat-picker-name" data-pick="' + esc(cat) + '">' + esc(cat) + '</button>' +
+            '<button type="button" class="cat-picker-del" data-del="' + esc(cat) +
+            '" aria-label="删除分类「' + esc(cat) + '」" title="删除分类「' + esc(cat) + '」">×</button></div>';
+        }).join('') +
+        '<button type="button" class="cat-picker-add">＋ 新增分类</button>';
+    }
+
+    function reacquirePickerTrigger() {
+      if (!catPicker) return;
+      const row = list.querySelector('.expense-row[data-index="' + catPicker.rowIndex + '"]');
+      const trigger = row ? row.querySelector('[data-cat-trigger]') : null;
+      if (!trigger) { closeCatPicker(); return; }
+      catPicker.trigger = trigger;
+      trigger.classList.add('is-open');
+      trigger.setAttribute('aria-expanded', 'true');
+    }
+
+    function startPickerAdd() {
+      if (!catPicker) return;
+      const panel = catPicker.panel;
+      const addButton = panel.querySelector('.cat-picker-add');
+      if (!addButton) return;
       const input = document.createElement('input');
       input.type = 'text';
-      input.className = 'expense-cat-chip-input';
+      input.className = 'cat-picker-input';
       input.maxLength = 12;
       input.placeholder = '新分类名';
       input.title = '1–12 个中英文或数字，回车确认，Esc 取消';
       input.setAttribute('aria-label', '新增分类名称，回车确认');
-      add.replaceWith(input);
+      addButton.replaceWith(input);
+      positionPicker();
       input.focus();
       let done = false;
       function finish(commit) {
@@ -8144,18 +8195,69 @@
             registerExpenseCat(name);
             markDirty();
             renderRows();
+            reacquirePickerTrigger();
           } else {
             window.alert('分类名须为 1–12 个中英文或数字，且不能叫「其他」或「未分类」。');
           }
         }
-        renderChips();
+        if (catPicker && catPicker.panel === panel) {
+          renderPickerList();
+          positionPicker();
+        }
       }
       input.addEventListener('keydown', function (e) {
         if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); finish(true); }
         else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
       });
       input.addEventListener('blur', function () { finish(true); });
-    });
+    }
+
+    function onPickerClick(event) {
+      if (!catPicker) return;
+      const panel = catPicker.panel;
+      if (!panel.contains(event.target)) return;
+      const del = event.target.closest('.cat-picker-del');
+      if (del) {
+        const cat = del.dataset.del;
+        if (!isExpenseCat(cat)) return;
+        if (!window.confirm('删除分类「' + cat + '」？日/月/年页面会同步移除，历史记账金额归入「其他」，重新添加同名分类可恢复归属。')) return;
+        removeExpenseCat(cat);
+        markDirty();
+        renderRows();
+        reacquirePickerTrigger();
+        renderPickerList();
+        positionPicker();
+        return;
+      }
+      if (event.target.closest('.cat-picker-add')) { startPickerAdd(); return; }
+      const pick = event.target.closest('[data-pick]');
+      if (pick) {
+        const cat = pick.dataset.pick;
+        catPicker.item.cat = isExpenseCat(cat) ? cat : '';
+        markDirty();
+        closeCatPicker();
+        renderRows();
+      }
+    }
+
+    function openCatPicker(trigger, item) {
+      closeCatPicker();
+      const row = trigger.closest('.expense-row');
+      const panel = document.createElement('div');
+      panel.className = 'cat-picker';
+      panel.setAttribute('role', 'listbox');
+      panel.setAttribute('aria-label', '选择分类，可新增或删除');
+      document.body.appendChild(panel);
+      catPicker = { panel: panel, trigger: trigger, rowIndex: Number(row.dataset.index), item: item };
+      trigger.classList.add('is-open');
+      trigger.setAttribute('aria-expanded', 'true');
+      renderPickerList();
+      positionPicker();
+      panel.addEventListener('click', onPickerClick);
+      document.addEventListener('mousedown', onPickerOutside, true);
+      document.addEventListener('scroll', onPickerScroll, true);
+      window.addEventListener('resize', closeCatPicker);
+    }
 
     function updateTotals() {
       const inCents = dayInCents(node);
@@ -8179,12 +8281,11 @@
           return '<div class="expense-row' + (isIn ? ' is-in' : '') + '" data-index="' + index + '">' +
             '<input class="expense-name" type="text" value="' + esc(item.name) +
             '" placeholder="物品名称" aria-label="第 ' + (index + 1) + ' 笔物品名称">' +
-            '<select class="expense-cat" aria-label="第 ' + (index + 1) + ' 笔分类">' +
-            '<option value=""' + (shown ? '' : ' selected') + '>未分类</option>' +
-            allExpenseCats().map(function (cat) {
-              return '<option value="' + esc(cat) + '"' + (shown === cat ? ' selected' : '') + '>' + esc(cat) + '</option>';
-            }).join('') +
-            '</select>' +
+            '<button type="button" class="expense-cat" data-cat-trigger aria-haspopup="listbox" ' +
+            'aria-expanded="false" aria-label="第 ' + (index + 1) + ' 笔分类，当前 ' + esc(shown || '未分类') +
+            '" title="' + esc(shown || '未分类') + '">' +
+            '<span class="expense-cat-text">' + esc(shown || '未分类') + '</span>' +
+            '<span class="expense-cat-caret" aria-hidden="true">▾</span></button>' +
             '<div class="expense-price">' +
             '<button type="button" class="expense-sign" data-sign-toggle ' +
             'aria-label="第 ' + (index + 1) + ' 笔，' + (isIn ? '进账' : '支出') +
@@ -8233,6 +8334,7 @@
 
     function close() {
       if (!overlay.isConnected) return;
+      closeCatPicker();
       node.expenses = node.expenses.map(function (item) {
         return {
           name: String(item.name || '').trim(),
@@ -8261,20 +8363,22 @@
     function onKey(event) {
       if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey &&
           (event.key === 'z' || event.key === 'Z')) {
+        if (catPicker && catPicker.panel.contains(document.activeElement)) return; // 分类输入框内原生撤销
         if (undoStack.length) {
           event.preventDefault();
+          closeCatPicker(); // 撤销会重建行，先收分类列表避免锚点失效
           undoDelete();
         }
         return; // 栈空不拦截，输入框原生撤销照常
       }
       if (event.key === 'Escape') {
         event.preventDefault();
+        if (catPicker) { closeCatPicker(); return; }
         close();
       }
     }
 
     list.addEventListener('input', function (event) {
-      if (event.target.classList.contains('expense-cat')) return; // select 走 change
       const row = event.target.closest('.expense-row');
       if (!row) return;
       const item = node.expenses[Number(row.dataset.index)];
@@ -8288,15 +8392,6 @@
       markDirty();
     });
 
-    list.addEventListener('change', function (event) {
-      if (!event.target.classList.contains('expense-cat')) return;
-      const row = event.target.closest('.expense-row');
-      const item = row ? node.expenses[Number(row.dataset.index)] : null;
-      if (!item) return;
-      item.cat = isExpenseCat(event.target.value) ? event.target.value : '';
-      markDirty();
-    });
-
     list.addEventListener('focusout', function (event) {
       if (!event.target.classList.contains('expense-price-input')) return;
       const row = event.target.closest('.expense-row');
@@ -8305,6 +8400,14 @@
     });
 
     list.addEventListener('click', function (event) {
+      const catTrigger = event.target.closest('[data-cat-trigger]');
+      if (catTrigger) {
+        if (catPicker && catPicker.trigger === catTrigger) { closeCatPicker(); return; }
+        const row = catTrigger.closest('.expense-row');
+        const item = node.expenses[Number(row.dataset.index)];
+        if (item) openCatPicker(catTrigger, item);
+        return;
+      }
       const signButton = event.target.closest('.expense-sign');
       if (signButton) {
         const row = signButton.closest('.expense-row');
@@ -8341,7 +8444,6 @@
     });
     document.addEventListener('keydown', onKey);
     window.addEventListener('hashchange', close);
-    renderChips();
     renderRows(0);
   }
 
