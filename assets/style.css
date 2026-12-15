@@ -13825,6 +13825,19 @@ body.book-reader-open { overflow: hidden; }
   background: var(--bg);
 }
 
+/* 未连接文件等状态提示条固定浮在视口顶部（z-index 1200），
+   花笺打开时给它让出顶部空间，避免盖住右上「＋ 新笺」等按钮；
+   窄屏提示条折两行更高，让位也更高。提示条隐藏时此留白只是页头呼吸空间。 */
+body.modal-open .np-modal {
+  padding-top: calc(64px + env(safe-area-inset-top, 0px));
+}
+
+@media (max-width: 720px) {
+  body.modal-open .np-modal {
+    padding-top: calc(80px + env(safe-area-inset-top, 0px));
+  }
+}
+
 .np-shell {
   display: flex;
   flex-direction: column;
