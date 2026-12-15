@@ -1236,8 +1236,8 @@
       '<div class="film-note-foot">' +
       '<span class="film-note-stamp" role="status">' +
       (existing && existing.updated ? '上次更新 ' + esc(existing.updated) : '') + '</span>' +
-      (existing ? '<button type="button" class="btn" data-note-delete>删除笔记</button>' : '') +
-      '<button type="button" class="btn btn-primary" data-note-save>保存笔记</button>' +
+      (existing ? '<button type="button" class="btn btn-danger" data-note-delete>删除笔记</button>' : '') +
+      '<button type="button" class="btn btn-solid" data-note-save>保存笔记</button>' +
       '</div></div></div>';
     page.hidden = false;
     const area = page.querySelector('#film-note-text');
@@ -2784,8 +2784,8 @@
       '</div>' +
       '<p class="cloud-warn">二选一：保留本地会用本机内容覆盖云端；使用云端会丢弃本机尚未同步的改动。</p>' +
       '<div class="cloud-conflict-actions">' +
-      '<button type="button" class="btn btn-primary" data-cloud-keep="local">保留本地并覆盖云端</button>' +
-      '<button type="button" class="btn" data-cloud-keep="remote">使用云端并覆盖本地</button>' +
+      '<button type="button" class="btn btn-solid" data-cloud-keep="local">保留本地并覆盖云端</button>' +
+      '<button type="button" class="btn btn-danger" data-cloud-keep="remote">使用云端并覆盖本地</button>' +
       '</div>' +
       '<p class="cloud-hint">需要逐字段合并请等待后续版本的冲突处理；当前版本只支持整体二选一。</p>' +
       '</div>';
@@ -2877,7 +2877,7 @@
       '<p class="cloud-panel-status" id="cloud-panel-status" role="status" aria-live="polite"></p>' +
       '<div class="cloud-actions">' +
       '<button type="button" class="btn btn-sm" id="cloud-test">测试连接</button>' +
-      '<button type="button" class="btn btn-sm btn-primary" id="cloud-save">保存并同步</button>' +
+      '<button type="button" class="btn btn-sm btn-solid" id="cloud-save">保存并同步</button>' +
       (CLOUD.cfg ? '<button type="button" class="btn btn-sm" id="cloud-pull">立即拉取</button>' +
         '<button type="button" class="btn btn-sm" id="cloud-push">立即推送</button>' +
         '<button type="button" class="btn btn-sm cloud-danger" id="cloud-disconnect">断开</button>' : '') +
@@ -2924,13 +2924,22 @@
     document.addEventListener('keydown', onKey);
 
     async function testConnection() {
+      const testBtn = overlay.querySelector('#cloud-test');
       const form = readForm();
       if (!LifeGithubSync.valid(form)) {
         setStatus('请先填写仓库和 token', true);
         return;
       }
       setStatus('正在连接 GitHub…', false);
-      const res = await LifeGithubSync.probe(form);
+      testBtn.disabled = true;
+      testBtn.setAttribute('aria-busy', 'true');
+      let res;
+      try {
+        res = await LifeGithubSync.probe(form);
+      } finally {
+        testBtn.disabled = false;
+        testBtn.removeAttribute('aria-busy');
+      }
       if (!res.ok) {
         setStatus('连接失败：' + LifeGithubSync.describe(res), true);
         return;
@@ -3339,8 +3348,8 @@
       '<button type="button" class="btn btn-sm" id="settings-cloud-pull">立即从云端拉取</button>' +
       '</div>' +
       '<div class="settings-auto">' +
-      '<label class="settings-toggle"><input type="checkbox" id="settings-auto-push"><span>自动推送到云端</span></label>' +
-      '<label class="settings-toggle"><input type="checkbox" id="settings-auto-pull"><span>自动从云端拉取</span></label>' +
+      '<label class="settings-toggle"><input type="checkbox" role="switch" id="settings-auto-push"><span>自动推送到云端</span></label>' +
+      '<label class="settings-toggle"><input type="checkbox" role="switch" id="settings-auto-pull"><span>自动从云端拉取</span></label>' +
       '</div>' +
       '<p class="settings-hint">日历同时写进你自己的 GitHub 私有仓库。自动推送：编辑停止约 8 秒后推送；自动拉取：打开页面 / 切回标签页时拉取。关闭后改为全手动，随时用上面两个按钮同步。开关只保存在本机，不随文件同步。</p>' +
       '</section>' +
@@ -8456,7 +8465,7 @@
       }
       document.removeEventListener('mousedown', onPickerOutside, true);
       document.removeEventListener('scroll', onPickerScroll, true);
-      window.removeEventListener('resize', closeCatPicker);
+      window.removeEventListener('resize', onPickerResize);
     }
 
     function onPickerOutside(event) {
@@ -8471,6 +8480,23 @@
     function onPickerScroll(event) {
       if (!catPicker) return;
       if (catPicker.panel.contains(event.target)) return;
+      // 键盘顶页/轻微滚动不收面板；仅当触发按钮滚出视口才关闭，否则跟随重定位。
+      const trigger = catPicker.trigger;
+      if (!trigger || !trigger.isConnected) { closeCatPicker(); return; }
+      const rect = trigger.getBoundingClientRect();
+      if (rect.bottom < 0 || rect.top > window.innerHeight) closeCatPicker();
+      else positionPicker();
+    }
+
+    function onPickerResize() {
+      if (!catPicker) return;
+      // 安卓键盘 adjustResize：弹软键盘会触发 window resize，新增分类输入中
+      // 只重定位（面板翻到键盘上方），不能收面板，否则「新增分类」看似无反应。
+      const active = document.activeElement;
+      if (active && active.classList && active.classList.contains('cat-picker-input')) {
+        positionPicker();
+        return;
+      }
       closeCatPicker();
     }
 
@@ -8522,14 +8548,31 @@
       const panel = catPicker.panel;
       const addButton = panel.querySelector('.cat-picker-add');
       if (!addButton) return;
+      // 手机软键盘没有可靠的回车/Esc：输入框旁配 ✓ 确认 / ✕ 取消，桌面回车/Esc 仍有效。
+      const form = document.createElement('div');
+      form.className = 'cat-picker-add-form';
       const input = document.createElement('input');
       input.type = 'text';
       input.className = 'cat-picker-input';
       input.maxLength = 12;
       input.placeholder = '新分类名';
-      input.title = '1–12 个中英文或数字，回车确认，Esc 取消';
-      input.setAttribute('aria-label', '新增分类名称，回车确认');
-      addButton.replaceWith(input);
+      input.title = '1–12 个中英文或数字，回车或 ✓ 确认，Esc 或 ✕ 取消';
+      input.setAttribute('aria-label', '新增分类名称，回车或 ✓ 确认');
+      input.setAttribute('enterkeyhint', 'done');
+      const ok = document.createElement('button');
+      ok.type = 'button';
+      ok.className = 'cat-picker-ok';
+      ok.textContent = '✓';
+      ok.setAttribute('aria-label', '确认新增分类');
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.className = 'cat-picker-cancel';
+      cancel.textContent = '✕';
+      cancel.setAttribute('aria-label', '取消新增分类');
+      form.appendChild(input);
+      form.appendChild(ok);
+      form.appendChild(cancel);
+      addButton.replaceWith(form);
       positionPicker();
       input.focus();
       let done = false;
@@ -8556,6 +8599,11 @@
         if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); finish(true); }
         else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
       });
+      // mousedown 早于 blur：preventDefault 保住输入框焦点，让 ✓/✕ 的 click 决定提交与否。
+      ok.addEventListener('mousedown', function (e) { e.preventDefault(); });
+      cancel.addEventListener('mousedown', function (e) { e.preventDefault(); });
+      ok.addEventListener('click', function () { finish(true); });
+      cancel.addEventListener('click', function () { finish(false); });
       input.addEventListener('blur', function () { finish(true); });
     }
 
@@ -8603,7 +8651,7 @@
       panel.addEventListener('click', onPickerClick);
       document.addEventListener('mousedown', onPickerOutside, true);
       document.addEventListener('scroll', onPickerScroll, true);
-      window.addEventListener('resize', closeCatPicker);
+      window.addEventListener('resize', onPickerResize);
     }
 
     function updateTotals() {
@@ -9307,9 +9355,9 @@
         '<span class="plan-progress-num"><input type="number" id="plan-progress-num" min="0" max="100" step="1" value="' +
         node.progress + '" aria-label="完成度百分比"><i>%</i></span>' +
         '<button type="button" class="btn btn-sm" id="plan-set-done">已完成</button></div>' +
-        '<p class="plan-error" id="plan-error" role="alert" hidden></p>' +
+        '<p class="plan-error alert" id="plan-error" data-variant="danger" role="alert" hidden></p>' +
         '<div class="plan-edit-actions">' +
-        '<button type="button" class="btn btn-primary" id="plan-save">保存</button>' +
+        '<button type="button" class="btn btn-solid" id="plan-save">保存</button>' +
         '</div></div></div>';
 
       const startBtn = body.querySelector('#plan-start');

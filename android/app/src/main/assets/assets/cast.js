@@ -581,7 +581,7 @@
       '</section>' +
       (isPc
         ? '<section class="cast-card"><label class="cast-switch-row">' +
-          '<input type="checkbox" class="cast-clip-sync"><span>同步电脑剪贴板（变化时自动发给手机）</span></label>' +
+          '<input type="checkbox" role="switch" class="cast-clip-sync"><span>同步电脑剪贴板（变化时自动发给手机）</span></label>' +
           '<p class="cast-hint">开启后电脑复制的文字会自动发到手机；手机复制的文字也会写回电脑剪贴板。</p></section>'
         : '<section class="cast-card"><p class="cast-hint">剪贴板同步需 App 在前台：安卓 10+ 限制后台读写剪贴板。' +
           '自动同步由 App 完成，这里可以手动收发。</p></section>') +
@@ -1052,7 +1052,7 @@
     pane.setAttribute('aria-label', '通知');
     var FLAGS = [['notify', '通知'], ['sms', '短信'], ['call', '来电'], ['clip', '剪贴板'], ['photos', '照片']];
     var switchesHtml = FLAGS.map(function (f) {
-      return '<label class="cast-switch-row"><input type="checkbox" class="cast-flag" data-flag="' + f[0] + '">' +
+      return '<label class="cast-switch-row"><input type="checkbox" role="switch" class="cast-flag" data-flag="' + f[0] + '">' +
         '<span>' + f[1] + '</span></label>';
     }).join('');
     pane.innerHTML =
@@ -1234,7 +1234,7 @@
       pane.innerHTML =
         '<section class="cast-card">' +
         '<h3>听手机麦克风</h3>' +
-        '<label class="cast-switch-row"><input type="checkbox" class="cast-mic-watch">' +
+        '<label class="cast-switch-row"><input type="checkbox" role="switch" class="cast-mic-watch">' +
         '<span>实时收听手机麦克风（16kHz）</span></label>' +
         '<p class="cast-hint">需要手机 App 或手机页面在线；声音只在互联面板内可听，不做系统级虚拟麦克风。</p>' +
         '</section>' +
@@ -1351,7 +1351,7 @@
       pane.innerHTML =
         '<section class="cast-card">' +
         '<h3>听电脑声音</h3>' +
-        '<label class="cast-switch-row"><input type="checkbox" class="cast-pc-listen">' +
+        '<label class="cast-switch-row"><input type="checkbox" role="switch" class="cast-pc-listen">' +
         '<span>实时收听电脑系统声音（48kHz 立体声）</span></label>' +
         '<p class="cast-hint">电脑端自动采集系统声音；声音只在互联面板内可听，不做系统级虚拟音箱。</p>' +
         '</section>' +
@@ -1487,7 +1487,7 @@
       '<button type="button" class="btn cast-btn-left">左键</button>' +
       '<button type="button" class="btn cast-btn-right">右键</button>' +
       '<button type="button" class="btn cast-btn-dbl">双击</button>' +
-      '<label class="cast-switch-row"><input type="checkbox" class="cast-drag-lock"><span>拖动锁定</span></label>' +
+      '<label class="cast-switch-row"><input type="checkbox" role="switch" class="cast-drag-lock"><span>拖动锁定</span></label>' +
       '</div>' +
       '<div class="cast-reply-row">' +
       '<input type="text" class="cast-remote-text" placeholder="输入文字发送到电脑…">' +
@@ -1927,7 +1927,7 @@
       '<div class="cast-view-bottom">' +
       '<div class="cast-view-bar" hidden>' +
       '<span class="cast-view-label"></span>' +
-      '<label class="cast-control-toggle"><input type="checkbox" class="cast-control-input" checked>' +
+      '<label class="cast-control-toggle"><input type="checkbox" role="switch" class="cast-control-input" checked>' +
       '<span>操作手机</span></label>' +
       '<button type="button" class="btn cast-setup-control-btn" hidden>开启手机操控</button>' +
       '<button type="button" class="btn cast-key-btn">键盘</button>' +

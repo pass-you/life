@@ -415,7 +415,7 @@
       '<h2 class="player-title" data-player-title>—</h2>' +
       '<p class="player-artist" data-player-artist></p>' +
       '<p class="player-album" data-player-album></p>' +
-      '<p class="player-error" data-player-error role="alert" hidden></p>' +
+      '<p class="player-error alert" data-player-error data-variant="danger" role="alert" hidden></p>' +
       '</section>' +
       '<section class="player-queue">' +
       '<h3 class="player-queue-title">播放列表 <span data-queue-count></span></h3>' +
