@@ -1589,6 +1589,117 @@ textarea:focus {
   z-index: 9;
 }
 
+/* 表格工具条按钮：与快捷按钮同款，光标进表格才显示（JS 摆在左侧）。 */
+.md-quick-table-btn {
+  z-index: 7;
+}
+
+/* 棋盘格插入面板（MarkText tablePicker 同款）：6×8 格子 + 行列数输入。 */
+.md-quick-table-picker {
+  z-index: 9;
+  width: auto;
+  max-width: calc(100vw - 24px);
+  gap: 8px;
+}
+
+.md-quick-checker {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  /* 触屏拖动滑选时不触发页面滚动。 */
+  touch-action: none;
+}
+
+.md-quick-checker-row {
+  display: flex;
+  gap: 3px;
+}
+
+.md-quick-checker-cell {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg, transparent);
+  cursor: pointer;
+}
+
+.md-quick-checker-cell.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.md-quick-picker-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.md-quick-picker-label {
+  flex: 1 1 100%;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.md-quick-picker-foot label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.md-quick-picker-num {
+  width: 48px;
+  box-sizing: border-box;
+  padding: 5px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg, transparent);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+
+.md-quick-picker-num:focus {
+  border-color: var(--accent);
+}
+
+.md-quick-picker-ok {
+  margin-left: auto;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.md-quick-picker-ok:hover,
+.md-quick-picker-ok:active {
+  opacity: 0.9;
+}
+
+/* 表格行列工具条：六动作，行高触屏可点。 */
+.md-quick-table-bar {
+  z-index: 9;
+}
+
+.md-quick-table-bar > button {
+  padding: 10px 12px;
+}
+
+/* 触屏：格子放大到 28px，手指可点；点格选中后按「插入」确认。 */
+@media (pointer: coarse) {
+  .md-quick-checker-cell {
+    width: 28px;
+    height: 28px;
+  }
+}
+
 /* 无宿主通知函数时的兜底轻提示。 */
 .md-quick-toast {
   position: fixed;
@@ -3158,6 +3269,7 @@ body.modal-open {
   font: inherit;
   font-size: 14px;
   outline: none;
+  box-shadow: none;
 }
 
 .expense-delete {
@@ -3432,6 +3544,7 @@ input.cat-picker-input {
   font: inherit;
   font-size: 16px;
   outline: none;
+  box-shadow: none;
 }
 
 .finance-input:focus-within {
@@ -4699,6 +4812,7 @@ input.cat-picker-input {
   font-variant-numeric: tabular-nums;
   -moz-appearance: textfield;
   appearance: textfield;
+  box-shadow: none;
 }
 
 .plan-progress-num input::-webkit-outer-spin-button,
@@ -5854,6 +5968,7 @@ input.cat-picker-input {
   font: inherit;
   font-size: 13.5px;
   outline: none;
+  box-shadow: none;
 }
 
 .movie-sort {
@@ -10939,6 +11054,125 @@ input.cat-picker-input {
   font-size: 11px;
   line-height: 1.7;
   color: var(--muted);
+}
+
+/* 书写练习（hanzi-writer）与五十音 */
+
+.lang-writer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.lang-writer-stage {
+  width: min(300px, 100%);
+  aspect-ratio: 1;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 13px);
+  background:
+    linear-gradient(var(--line), var(--line)) center / 100% 1px no-repeat,
+    linear-gradient(var(--line), var(--line)) center / 1px 100% no-repeat,
+    var(--surface);
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lang-writer-stage svg {
+  display: block;
+  max-width: 100%;
+}
+
+.lang-writer-status {
+  margin: 0;
+  min-height: 1.4em;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.lang-writer-tools {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.lang-kana-switch {
+  display: flex;
+  gap: 6px;
+}
+
+.lang-kana-group {
+  margin: 0;
+}
+
+.lang-kana-group h3 {
+  margin: 10px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-ink);
+}
+
+.lang-kana-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+}
+
+.lang-kana-row-label {
+  flex: 0 0 44px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: right;
+}
+
+.lang-kana-cells {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lang-kana-cell {
+  position: relative;
+  min-width: 46px;
+  padding: 7px 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.lang-kana-cell b {
+  font-size: 17px;
+  font-weight: 500;
+}
+
+.lang-kana-cell:hover {
+  border-color: var(--accent);
+}
+
+.lang-kana-cell.is-done {
+  border-color: var(--accent-line, var(--accent));
+  background: var(--accent-soft);
+}
+
+.lang-kana-cell i {
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  font-size: 9px;
+  font-style: normal;
+  color: var(--accent-ink);
+}
+
+.lang-kana-quiz .lang-card {
+  padding: 16px;
 }
 
 /* 学习会话 */

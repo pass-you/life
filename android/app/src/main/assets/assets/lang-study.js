@@ -42,10 +42,12 @@ window.LangStudy = (function () {
   var overlay = null;
   var session = null;      // 学习会话
   var listen = null;       // 随身听会话
-  var view = 'home';       // home | study | listen | done
+  var view = 'home';       // home | study | listen | done | kana | kanaQuiz
   var audioEl = null;
   var loading = {};        // bookId -> Promise
   var lastFocus = null;
+  var writer = null;       // 当前 hanzi-writer 实例 { inst, el, quizzing }
+  var kanaQuizChar = null; // 五十音单字练习当前假名
 
   var NEED_STREAK = 4;     // 不背单词：连续答对 4 次学会
   var MASTER_IV = 100;     // 间隔超过 100 天视为已掌握，不再安排复习
@@ -61,7 +63,8 @@ window.LangStudy = (function () {
   /* ---------------- 本机偏好 ---------------- */
 
   function loadPrefs() {
-    var def = { accent: 'us', auto: true, groupSize: 15, spell: true, listenMode: 'basic', listenSpeed: 1, listenLoop: true };
+    var def = { accent: 'us', auto: true, groupSize: 15, spell: true, listenMode: 'basic', listenSpeed: 1, listenLoop: true,
+      writeLeniency: 'normal', writeOutline: true, kanaType: 'hira', kanaDone: {} };
     try {
       var raw = JSON.parse(localStorage.getItem(PREF_KEY) || 'null');
       if (!raw || typeof raw !== 'object') return def;
@@ -72,7 +75,11 @@ window.LangStudy = (function () {
         spell: raw.spell !== false,
         listenMode: /^(basic|adv|fast)$/.test(raw.listenMode) ? raw.listenMode : 'basic',
         listenSpeed: [0.75, 1, 1.25, 1.5].indexOf(Number(raw.listenSpeed)) >= 0 ? Number(raw.listenSpeed) : 1,
-        listenLoop: raw.listenLoop !== false
+        listenLoop: raw.listenLoop !== false,
+        writeLeniency: /^(loose|normal|strict)$/.test(raw.writeLeniency) ? raw.writeLeniency : 'normal',
+        writeOutline: raw.writeOutline !== false,
+        kanaType: raw.kanaType === 'kata' ? 'kata' : 'hira',
+        kanaDone: raw.kanaDone && typeof raw.kanaDone === 'object' ? raw.kanaDone : {}
       };
     } catch (err) { return def; }
   }
@@ -145,6 +152,276 @@ window.LangStudy = (function () {
   // 词卡增强数据：与词书同一套懒加载机制；加载失败不影响基本学习循环。
   var ENRICH_BOOK = { id: 'enrich', file: 'assets/lang-enrich.js', global: 'LangEnrich' };
   function loadEnrich() { return loadBook(ENRICH_BOOK); }
+
+  /* ---------------- 书写练习（hanzi-writer + KanjiVG 转换数据） ---------------- */
+
+  var WRITER_ENGINE = { id: 'writer-engine', file: 'assets/hanzi-writer.min.js', global: 'HanziWriter' };
+  var STROKE_KANJI = { id: 'stroke-kanji', file: 'assets/lang-stroke-kanji.js', global: 'LangStrokeKanji' };
+  var STROKE_KANA = { id: 'stroke-kana', file: 'assets/lang-stroke-kana.js', global: 'LangStrokeKana' };
+  var WRITE_LENIENCY = { loose: 1.5, normal: 1.0, strict: 0.7 };
+
+  function destroyWriter() {
+    if (!writer) return;
+    try { writer.inst.cancelQuiz(); } catch (err) { /* ignore */ }
+    // animateCharacter 是有限动画：残留帧只写已摘除的节点，自然结束。
+    try { writer.el.innerHTML = ''; } catch (err) { /* ignore */ }
+    writer = null;
+  }
+
+  function writerColors() {
+    var cs = getComputedStyle(document.documentElement);
+    function v(name, fb) { return cs.getPropertyValue(name).trim() || fb; }
+    return {
+      stroke: v('--text', '#2f2a2c'),
+      outline: v('--line', '#ece4e1'),
+      highlight: v('--accent', '#e26a8d'),
+      drawing: v('--accent-ink', '#b3486a')
+    };
+  }
+
+  function writerPaneHtml(ch) {
+    return '<div class="lang-writer" data-writer="' + esc(ch) + '">' +
+      '  <div class="lang-writer-stage" data-writer-stage></div>' +
+      '  <p class="lang-writer-status" data-writer-status aria-live="polite">点开「书写」后加载笔顺数据…</p>' +
+      '  <div class="lang-writer-tools">' +
+      '    <button type="button" class="btn" data-writer-anim>看笔顺</button>' +
+      '    <button type="button" class="btn" data-writer-retry>再写一次</button>' +
+      '    <button type="button" class="btn lang-start" data-kana-next hidden>下一个未练</button>' +
+      '  </div>' +
+      '</div>';
+  }
+
+  // 描红进行中时，判断当前激活 pane 是否就是书写 pane（空格防误触用）。
+  function writerInPane(idx) {
+    if (!writer || !overlay) return false;
+    var panes = body().querySelectorAll('[data-pane]');
+    return !!(panes[idx] && panes[idx].contains(writer.el));
+  }
+
+  function mountWriter(box, ch, data, onDone) {
+    var stage = box.querySelector('[data-writer-stage]');
+    var status = box.querySelector('[data-writer-status]');
+    var colors = writerColors();
+    var size = Math.max(200, Math.min(300, stage.clientWidth || 280));
+    var inst = root.HanziWriter.create(stage, ch, {
+      width: size, height: size, padding: 6,
+      showOutline: prefs.writeOutline,
+      strokeColor: colors.stroke,
+      outlineColor: colors.outline,
+      highlightColor: colors.highlight,
+      drawingColor: colors.drawing,
+      drawingWidth: 4,
+      charDataLoader: function (c, complete) { complete(data[c]); },
+      onLoadCharDataError: function () { status.textContent = '笔顺数据加载失败'; }
+    });
+    writer = { inst: inst, el: stage, quizzing: false, ch: ch, strokeCount: data[ch].strokes.length };
+    // 描红手势不得被详情卡父层识别为翻页拖动。
+    ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(function (type) {
+      stage.addEventListener(type, function (ev) { ev.stopPropagation(); });
+    });
+    box.querySelector('[data-writer-anim]').addEventListener('click', function () {
+      if (!writer || writer.el !== stage) return;
+      try { writer.inst.cancelQuiz(); } catch (err) { /* ignore */ }
+      writer.quizzing = false;
+      status.textContent = '笔顺演示中…';
+      writer.inst.animateCharacter({ onComplete: function () {
+        if (writer && writer.el === stage) status.textContent = '演示完毕 · 点「再写一次」开始描红';
+      } });
+    });
+    box.querySelector('[data-writer-retry]').addEventListener('click', function () {
+      if (!writer || writer.el !== stage) return;
+      restartWriterQuiz(box, onDone);
+    });
+    startWriterQuiz(box, onDone);
+  }
+
+  function startWriterQuiz(box, onDone) {
+    var status = box.querySelector('[data-writer-status]');
+    if (!writer) return;
+    writer.quizzing = true;
+    status.textContent = '按笔顺描写，连错 2 次给提示';
+    writer.inst.quiz({
+      leniency: WRITE_LENIENCY[prefs.writeLeniency],
+      showHintAfterMisses: 2,
+      onMistake: function (s) {
+        status.textContent = '第 ' + (s.strokeNum + 1) + ' 笔没写对，再试试（累计失误 ' + s.totalMistakes + ' 次）';
+      },
+      onCorrectStroke: function (s) {
+        status.textContent = '写对 ' + (s.strokeNum + 1) + ' 笔' + (s.strokesRemaining ? ' · 还剩 ' + s.strokesRemaining + ' 笔' : '');
+      },
+      onComplete: function (sum) {
+        if (!writer) return;
+        writer.quizzing = false;
+        status.textContent = '✓ 完成 · 共 ' + writer.strokeCount + ' 笔 · 失误 ' + sum.totalMistakes + ' 次';
+        if (onDone) onDone(sum);
+      }
+    });
+  }
+
+  function restartWriterQuiz(box, onDone) {
+    if (!writer) return;
+    var inst = writer.inst;
+    var ch = writer.ch;
+    try { inst.cancelQuiz(); } catch (err) { /* ignore */ }
+    // setCharacter 重置已写笔画与动画状态，再开新一轮 quiz。
+    inst.setCharacter(ch).then(function () {
+      if (writer && writer.inst === inst) startWriterQuiz(box, onDone);
+    });
+  }
+
+  // 详情卡「书写」pane 激活时按需初始化（引擎 + 数据懒加载）。
+  function initDetailWriter(box) {
+    var stage = box.querySelector('[data-writer-stage]');
+    if (writer && writer.el === stage) return;
+    destroyWriter();
+    var ch = box.dataset.writer;
+    var status = box.querySelector('[data-writer-status]');
+    status.textContent = '加载笔顺数据…';
+    var ov = overlay;
+    Promise.all([loadBook(WRITER_ENGINE), loadBook(STROKE_KANJI)]).then(function (res) {
+      if (overlay !== ov || !box.isConnected) return;
+      var data = res[1];
+      if (!data[ch]) {
+        status.textContent = '该字暂无日本笔顺数据';
+        box.querySelector('.lang-writer-tools').hidden = true;
+        return;
+      }
+      mountWriter(box, ch, data, null);
+    }).catch(function (err) {
+      if (overlay === ov && box.isConnected) status.textContent = err.message;
+    });
+  }
+
+  /* ---------------- 假名五十音练习 ---------------- */
+
+  // 行分组：清音 / 浊音半浊音 / 小假名 / 拗音；片假名按码点 +0x60 平移。
+  var KANA_GROUPS = [
+    { label: '清音', rows: ['あいうえお', 'かきくけこ', 'さしすせそ', 'たちつてと', 'なにぬねの', 'はひふへほ', 'まみむめも', 'やゆよ', 'らりるれろ', 'わゐゑを', 'ん'] },
+    { label: '浊音・半浊音', rows: ['がぎぐげご', 'ざじずぜぞ', 'だぢづでど', 'ばびぶべぼ', 'ぱぴぷぺぽ'] },
+    { label: '小假名', rows: ['っゃゅょゎ'] },
+    { label: '拗音', rows: [['きゃ', 'きゅ', 'きょ'], ['しゃ', 'しゅ', 'しょ'], ['ちゃ', 'ちゅ', 'ちょ'], ['にゃ', 'にゅ', 'にょ'], ['ひゃ', 'ひゅ', 'ひょ'], ['みゃ', 'みゅ', 'みょ'], ['りゃ', 'りゅ', 'りょ'], ['ぎゃ', 'ぎゅ', 'ぎょ'], ['じゃ', 'じゅ', 'じょ'], ['びゃ', 'びゅ', 'びょ'], ['ぴゃ', 'ぴゅ', 'ぴょ']] }
+  ];
+
+  function kanaShift(ch) {
+    return ch.replace(/[ぁ-ゖ]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) + 0x60); });
+  }
+
+  function kanaCells(row, type) {
+    var cells = typeof row === 'string' ? row.split('') : row;
+    return type === 'kata' ? cells.map(kanaShift) : cells;
+  }
+
+  function kanaAll(type) {
+    var out = [];
+    KANA_GROUPS.forEach(function (g) {
+      g.rows.forEach(function (row) { out = out.concat(kanaCells(row, type)); });
+    });
+    return out;
+  }
+
+  function kanaDoneCount(type) {
+    return kanaAll(type).filter(function (ch) { return prefs.kanaDone[ch]; }).length;
+  }
+
+  function renderKana() {
+    destroyWriter();
+    kanaQuizChar = null;
+    view = 'kana';
+    session = null;
+    var type = prefs.kanaType;
+    var all = kanaAll(type);
+    var done = kanaDoneCount(type);
+    var html =
+      '<div class="lang-session lang-kana">' +
+      '  <div class="lang-session-top">' +
+      '    <button type="button" class="lang-back" data-kana-home>‹ 返回</button>' +
+      '    <span class="lang-session-book">五十音书写 · ' + done + ' / ' + all.length + '</span>' +
+      '  </div>' +
+      '  <div class="lang-kana-switch" role="group" aria-label="假名类型">' +
+      '    <button type="button" class="lang-pill' + (type === 'hira' ? ' is-on' : '') + '" data-kana-type="hira" aria-pressed="' + (type === 'hira') + '">平假名</button>' +
+      '    <button type="button" class="lang-pill' + (type === 'kata' ? ' is-on' : '') + '" data-kana-type="kata" aria-pressed="' + (type === 'kata') + '">片假名</button>' +
+      '  </div>';
+    KANA_GROUPS.forEach(function (g) {
+      html += '<section class="lang-kana-group"><h3>' + esc(g.label) + '</h3>';
+      g.rows.forEach(function (row) {
+        var cells = kanaCells(row, type);
+        var rowLabel = cells[0] + (cells.length > 1 && g.label === '清音' && cells[0] !== 'ん' ? ' 行' : '');
+        html += '<div class="lang-kana-row"><span class="lang-kana-row-label">' + esc(rowLabel) + '</span><div class="lang-kana-cells">';
+        cells.forEach(function (ch) {
+          var isDone = !!prefs.kanaDone[ch];
+          html += '<button type="button" class="lang-kana-cell' + (isDone ? ' is-done' : '') + '" data-kana-ch="' + esc(ch) + '" aria-label="' + esc(ch) + (isDone ? '（已练）' : '') + '">' +
+            '<b>' + esc(ch) + '</b>' + (isDone ? '<i aria-hidden="true">✓</i>' : '') + '</button>';
+        });
+        html += '</div></div>';
+      });
+      html += '</section>';
+    });
+    html += '<p class="lang-credit">笔顺数据：KanjiVG（CC BY-SA 3.0，日本标准笔顺）· 引擎 hanzi-writer（MIT）。练习进度存本机，不影响单词记忆进度。</p>' +
+      '</div>';
+    body().dataset.view = 'kana';
+    body().innerHTML = html;
+    body().querySelector('[data-kana-home]').addEventListener('click', goHome);
+    body().querySelectorAll('[data-kana-type]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        prefs.kanaType = btn.dataset.kanaType;
+        savePrefs();
+        renderKana();
+      });
+    });
+    body().querySelectorAll('[data-kana-ch]').forEach(function (btn) {
+      btn.addEventListener('click', function () { renderKanaQuiz(btn.dataset.kanaCh); });
+    });
+  }
+
+  function renderKanaQuiz(ch) {
+    destroyWriter();
+    view = 'kanaQuiz';
+    kanaQuizChar = ch;
+    var html =
+      '<div class="lang-session lang-kana-quiz">' +
+      '  <div class="lang-session-top">' +
+      '    <button type="button" class="lang-back" data-kana-back>‹ 五十音表</button>' +
+      '    <span class="lang-session-book">' + esc(ch) + ' · ' + (prefs.kanaType === 'kata' ? '片假名' : '平假名') + '</span>' +
+      '  </div>' +
+      '  <div class="lang-card" data-lang-card>' + writerPaneHtml(ch) + '</div>' +
+      '</div>';
+    body().dataset.view = 'kanaQuiz';
+    body().innerHTML = html;
+    body().querySelector('[data-kana-back]').addEventListener('click', renderKana);
+    var box = body().querySelector('[data-writer]');
+    var status = box.querySelector('[data-writer-status]');
+    status.textContent = '加载笔顺数据…';
+    var ov = overlay;
+    Promise.all([loadBook(WRITER_ENGINE), loadBook(STROKE_KANA)]).then(function (res) {
+      if (overlay !== ov || !box.isConnected || kanaQuizChar !== ch) return;
+      var data = res[1];
+      if (!data[ch]) {
+        status.textContent = '该假名暂无笔顺数据';
+        box.querySelector('.lang-writer-tools').hidden = true;
+        return;
+      }
+      mountWriter(box, ch, data, function () {
+        prefs.kanaDone[ch] = today();
+        savePrefs();
+        var next = box.querySelector('[data-kana-next]');
+        if (next) next.hidden = false;
+      });
+      var nextBtn = box.querySelector('[data-kana-next]');
+      nextBtn.addEventListener('click', function () {
+        var all = kanaAll(prefs.kanaType);
+        var at = all.indexOf(ch);
+        for (var i = 1; i <= all.length; i += 1) {
+          var cand = all[(at + i) % all.length];
+          if (!prefs.kanaDone[cand]) { renderKanaQuiz(cand); return; }
+        }
+        notice('这一套假名已全部练完 🎉', false);
+        renderKana();
+      });
+    }).catch(function (err) {
+      if (overlay === ov && box.isConnected) status.textContent = err.message;
+    });
+    enterAnim();
+  }
 
   function bookItems(book, data) {
     if (book.id === 'ielts') return data.words;
@@ -305,6 +582,8 @@ window.LangStudy = (function () {
   function close() {
     if (!overlay) return;
     stopAllAudio();
+    destroyWriter();
+    kanaQuizChar = null;
     listen = null;
     swipe = null;
     document.removeEventListener('keydown', onKey);
@@ -319,6 +598,8 @@ window.LangStudy = (function () {
 
   function goHome() {
     stopAllAudio();
+    destroyWriter();
+    kanaQuizChar = null;
     listen = null;
     session = null;
     swipe = null;
@@ -329,6 +610,8 @@ window.LangStudy = (function () {
    * 首页才关闭模块。返回 false 表示模块已关闭，壳继续退外层。 */
   function back() {
     if (!overlay) return false;
+    if (view === 'kanaQuiz') { renderKana(); return true; }
+    if (view === 'kana') { goHome(); return true; }
     if (view === 'study' || view === 'listen' || view === 'done') { goHome(); return true; }
     close();
     return true;
@@ -337,7 +620,8 @@ window.LangStudy = (function () {
   function onKey(ev) {
     if (ev.key === 'Escape') {
       ev.stopPropagation();
-      if (view === 'study' || view === 'listen' || view === 'done') goHome();
+      if (view === 'kanaQuiz') renderKana();
+      else if (view === 'kana' || view === 'study' || view === 'listen' || view === 'done') goHome();
       else close();
       return;
     }
@@ -350,7 +634,11 @@ window.LangStudy = (function () {
     }
     if (view !== 'study' || !session) return;
     if (session.phase === 'detail') {
-      if (ev.key === ' ' || ev.key === 'Enter') { ev.preventDefault(); detailContinue(); }
+      if (ev.key === ' ' || ev.key === 'Enter') {
+        // 书写 pane 激活且描红进行中：空格/回车不跳卡，防误触。
+        if (writer && writer.quizzing && swipe && writerInPane(swipe.idx)) return;
+        ev.preventDefault(); detailContinue();
+      }
       else if (ev.key === 'ArrowLeft' && swipe && swipe.idx > 0) { ev.preventDefault(); setPane(swipe.idx - 1, true); }
       else if (ev.key === 'ArrowRight' && swipe && swipe.idx < swipe.count - 1) { ev.preventDefault(); setPane(swipe.idx + 1, true); }
     } else if (session.phase === 'quiz') {
@@ -431,21 +719,34 @@ window.LangStudy = (function () {
         '  </div>' +
         '</section>';
     });
+    html +=
+      '<section class="lang-book lang-kana-card">' +
+      '  <div class="lang-book-head">' +
+      '    <div><h3>五十音书写</h3><p>假名描红 · KanjiVG 日本笔顺</p></div>' +
+      '    <span class="lang-book-count">' + kanaDoneCount(prefs.kanaType) + ' / ' + kanaAll(prefs.kanaType).length + '</span>' +
+      '  </div>' +
+      '  <div class="lang-book-meta">平 / 片假名五十音 + 浊音・小假名・拗音，逐字描红练习</div>' +
+      '  <div class="lang-book-actions"><span class="lang-book-btns">' +
+      '    <button type="button" class="btn lang-start" data-kana-open>开始练习</button>' +
+      '  </span></div>' +
+      '</section>';
     html += '</div>' +
       '<p class="lang-credit">学习方式：先测试后看卡 · 看词选义 + 看词想义（3 秒倒计时）· 答错清零重现 · 连续答对 ' + NEED_STREAK + ' 次学会 · 组内重现间隔逐次拉长 · 每组学完拼写自测与逐词成绩 · 复习间隔超 ' + MASTER_IV + ' 天视为已掌握 · 随身听三模式。' +
       '雅思词卡含柯林斯双解、影视/广播原声例句、词根词缀与助记。' +
-      '词库：ECDICT（MIT）· OpenJLPT（CC BY-SA 4.0，含 JMdict / KANJIDIC2 / Tatoeba）· 柯林斯释义引自有道词典 · 词根拆解 cigen（MIT）。' +
+      '词库：ECDICT（MIT）· OpenJLPT（CC BY-SA 4.0，含 JMdict / KANJIDIC2 / Tatoeba）· 柯林斯释义引自有道词典 · 词根拆解 cigen（MIT）· 书写笔顺 KanjiVG（CC BY-SA 3.0）+ hanzi-writer（MIT）。' +
       'N2 中文释义与例句译文为机器翻译，仅供学习参考。记忆算法：SM-2 间隔重复。</p>';
     body().dataset.view = 'home';
     body().innerHTML = html;
 
 
-    body().querySelectorAll('.lang-book').forEach(function (el) {
+    body().querySelectorAll('.lang-book[data-book]').forEach(function (el) {
       var book = bookById(el.dataset.book);
       el.querySelector('[data-start]').addEventListener('click', function () { startBook(book); });
       el.querySelector('[data-listen-open]').addEventListener('click', function () { openListen(book); });
       refreshBookRow(book, el);
     });
+    var kanaOpen = body().querySelector('[data-kana-open]');
+    if (kanaOpen) kanaOpen.addEventListener('click', renderKana);
   }
 
   function heatStrip(days) {
@@ -894,6 +1195,7 @@ window.LangStudy = (function () {
 
   function showDetail(mode, entry) {
     pauseCardVideos();
+    destroyWriter();
     clearRecallTimer();
     session.phase = 'detail';
     session.detail = { mode: mode, entry: entry };
@@ -1043,6 +1345,11 @@ window.LangStudy = (function () {
       // 离开的卡片停掉视频，声音不跟着翻页残留。
       pane.querySelectorAll('video').forEach(function (v) { try { v.pause(); } catch (err) { /* ignore */ } });
     });
+    // 切到「书写」pane 按需初始化；离开即停掉描红，防动画残留。
+    var activePane = body().querySelectorAll('[data-pane]')[idx];
+    var writerBox = activePane && activePane.querySelector('[data-writer]');
+    if (writerBox) initDetailWriter(writerBox);
+    else destroyWriter();
   }
 
   function detailContinue() {
@@ -1050,6 +1357,7 @@ window.LangStudy = (function () {
     var d = session.detail;
     session.detail = null;
     swipe = null; // 换卡清掉旧拖动状态，防残留 swipe 作用到新卡。
+    destroyWriter();
     if (session.kind === 'review') {
       // 模糊 / 答错的复习词隔 2 个词重现，直到答对。
       requeue(d.entry, 2);
@@ -1438,6 +1746,10 @@ window.LangStudy = (function () {
       k += '<p class="lang-zh-meaning">' + esc(item.zh || (item.en || []).join('；')) + '</p>';
       if (item.words && item.words.length) k += '<p class="lang-alt">例词：' + esc(item.words.join('、')) + '</p>';
       secs.push({ label: '释义', html: k });
+      // 书写 tab：数据未加载时先出 tab（激活时懒加载）；已加载且缺字则不出，不用中文数据顶替。
+      if (!root.LangStrokeKanji || root.LangStrokeKanji[item.ch]) {
+        secs.push({ label: '书写', html: writerPaneHtml(item.ch) });
+      }
     } else {
       var g = '<p class="lang-zh-meaning">' + esc(item.zh || item.en) + '</p>';
       if (item.formation) g += '<p class="lang-formation"><b>接续</b>' + esc(item.formation) + '</p>';
@@ -1755,6 +2067,24 @@ window.LangStudy = (function () {
         (data.daily[book.id] != null ? data.daily[book.id] : root.LangRecord.DEFAULT_DAILY[book.id]) + '"></label>';
     });
     html += '<p class="settings-hint">每天安排的新词数量上限（0 表示只复习不学新词）；配额随日历 MD 文件保存并同步。</p>' +
+      '</section>' +
+      '<section class="settings-section">' +
+      '<h3>书写练习</h3>' +
+      '<div class="lang-prefs">' +
+      '  <span class="lang-pref-group" role="group" aria-label="描红判定宽松度">' +
+      [['loose', '宽松'], ['normal', '标准'], ['strict', '严格']].map(function (pair) {
+        return '<button type="button" class="lang-pill' + (prefs.writeLeniency === pair[0] ? ' is-on' : '') + '" data-wlen="' + pair[0] + '" aria-pressed="' + (prefs.writeLeniency === pair[0]) + '">' + pair[1] + '</button>';
+      }).join('') +
+      '  </span>' +
+      '  <label class="lang-pref-check"><input type="checkbox" data-woutline' + (prefs.writeOutline ? ' checked' : '') + '> 显示浅色轮廓</label>' +
+      '  <span class="lang-pref-group" role="group" aria-label="五十音默认假名">' +
+      [['hira', '平假名'], ['kata', '片假名']].map(function (pair) {
+        return '<button type="button" class="lang-pill' + (prefs.kanaType === pair[0] ? ' is-on' : '') + '" data-ktype="' + pair[0] + '" aria-pressed="' + (prefs.kanaType === pair[0]) + '">' + pair[1] + '</button>';
+      }).join('') +
+      '  </span>' +
+      '  <button type="button" class="btn" data-kreset>重置假名练习进度</button>' +
+      '</div>' +
+      '<p class="settings-hint">判定宽松度与轮廓开关在下一次描红生效；五十音默认类型决定练习页打开时的假名。偏好与假名进度存本机，书写练习不影响单词记忆进度。笔顺数据：KanjiVG（CC BY-SA 3.0）· 引擎 hanzi-writer（MIT）。</p>' +
       '</section>';
     container.innerHTML = html;
 
@@ -1795,6 +2125,37 @@ window.LangStudy = (function () {
         getData().daily[input.dataset.daily] = value;
         if (onChange) onChange();
       });
+    });
+    container.querySelectorAll('[data-wlen]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        prefs.writeLeniency = btn.dataset.wlen;
+        savePrefs();
+        container.querySelectorAll('[data-wlen]').forEach(function (b) {
+          var on = b.dataset.wlen === prefs.writeLeniency;
+          b.classList.toggle('is-on', on);
+          b.setAttribute('aria-pressed', String(on));
+        });
+      });
+    });
+    container.querySelector('[data-woutline]').addEventListener('change', function (ev) {
+      prefs.writeOutline = ev.target.checked;
+      savePrefs();
+    });
+    container.querySelectorAll('[data-ktype]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        prefs.kanaType = btn.dataset.ktype;
+        savePrefs();
+        container.querySelectorAll('[data-ktype]').forEach(function (b) {
+          var on = b.dataset.ktype === prefs.kanaType;
+          b.classList.toggle('is-on', on);
+          b.setAttribute('aria-pressed', String(on));
+        });
+      });
+    });
+    container.querySelector('[data-kreset]').addEventListener('click', function () {
+      prefs.kanaDone = {};
+      savePrefs();
+      notice('假名练习进度已重置', false);
     });
     return null;
   }

@@ -6890,6 +6890,19 @@
           const lis = el.querySelectorAll(':scope > li');
           el = lis[lis.length - 1] || el;
         }
+        // 表格容器：光标落在表头第一格并选中内容（与纯文本端插入表格一致），
+        // 放在 table 末尾会落在单元格之外，表格按钮 / Tab 跳格判定不到。
+        if (el.tagName === 'TABLE') {
+          const cell = el.querySelector('th,td');
+          if (cell) {
+            const selT = window.getSelection();
+            const rT = document.createRange();
+            rT.selectNodeContents(cell);
+            selT.removeAllRanges();
+            selT.addRange(rT);
+            return;
+          }
+        }
         const sel = window.getSelection();
         const r = document.createRange();
         const ownSub = el.querySelector ? el.querySelector(':scope > ul, :scope > ol') : null;
@@ -7015,6 +7028,85 @@
           return;
         }
         document.execCommand('insertText', false, text);
+      }
+      // 快捷选项框：表格行列增删（MarkText tableBarTools 同款）。光标所在
+      // table 块反推成 md，走 MdQuick 共用表格模型（与纯文本框同一套解析 /
+      // 操作 / 序列化），重新渲染替换后走正常取值写回链路。
+      function caretCell() {
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount || !host.contains(sel.anchorNode)) return null;
+        let el = sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement;
+        const cell = el && el.closest ? el.closest('td,th') : null;
+        return cell && host.contains(cell) ? cell : null;
+      }
+      function tableLute() {
+        return quickLute || (window.Lute && window.Lute.New ? (quickLute = window.Lute.New()) : null);
+      }
+      // 用新表格模型替换 IR 里的 table 块，光标落 (row, col) 格（row -1 = 表头）。
+      function replaceTableModel(block, t, row, col) {
+        const lute = tableLute();
+        const mq = window.MdQuick;
+        if (!lute || !mq || !mq.serializeTable) return false;
+        const tmp = document.createElement('div');
+        tmp.innerHTML = lute.Md2VditorIRDOM(mq.serializeTable(t));
+        const fresh = tmp.firstElementChild;
+        if (!fresh || !block.parentElement) return false;
+        block.parentElement.replaceChild(fresh, block);
+        const trs = fresh.querySelectorAll('tr');
+        // DOM tr 不含分隔行：表头 trs[0]，数据行 r → trs[r+1]。
+        const tr = trs[row < 0 ? 0 : row + 1];
+        caretToEnd((tr && tr.children[col]) || fresh);
+        commitAfterDomEdit();
+        return true;
+      }
+      function tableOpAtCaret(op) {
+        const cell = caretCell();
+        const lute = tableLute();
+        const mq = window.MdQuick;
+        if (!cell || !lute || !mq || !mq.parseTable) return false;
+        const block = topBlock(cell.closest('table'), irPre());
+        if (!block) return false;
+        const md = lute.VditorIRDOM2Md(block.outerHTML).replace(/\n+$/, '');
+        const t = mq.parseTable(md.split('\n'));
+        if (!t) return false;
+        // HTMLTableElement.rowIndex：表头 0 → 模型 -1；数据行 n → n-1。
+        const row = cell.parentElement.rowIndex === 0 ? -1 : cell.parentElement.rowIndex - 1;
+        const res = mq.tableOp(t, op, row, cell.cellIndex);
+        if (!res) { setNotice('表头行与最后一列不能删除', false); return false; }
+        return replaceTableModel(block, res.table, res.row, res.col);
+      }
+      // 表格内 Tab / Shift+Tab：跳下一格 / 上一格（选中格内容，键入即替换），
+      // 末格 Tab 追加空行并落新行首格（MarkText 行为）。
+      function tableTabAtCaret(back) {
+        const cell = caretCell();
+        const lute = tableLute();
+        const mq = window.MdQuick;
+        if (!cell || !lute || !mq || !mq.parseTable) return;
+        const tableEl = cell.closest('table');
+        const block = topBlock(tableEl, irPre());
+        if (!block) return;
+        const trs = Array.prototype.slice.call(tableEl.querySelectorAll('tr'));
+        const cols = trs[0].children.length;
+        const total = trs.length * cols;
+        const cur = cell.parentElement.rowIndex * cols + cell.cellIndex;
+        let next = back ? cur - 1 : cur + 1;
+        if (!back && next >= total) {
+          const md = lute.VditorIRDOM2Md(block.outerHTML).replace(/\n+$/, '');
+          const t = mq.parseTable(md.split('\n'));
+          if (!t || !t.rows.length) return;
+          const res = mq.tableOp(t, 'insertRowBelow', t.rows.length - 1, 0);
+          if (res) replaceTableModel(block, res.table, res.table.rows.length - 1, 0);
+          return;
+        }
+        if (next < 0) next = total - 1;
+        const tr = trs[Math.floor(next / cols)];
+        const target = tr && tr.children[next % cols];
+        if (!target) return;
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
       }
       async function imageMarkdown(token, containerWidth) {
         const width = await imageNaturalWidth(token.blob);
@@ -7353,6 +7445,13 @@
       });
       host.addEventListener('keydown', function (event) {
         if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey) return;
+        // 表格跳格优先于列表缩进（MarkText 行为）。
+        if (caretCell()) {
+          event.preventDefault();
+          event.stopPropagation();
+          tableTabAtCaret(event.shiftKey);
+          return;
+        }
         const li = listIndentAt();
         if (!li) return;
         event.preventDefault();
@@ -7470,6 +7569,8 @@
           block: blockAtCaret,
           text: textAtCaret,
           image: function (files) { return handleImagePaste(files, '', ''); },
+          tableOp: tableOpAtCaret,
+          inTable: function () { return !!caretCell(); },
           notice: setNotice
         });
       }
@@ -11239,9 +11340,11 @@
       call: function (method, args) {
         return bridgeCallChecked(function () { return LifeBridgeClient.call(method, args); });
       },
-      hash: sha256Hex,
+      hash: function (bytes) { return window.MusicHash ? MusicHash.hex(bytes) : sha256Hex(bytes); },
       fsDir: ensureAssetsDirHandle
     });
+    // 哈希 Worker 的主线程回退让出函数与 MD 分片同一套（scheduler.yield / MessageChannel）。
+    if (window.MusicHash) MusicHash.configure({ yieldMain: yieldToMain });
   }
 
   // 书架存储按环境接线：与本地音乐同一套四通道（桥 → FSA → 本机服务 → OPFS）。

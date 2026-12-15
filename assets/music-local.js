@@ -69,7 +69,9 @@
       const reader = new FileReader();
       reader.onload = function () { resolve(String(reader.result)); };
       reader.onerror = function () { reject(reader.error || new Error('编码失败')); };
-      reader.readAsDataURL(new Blob([bytes], { type: mime || 'application/octet-stream' }));
+      // File/Blob 直接编码（浏览器内部流式读盘），不再包一层 Blob 拷字节。
+      if (typeof Blob === 'function' && bytes instanceof Blob) reader.readAsDataURL(bytes);
+      else reader.readAsDataURL(new Blob([bytes], { type: mime || 'application/octet-stream' }));
     });
   }
 
@@ -277,16 +279,56 @@
   }
 
   /* 播放地址：本机服务在且文件在 → 流式 URL（Range，秒开不占内存）；
-   * 其余通道读字节转 blob URL（缓存，切歌不重复读盘）。 */
-  const urlCache = new Map(); // name -> {url, blob:boolean}
+   * 其余通道读字节转 blob URL。blob 缓存按 LRU 限额（借鉴 Velopack 包缓存
+   * 「保留有限份、超限清最旧」）：整曲字节驻留内存，不设上限连播一张专辑
+   * 就是几百 MB；当前播放中的条目永不驱逐。 */
+  const urlCache = new Map(); // name -> {url, blob, kind:'audio'|'cover', bytes}
+  const AUDIO_BLOB_MAX_COUNT = 3;
+  const AUDIO_BLOB_MAX_BYTES = 96 * 1024 * 1024;
+  const COVER_BLOB_MAX_COUNT = 32;
   function dropUrl(name) {
     const hit = urlCache.get(name);
     if (hit && hit.blob) URL.revokeObjectURL(hit.url);
     urlCache.delete(name);
   }
+  function touchUrl(name) {
+    const hit = urlCache.get(name);
+    if (hit) { urlCache.delete(name); urlCache.set(name, hit); }
+    return hit;
+  }
+  function trimBlobCache() {
+    let audioCount = 0;
+    let audioBytes = 0;
+    let coverCount = 0;
+    urlCache.forEach(function (hit) {
+      if (!hit.blob) return;
+      if (hit.kind === 'cover') coverCount += 1;
+      else { audioCount += 1; audioBytes += hit.bytes || 0; }
+    });
+    const current = currentItem();
+    const keepName = current ? current.hash + '.' + current.ext : '';
+    // Map 迭代序 = 插入序 = LRU（命中即重插）：最旧的先驱逐。
+    for (const entry of Array.from(urlCache.entries())) {
+      const name = entry[0];
+      const hit = entry[1];
+      if (!hit.blob) continue;
+      if (hit.kind === 'cover') {
+        if (coverCount <= COVER_BLOB_MAX_COUNT) continue;
+        if (current && name === current.cover) continue;
+        coverCount -= 1;
+        dropUrl(name);
+        continue;
+      }
+      if (audioCount <= AUDIO_BLOB_MAX_COUNT && audioBytes <= AUDIO_BLOB_MAX_BYTES) continue;
+      if (name === keepName || hit.url === el.src) continue;
+      audioCount -= 1;
+      audioBytes -= hit.bytes || 0;
+      dropUrl(name);
+    }
+  }
   async function audioSrc(item) {
     const name = item.hash + '.' + item.ext;
-    const cached = urlCache.get(name);
+    const cached = touchUrl(name);
     if (cached) return cached.url;
     if (await probeServe()) {
       try {
@@ -295,7 +337,7 @@
         const head = await fetch(fileUrl(name), { method: 'HEAD', cache: 'no-store' });
         if (head.ok) {
           const url = fileUrl(name);
-          urlCache.set(name, { url: url, blob: false });
+          urlCache.set(name, { url: url, blob: false, kind: 'audio', bytes: 0 });
           present.add(name);
           return url;
         }
@@ -304,21 +346,23 @@
     const bytes = await readFile(name);
     if (!bytes) return null;
     const url = URL.createObjectURL(new Blob([bytes], { type: AUDIO_MIME[item.ext] || 'audio/mpeg' }));
-    urlCache.set(name, { url: url, blob: true });
+    urlCache.set(name, { url: url, blob: true, kind: 'audio', bytes: bytes.length });
+    trimBlobCache();
     return url;
   }
 
   /* 封面地址：内嵌封面（本机文件）优先；没有或读不到时用 Apple 曲库匹配的在线封面兜底。 */
   async function coverSrc(item) {
     if (item.cover) {
-      const cached = urlCache.get(item.cover);
+      const cached = touchUrl(item.cover);
       if (cached) return cached.url;
       const bytes = await readFile(item.cover);
       if (bytes) {
         const ext = item.cover.split('.').pop();
         const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
         const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
-        urlCache.set(item.cover, { url: url, blob: true });
+        urlCache.set(item.cover, { url: url, blob: true, kind: 'cover', bytes: bytes.length });
+        trimBlobCache();
         return url;
       }
     }
@@ -411,9 +455,17 @@
     return match ? match[1].toLowerCase() : '';
   }
 
-  function probeDuration(bytes, mime) {
+  function probeDuration(source, mime) {
     return new Promise(function (resolve) {
-      const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      // 直接收 File/Blob：探测时长不再复制一份整曲字节；
+      // 类型不符用 slice 换 MIME（Blob slice 共享底层数据，不拷字节）。
+      let blob;
+      if (typeof Blob === 'function' && source instanceof Blob) {
+        blob = source.type === mime ? source : source.slice(0, source.size, mime);
+      } else {
+        blob = new Blob([source], { type: mime });
+      }
+      const url = URL.createObjectURL(blob);
       const audio = new Audio();
       let settled = false;
       const finish = function (value) {
@@ -433,6 +485,22 @@
     });
   }
 
+  /* 流式哈希一个 File：按块读出喂给 Worker/原生实现，块转移后主线程即释放，
+   * 峰值内存 ≈ 一块而不是整曲；重复文件在读盘写盘之前就能跳过。
+   * MusicHash 不在场时回退 cfg.hash（全量字节，与旧版行为一致）。 */
+  async function hashFile(file) {
+    if (!window.MusicHash || !window.MusicHash.createStream) {
+      return cfg.hash(new Uint8Array(await file.arrayBuffer()));
+    }
+    const CHUNK = 8 * 1024 * 1024;
+    const stream = window.MusicHash.createStream();
+    for (let off = 0; off < file.size; off += CHUNK) {
+      const part = new Uint8Array(await file.slice(off, Math.min(off + CHUNK, file.size)).arrayBuffer());
+      await stream.update(part);
+    }
+    return stream.digest();
+  }
+
   /* files: File[]；knownHashes: Set（库里已有的哈希，去重）。
    * onProgress(done, total, label)。返回 {added, dup, failed}。 */
   async function importFiles(files, knownHashes, onProgress) {
@@ -450,13 +518,15 @@
         continue;
       }
       try {
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        const hash = (await cfg.hash(bytes)).slice(0, 16);
+        // 字节只在需要时读一份：先流式哈希（原生 subtle / Worker，主线程零阻塞），
+        // 重复文件在读盘写盘之前就跳过；入库直接把 File 交给存储通道（FSA/OPFS/
+        // serve 都原生收 Blob，不再复制整曲字节），只有桥通道才需要字节转 dataUrl。
+        const hash = (await hashFile(file)).slice(0, 16);
         if (knownHashes.has(hash)) { dup += 1; continue; }
         const tags = window.MusicTags ? await MusicTags.parse(file) : {};
         const fallback = window.MusicTags ? MusicTags.fromFileName(file.name) : { title: label, artist: '' };
         const mime = AUDIO_MIME[ext];
-        await saveFile(hash + '.' + ext, bytes, mime);
+        await saveFile(hash + '.' + ext, file, mime);
         let cover = '';
         if (tags.cover && tags.cover.size && tags.cover.size <= 4 * 1024 * 1024) {
           const coverExt = tags.cover.type === 'image/png' ? 'png' : 'jpg';
@@ -466,7 +536,7 @@
             cover = hash + '.' + coverExt;
           } catch (err) { /* 封面失败不拦歌曲 */ }
         }
-        const duration = await probeDuration(bytes, mime);
+        const duration = await probeDuration(file, mime);
         knownHashes.add(hash);
         const entry = {
           hash: hash, ext: ext,
@@ -475,7 +545,7 @@
           album: tags.album || '',
           year: tags.year || '',
           duration: duration,
-          size: bytes.length,
+          size: file.size,
           cover: cover,
           added: '',
           itunes: '', coverUrl: '', genres: [], regions: []
@@ -813,14 +883,29 @@
     return ctx;
   }
 
+  // 倒放要把整曲解码成 PCM（float32）：5 分钟立体声 ≈ 100MB。
+  // 借鉴 Velopack「超限即回退」的防线：估算/实测超上限直接拒绝倒放，
+  // 调用方回落正向播放，绝不把低内存手机推进 OOM。
+  const REVERSE_PCM_MAX_BYTES = 160 * 1024 * 1024;
   async function reversedBufferFor(item) {
     if (reversedBuffer && reversedFor === item.hash) return reversedBuffer;
     if (decodeTask && decodeTask.hash === item.hash) return decodeTask.promise;
     const promise = (async function () {
+      const audioCtx = ensureCtx();
+      const seconds = item.duration || player.duration || 0;
+      if (seconds && seconds * audioCtx.sampleRate * 2 * 4 > REVERSE_PCM_MAX_BYTES) {
+        throw new Error('歌曲过长，倒放解码会超出内存上限');
+      }
       const bytes = await readFile(item.hash + '.' + item.ext);
       if (!bytes) throw new Error('本机没有这首歌的音频文件');
-      const audioCtx = ensureCtx();
-      const buffer = await audioCtx.decodeAudioData(bytes.buffer.slice(0));
+      // decodeAudioData 会接管（detach）传入的 ArrayBuffer：整缓冲直接交出，不再复制。
+      const input = (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
+        ? bytes.buffer
+        : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      const buffer = await audioCtx.decodeAudioData(input);
+      if (buffer.length * buffer.numberOfChannels * 4 > REVERSE_PCM_MAX_BYTES) {
+        throw new Error('歌曲过长，倒放解码会超出内存上限');
+      }
       for (let channel = 0; channel < buffer.numberOfChannels; channel += 1) {
         buffer.getChannelData(channel).reverse();
       }
@@ -859,6 +944,37 @@
       emit();
     });
     startTicker();
+  }
+
+  /* 预取下一首（借鉴 Velopack 后台下载：听当前曲时把下一首先备好）：
+   * 起播 1.5 秒后在后台准备下一首的播放地址，切歌秒开。流式环境只是一次
+   * HEAD；字节通道读盘转 blob，受 LRU 限额约束。随机一轮将尽 / 不循环队尾
+   * 不预取（下一首尚未确定）。 */
+  let prefetchTimer = 0;
+  function peekNextItem() {
+    const count = player.queue.length;
+    if (count < 2 || player.reverse) return null;
+    let index;
+    if (player.shuffle) {
+      if (shuffleOrder.length !== count || shufflePos + 1 >= count) return null;
+      index = shuffleOrder[shufflePos + 1];
+    } else {
+      index = player.index + 1;
+      if (index >= count) {
+        if (player.repeat === 'off') return null;
+        index = 0;
+      }
+    }
+    return player.queue[index] || null;
+  }
+  function schedulePrefetch() {
+    clearTimeout(prefetchTimer);
+    prefetchTimer = setTimeout(function () {
+      prefetchTimer = 0;
+      if (!player.playing) return;
+      const item = peekNextItem();
+      if (item) audioSrc(item).catch(function () { /* 预取失败不影响播放 */ });
+    }, 1500);
   }
 
   let autoSkipCount = 0;
@@ -938,14 +1054,17 @@
         startReverseAt(pos || player.duration, revBuf);
       } catch (err) {
         player.reverse = false;
-        player.error = '倒放解码失败，已按正向播放';
+        player.error = '倒放不可用（' + (err && err.message ? err.message : '解码失败') + '），已按正向播放';
         startForwardAt(pos);
       }
     } else {
       teardownReverse();
+      // 切到别的歌正向播放：旧歌的整曲 PCM 即刻释放（倒放缓冲只留当前曲）。
+      if (reversedFor && reversedFor !== item.hash) { reversedBuffer = null; reversedFor = ''; }
       startForwardAt(pos);
     }
     emit();
+    schedulePrefetch();
   }
 
   function onEnded() {
@@ -1167,10 +1286,13 @@
 
   function stop() {
     playToken += 1;
+    if (prefetchTimer) { clearTimeout(prefetchTimer); prefetchTimer = 0; }
     el.pause();
     el.removeAttribute('src');
     teardownReverse();
     stopTicker();
+    reversedBuffer = null;
+    reversedFor = '';
     player.queue = [];
     player.index = -1;
     player.playing = false;
