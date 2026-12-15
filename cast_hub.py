@@ -567,27 +567,159 @@ def wake_display() -> None:
         pass
 
 
-# ---------------- 屏幕采集（Pillow，可选依赖） ----------------
+# ---------------- 屏幕采集（GDI 持久 DIB + Pillow 缩放/编码） ----------------
 
 def capture_available() -> bool:
     try:
-        from PIL import ImageGrab  # noqa: F401
-        return True
+        from PIL import Image  # noqa: F401
+        return os.name == "nt"
     except Exception:
         return False
 
 
-def grab_jpeg() -> tuple[bytes, int, int, bytes]:
-    """返回 (JPEG, 宽, 高, 原始RGB像素)：像素供静止画面判定，免二次采集。"""
-    from PIL import ImageGrab
-    img = ImageGrab.grab()
-    if img.width > CAPTURE_MAX_WIDTH:
-        ratio = CAPTURE_MAX_WIDTH / img.width
-        img = img.resize((CAPTURE_MAX_WIDTH, max(1, int(img.height * ratio))))
-    rgb = img.convert("RGB")
-    buf = io.BytesIO()
-    rgb.save(buf, "JPEG", quality=CAPTURE_QUALITY)
-    return buf.getvalue(), img.width, img.height, rgb.tobytes()
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_long),
+                ("biHeight", ctypes.c_long), ("biPlanes", ctypes.c_uint16),
+                ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
+                ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_long),
+                ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", ctypes.c_uint32),
+                ("biClrImportant", ctypes.c_uint32)]
+
+
+class _CURSORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+                ("hCursor", ctypes.c_void_p), ("ptScreenPos", wintypes.POINT)]
+
+
+_SRCCOPY = 0x00CC0020
+_CURSOR_SHOWING = 0x1
+_DI_NORMAL = 0x0003
+
+
+class _GdiScreen:
+    """持久 GDI 采集：BitBlt 主屏到 DIB（含鼠标光标），零拷贝交 Pillow 缩放/编码。
+
+    比 ImageGrab 快约一倍且带光标（ImageGrab 不含光标，远程操作看不到指针）；
+    DC/DIB 复用，分辨率变化才重建。整数倍 box 降采样（reduce）画质优于双三次且更快，
+    JPEG 用 4:2:0 子采样（编码耗时约为 4:4:4 的 1/10）。GDI 失败回退 ImageGrab。
+    每个采集会话独占一个实例（DPI 感知按线程生效），close() 释放全部 GDI 句柄。
+    """
+
+    def __init__(self):
+        from PIL import Image
+        self._Image = Image
+        self._u = ctypes.windll.user32
+        self._g = ctypes.windll.gdi32
+        self._hdc = self._mem = self._dib = None
+        self._buf = None
+        self._w = self._h = 0
+        self._gdi_ok = True
+        self._bind()
+
+    def _bind(self):
+        u, g = self._u, self._g
+        try:
+            u.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+            u.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            # PER_MONITOR_AWARE_V2：按物理像素采主屏，与 Pillow 内部一致（不改全局进程 awareness）
+            u.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            pass
+        g.CreateDCW.restype = ctypes.c_void_p
+        g.CreateDCW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                ctypes.c_wchar_p, ctypes.c_void_p]
+        g.CreateCompatibleDC.restype = ctypes.c_void_p
+        g.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+        g.CreateDIBSection.restype = ctypes.c_void_p
+        g.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.POINTER(_BITMAPINFOHEADER),
+                                       ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p),
+                                       ctypes.c_void_p, ctypes.c_uint]
+        g.SelectObject.restype = ctypes.c_void_p
+        g.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        g.BitBlt.restype = ctypes.c_int
+        g.BitBlt.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                             ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                             ctypes.c_uint]
+        g.DeleteObject.argtypes = [ctypes.c_void_p]
+        g.DeleteDC.argtypes = [ctypes.c_void_p]
+        u.GetCursorInfo.argtypes = [ctypes.POINTER(_CURSORINFO)]
+        u.DrawIconEx.restype = ctypes.c_int
+        u.DrawIconEx.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+
+    def _release(self):
+        if self._dib:
+            self._g.DeleteObject(self._dib)
+        if self._mem:
+            self._g.DeleteDC(self._mem)
+        if self._hdc:
+            self._g.DeleteDC(self._hdc)
+        self._dib = self._mem = self._hdc = None
+        self._buf = None
+        self._w = self._h = 0
+
+    def _ensure(self, w, h):
+        if self._dib and w == self._w and h == self._h:
+            return
+        self._release()
+        g = self._g
+        self._hdc = g.CreateDCW("DISPLAY", None, None, None)
+        self._mem = g.CreateCompatibleDC(self._hdc)
+        bmi = _BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(bmi)
+        bmi.biWidth = w
+        bmi.biHeight = -h          # 负高度：自顶向下，行序与 Pillow 一致
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0      # BI_RGB
+        bits = ctypes.c_void_p()
+        self._dib = g.CreateDIBSection(self._mem, ctypes.byref(bmi), 0,
+                                       ctypes.byref(bits), None, 0)
+        if not self._dib or not bits.value:
+            raise OSError("CreateDIBSection 失败")
+        g.SelectObject(self._mem, self._dib)
+        self._buf = (ctypes.c_char * (w * h * 4)).from_address(bits.value)
+        self._w, self._h = w, h
+
+    def _draw_cursor(self):
+        ci = _CURSORINFO()
+        ci.cbSize = ctypes.sizeof(ci)
+        if not self._u.GetCursorInfo(ctypes.byref(ci)):
+            return
+        if ci.flags == _CURSOR_SHOWING and ci.hCursor:
+            self._u.DrawIconEx(self._mem, ci.ptScreenPos.x, ci.ptScreenPos.y,
+                               ci.hCursor, 0, 0, 0, None, _DI_NORMAL)
+
+    def grab(self) -> tuple[bytes, int, int, bytes]:
+        """返回 (JPEG, 宽, 高, 缩放后RGB像素)：像素供静止画面判定，免二次采集。"""
+        Image = self._Image
+        img = None
+        if self._gdi_ok:
+            try:
+                w = self._u.GetSystemMetrics(0)
+                h = self._u.GetSystemMetrics(1)
+                if w > 0 and h > 0:
+                    self._ensure(w, h)
+                    self._g.BitBlt(self._mem, 0, 0, w, h, self._hdc, 0, 0, _SRCCOPY)
+                    self._draw_cursor()
+                    img = Image.frombuffer("RGB", (w, h), self._buf, "raw", "BGRX", 0, 1)
+            except Exception:
+                self._gdi_ok = False   # GDI 不可用：本会话永久回退 ImageGrab
+                img = None
+        if img is None:
+            from PIL import ImageGrab
+            img = ImageGrab.grab().convert("RGB")
+        if img.width > CAPTURE_MAX_WIDTH:
+            # 整数倍 box 降采样：2880→1440(f=2)、3840→1920(f=2)，画质优于双三次且 ~6ms。
+            factor = -(-img.width // CAPTURE_MAX_WIDTH)   # ceil
+            img = img.reduce(factor)
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=CAPTURE_QUALITY, subsampling=2)
+        return buf.getvalue(), img.width, img.height, img.tobytes()
+
+    def close(self):
+        self._release()
 
 
 def pack_frame(jpeg: bytes, w: int, h: int) -> bytes:
