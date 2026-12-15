@@ -145,6 +145,12 @@ window.BookSource = (function () {
     return out.slice(0, 4);
   }
 
+  // 接口默认给 s_ 缩略图（约 70×100），拉到卡片大小必糊；
+  // 同路径 t6/t7/t9 是官方大图（250/285/428 宽），统一升到 t9。
+  function wrCover(url) {
+    return typeof url === 'string' ? url.replace(/\/s_([^/]+)$/, '/t9_$1') : '';
+  }
+
   function normalizeWr(entry) {
     const info = entry && entry.bookInfo;
     if (!info || !info.bookId || !info.title) return null;
@@ -157,7 +163,7 @@ window.BookSource = (function () {
       rating: Number.isFinite(rating) && rating > 0 ? Math.round(rating) / 100 : 0,
       votes: Number(info.newRatingCount) || 0,
       ratingTitle: info.newRatingDetail && info.newRatingDetail.title ? String(info.newRatingDetail.title) : '',
-      cover: typeof info.cover === 'string' ? info.cover : '',
+      cover: wrCover(info.cover),
       genres: wrGenres(info.categories),
       overview: typeof info.intro === 'string' ? info.intro.trim() : '',
       readingCount: Number(entry.readingCount) || 0,
@@ -309,7 +315,7 @@ window.BookSource = (function () {
       rating: Number.isFinite(rating) && rating > 0 ? Math.round(rating * 10) / 10 : 0,
       votes: Number(doc.ratings_count) || 0,
       ratingTitle: '',
-      cover: doc.cover_i ? OL_COVER + doc.cover_i + '-M.jpg' : '',
+      cover: doc.cover_i ? OL_COVER + doc.cover_i + '-L.jpg' : '',
       genres: (Array.isArray(doc.subject) ? doc.subject : []).slice(0, 4),
       overview: '',
       readingCount: 0,
@@ -539,6 +545,12 @@ window.BookSource = (function () {
     detail: detail,
     known: function (id) { return known[id] || null; },
     remember: function (item) { if (item && item.id) known[item.id] = item; },
-    pageUrl: pageUrl
+    pageUrl: pageUrl,
+    // 渲染端统一入口：旧记录里存的 s_ 缩略图 / OL -M 小图升级为大图。
+    poster: function (value) {
+      if (typeof value !== 'string' || !/^https?:\/\//.test(value)) return '';
+      if (value.indexOf('cdn.weread.qq.com') >= 0) return wrCover(value);
+      return value.replace(/(covers\.openlibrary\.org\/b\/id\/\d+)-M\.jpg$/, '$1-L.jpg');
+    }
   };
 })();

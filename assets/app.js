@@ -10259,7 +10259,7 @@
       '<p class="movie-count" id="movie-count" role="status" aria-live="polite"></p>' +
       '<div class="movie-find" id="movie-find">' +
       '<div class="movie-grid" id="movie-grid"></div>' +
-      '<div class="movie-foot"><button type="button" class="movie-more" id="movie-more" hidden>加载更多</button></div>' +
+      '<div class="movie-foot"><button type="button" class="movie-more" id="movie-more" hidden>加载中…</button></div>' +
       '</div>' +
       '<div class="movie-library" id="movie-library" hidden></div>' +
       '</div>' +
@@ -10628,7 +10628,7 @@
       }
       moreButton.hidden = !feed.hasMore || !!feed.error || !!feed.unavailable;
       moreButton.disabled = feed.loading;
-      moreButton.textContent = feed.loading ? '加载中…' : '加载更多';
+      moreButton.textContent = '加载中…';
     }
 
     function skeleton() {
@@ -10721,12 +10721,21 @@
           });
         }
         renderStatus();
+        if (result.items.length) autoLoad();
       }).catch(function (error) {
         if (token !== feed.token) return;
         feed.loading = false;
         feed.error = '加载失败：' + (error && error.message ? error.message : '网络异常');
         renderStatus();
       });
+    }
+
+    // 自动加载：内容没撑满视口就继续取下一页，无需用户点「加载更多」；
+    // 滚动接近底部时由下方的 IntersectionObserver 触发。
+    function autoLoad() {
+      if (moreButton.hidden || feed.loading || !feed.hasMore || feed.error || feed.unavailable) return;
+      const box = moreButton.getBoundingClientRect();
+      if (box.height && box.top < scrollEl.getBoundingClientRect().bottom + 320) loadMore();
     }
 
     // TMDB discover 每页 20 条、最多到第 500 页，换一批就在这个范围里随机跳页，
@@ -10828,6 +10837,7 @@
           feed.note = '当前筛选条件里能推荐的电影都看过了，换个筛选条件试试。';
         }
         renderStatus();
+        if (batch.length) autoLoad();
       }).catch(function (error) {
         if (token !== feed.token) return;
         feed.loading = false;
@@ -10999,13 +11009,7 @@
         if (added) enrichLibraryItem(id);
         if (added) completeMissingImdb(2);
         if (added) bridgeLibraryIds(2);
-        if (added && !libraryKind && !filters.query.trim()) {
-          // 刚标记「想看」/「看过」的电影不再留在推荐流里。
-          const card = mark.closest('.movie-card');
-          if (card) card.remove();
-          feed.items = feed.items.filter(function (item) { return item.id !== id; });
-          renderStatus();
-        }
+        // 标记过的电影留在推荐流里（按钮已变 ✓），下次推荐由 isSaved / filmSeen 排除。
         return;
       }
 
@@ -12160,7 +12164,7 @@
       '<p class="movie-count" id="music-count" role="status" aria-live="polite"></p>' +
       '<div class="movie-find" id="music-find">' +
       '<div class="movie-grid" id="music-grid"></div>' +
-      '<div class="movie-foot"><button type="button" class="movie-more" id="music-more" hidden>加载更多</button></div>' +
+      '<div class="movie-foot"><button type="button" class="movie-more" id="music-more" hidden>加载中…</button></div>' +
       '</div>' +
       '<div class="movie-library" id="music-library" hidden></div>' +
       '</div>' +
@@ -12433,7 +12437,7 @@
       }
       moreButton.hidden = !feed.hasMore || !!feed.error;
       moreButton.disabled = feed.loading;
-      moreButton.textContent = feed.loading ? '加载中…' : '加载更多';
+      moreButton.textContent = '加载中…';
     }
 
     function skeleton() {
@@ -12536,12 +12540,20 @@
           });
         }
         renderStatus();
+        if (result.items.length) autoLoad();
       }).catch(function (error) {
         if (token !== feed.token) return;
         feed.loading = false;
         feed.error = '加载失败：' + (error && error.message ? error.message : '网络异常');
         renderStatus();
       });
+    }
+
+    // 自动加载：内容没撑满视口就继续取下一页，无需用户点「加载更多」。
+    function autoLoad() {
+      if (moreButton.hidden || feed.loading || !feed.hasMore || feed.error) return;
+      const box = moreButton.getBoundingClientRect();
+      if (box.height && box.top < scrollEl.getBoundingClientRect().bottom + 320) loadMore();
     }
 
     const usedPages = {};
@@ -12624,6 +12636,7 @@
           feed.note = '当前筛选条件里能推荐的音乐都听过了，换个筛选条件试试。';
         }
         renderStatus();
+        if (batch.length) autoLoad();
       }).catch(function (error) {
         if (token !== feed.token) return;
         feed.loading = false;
@@ -12843,19 +12856,14 @@
             year: mark.dataset.year || ''
           };
         if (!track) return;
-        const added = toggleMusic(mark.dataset.mark, track);
+        toggleMusic(mark.dataset.mark, track);
         dedupeMusic();
         markDirty();
         syncMarks();
         renderLibraryButtons();
         if (libraryKind) renderLibraryView();
         refreshMusicEntry();
-        if (added && !libraryKind && !filters.query.trim()) {
-          const card = mark.closest('.movie-card');
-          if (card) card.remove();
-          feed.items = feed.items.filter(function (item) { return item.id !== id; });
-          renderStatus();
-        }
+        // 标记过的歌留在推荐流里，下次推荐由 isSaved / trackSeen 排除。
         return;
       }
 
@@ -13758,6 +13766,7 @@
     function render(item) {
       current = item;
       BookSource.remember(item);
+      const cover = item.cover ? BookSource.poster(item.cover) : '';
       const score = item.rating ? item.rating.toFixed(1) : '';
       const votes = item.votes ? item.votes.toLocaleString('zh-CN') + ' 人评分' : '';
       const ratingLine = [score, item.ratingTitle || '', votes].filter(Boolean).join(' · ');
@@ -13786,8 +13795,8 @@
         '<header class="fiche-hero is-plain">' +
         '<div class="fiche-hero-inner">' +
         '<div class="fiche-posterbox">' +
-        (item.cover
-          ? '<img class="fiche-poster" src="' + esc(item.cover) + '" alt="" decoding="async">'
+        (cover
+          ? '<img class="fiche-poster" src="' + esc(cover) + '" alt="" decoding="async">'
           : '<div class="fiche-poster is-plain">' + esc((item.title || '').slice(0, 4)) + '</div>') +
         '</div>' +
         '<div class="fiche-info">' +
@@ -13852,17 +13861,29 @@
     return { open: open, close: close, isOpen: function () { return !detail.hidden; } };
   }
 
+  // 微信读书封面按屏选尺寸：t6 250 / t7 285 / t9 428 宽（3:4 书封）。
+  function bookCoverSrcset(src) {
+    const hit = /^(https:\/\/cdn\.weread\.qq\.com\/\S+\/)t9_([^/]+)$/.exec(src);
+    if (!hit) return '';
+    return hit[1] + 't6_' + hit[2] + ' 250w, ' + hit[1] + 't7_' + hit[2] + ' 285w, ' +
+      hit[1] + 't9_' + hit[2] + ' 428w';
+  }
+
   // 在线书目卡片（推荐流 / 想读 / 读过 / 归档共用）。
   function bookCardMarkup(item, opts) {
     const options = opts || {};
+    const cover = item.cover ? BookSource.poster(item.cover) : '';
+    const srcset = bookCoverSrcset(cover);
     const meta = [item.author, item.year,
       options.added && item.added ? item.added + ' 收藏' : ''].filter(Boolean).join(' · ');
     const open = ' data-bopen="' + esc(item.id) + '" data-title="' + esc(item.title) + '"';
     return '<article class="movie-card book-online-card">' +
-      '<button type="button" class="movie-poster' + (item.cover ? '' : ' is-plain') + '"' + open +
+      '<button type="button" class="movie-poster' + (cover ? '' : ' is-plain') + '"' + open +
       ' aria-label="查看《' + esc(item.title) + '》的详情">' +
-      (item.cover
-        ? '<img class="movie-poster-img" src="' + esc(item.cover) + '" alt="" loading="lazy" decoding="async">'
+      (cover
+        ? '<img class="movie-poster-img" src="' + esc(cover) + '"' +
+          (srcset ? ' srcset="' + esc(srcset) + '" sizes="(max-width: 480px) 44vw, (max-width: 860px) 30vw, 200px"' : '') +
+          ' alt="" loading="lazy" decoding="async">'
         : '') +
       '<span class="movie-poster-fallback">' + esc((item.title || '').slice(0, 4)) + '</span>' +
       (item.rating ? '<span class="movie-score">' + item.rating.toFixed(1) + '</span>' : '') +
@@ -13951,7 +13972,7 @@
         '</div></div>' +
         '<p class="movie-count" id="book-find-count" role="status" aria-live="polite"></p>' +
         '<div class="movie-grid" id="book-find-grid"></div>' +
-        '<div class="movie-foot"><button type="button" class="movie-more" id="book-more" hidden>加载更多</button></div>' +
+        '<div class="movie-foot"><button type="button" class="movie-more" id="book-more" hidden>加载中…</button></div>' +
         '</div>' +
         '<div class="book-library" id="book-library" hidden>' +
         '<div class="book-lib-bar"><button type="button" class="btn btn-sm" data-bhome>‹ 返回推荐</button>' +
@@ -14031,22 +14052,21 @@
     const findEl = overlay.querySelector('#book-find');
     const libraryEl = overlay.querySelector('#book-library');
     const shelfEl = overlay.querySelector('#book-shelf');
-    const detailUi = setupBookDetail(overlay, function () {
+    const detailUi = setupBookDetail(overlay, function (item) {
       renderLibButtons();
       refreshBookEntry();
       if (view === 'wish' || view === 'read') renderLibrary();
       if (view === 'shelf') render();
-      if (view === 'find' && !filters.query.trim()) {
-        // 刚标记的书不再留在推荐流里（与找电影同口径）。
-        const id = detailUi.currentId;
-        if (id) {
-          const card = findGrid.querySelector('[data-bopen="' + id + '"]');
-          if (card) {
-            const article = card.closest('.movie-card');
-            if (article) article.remove();
-          }
-          feed.items = feed.items.filter(function (item) { return item.id !== id; });
-        }
+      if (view === 'find') {
+        // 详情页标记后同步底层推荐卡的按钮；书留在推荐流里，下次推荐按收藏 / 已读记录排除。
+        Array.prototype.forEach.call(findGrid.querySelectorAll('[data-bmark][data-id="' + item.id + '"]'),
+          function (button) {
+            const on = isBookMarked(button.dataset.bmark, item);
+            button.classList.toggle('is-on', on);
+            button.setAttribute('aria-pressed', String(on));
+            button.textContent = (on ? '✓' : '＋') + ' ' +
+              (button.dataset.bmark === 'wish' ? '想读' : '读过');
+          });
       }
     }, archiveMode ? null : function (item) {
       const shelfHit = bookList().filter(function (entry) {
@@ -14069,11 +14089,6 @@
           '或用「书源」浏览 OPDS 目录、本地导入；也可点详情页的「在微信读书打开」在线阅读。';
       }
     });
-    const originalOpen = detailUi.open;
-    detailUi.open = function (id, title) {
-      detailUi.currentId = id;
-      originalOpen(id, title);
-    };
 
     function renderLibButtons() {
       if (archiveMode) return;
@@ -14224,7 +14239,7 @@
       findCount.hidden = !show;
       moreButton.hidden = !feed.hasMore || !!feed.error || feed.online !== true;
       moreButton.disabled = feed.loading;
-      moreButton.textContent = feed.loading ? '加载中…' : '加载更多';
+      moreButton.textContent = '加载中…';
     }
 
     function skeleton() {
@@ -14282,12 +14297,21 @@
           }).join(''));
         }
         renderFindStatus();
+        if (result.items.length) autoLoad();
       }).catch(function (error) {
         if (token !== feed.token) return;
         feed.loading = false;
         feed.error = '加载失败：' + (error && error.message ? error.message : '网络异常');
         renderFindStatus();
       });
+    }
+
+    // 自动加载：内容没撑满视口就继续取下一页，无需用户点「加载更多」。
+    function autoLoad() {
+      if (view !== 'find' || moreButton.hidden || feed.loading || !feed.hasMore ||
+          feed.error || feed.online !== true) return;
+      const box = moreButton.getBoundingClientRect();
+      if (box.height && box.top < scrollEl.getBoundingClientRect().bottom + 320) loadMore();
     }
 
     function resetFeed() {
@@ -15041,7 +15065,7 @@
         const item = (window.BookSource && BookSource.known(id)) ||
           findBookMark({ id: id, title: mark.dataset.title || '' }) ||
           { id: id, title: mark.dataset.title || '' };
-        const added = toggleBookMark(mark.dataset.bmark, item);
+        toggleBookMark(mark.dataset.bmark, item);
         dedupeBookLibrary();
         markDirty();
         renderLibButtons();
@@ -15057,12 +15081,7 @@
               button.textContent = (on ? '✓' : '＋') + ' ' +
                 (button.dataset.bmark === 'wish' ? '想读' : '读过');
             });
-          if (added && !filters.query.trim()) {
-            const card = mark.closest('.movie-card');
-            if (card) card.remove();
-            feed.items = feed.items.filter(function (entry) { return entry.id !== id; });
-            renderFindStatus();
-          }
+          // 标记过的书留在推荐流里，下次推荐由 isBookSaved / bookSeen 排除。
         }
         return;
       }
@@ -15103,6 +15122,12 @@
     overlay.addEventListener('error', function (event) {
       const img = event.target;
       if (!img || img.tagName !== 'IMG') return;
+      // 个别书没有 t9 大图：退回 s_ 缩略图再试一次，仍失败才露文字底图。
+      if (/\/t9_[^/]+$/.test(img.src)) {
+        img.removeAttribute('srcset');
+        img.src = img.src.replace(/\/t9_([^/]+)$/, '/s_$1');
+        return;
+      }
       img.classList.add('is-broken');
       const poster = img.closest('.movie-poster');
       if (poster) poster.classList.add('is-plain');
@@ -15660,7 +15685,7 @@
       '<p class="movie-count" id="meal-count" role="status" aria-live="polite"></p>' +
       '<div class="movie-find" id="meal-find">' +
       '<div class="movie-grid" id="meal-grid"></div>' +
-      '<div class="movie-foot"><button type="button" class="movie-more" id="meal-more" hidden>加载更多</button></div>' +
+      '<div class="movie-foot"><button type="button" class="movie-more" id="meal-more" hidden>加载中…</button></div>' +
       '</div>' +
       '<div class="movie-library" id="meal-library" hidden></div>' +
       '</div>' +
@@ -15905,7 +15930,7 @@
       }
       moreButton.hidden = !feed.hasMore || !!feed.error;
       moreButton.disabled = feed.loading;
-      moreButton.textContent = feed.loading ? '加载中…' : '加载更多';
+      moreButton.textContent = '加载中…';
     }
 
     function skeleton() {
@@ -16011,12 +16036,20 @@
           });
         }
         renderStatus();
+        if (result.items.length) autoLoad();
       }).catch(function (error) {
         if (token !== feed.token) return;
         feed.loading = false;
         feed.error = '加载失败：' + (error && error.message ? error.message : '网络异常');
         renderStatus();
       });
+    }
+
+    // 自动加载：内容没撑满视口就继续取下一页，无需用户点「加载更多」。
+    function autoLoad() {
+      if (moreButton.hidden || feed.loading || !feed.hasMore || feed.error) return;
+      const box = moreButton.getBoundingClientRect();
+      if (box.height && box.top < scrollEl.getBoundingClientRect().bottom + 320) loadMore();
     }
 
     // 换一批就在当前筛选的页范围里随机跳页；每个字母页 / 筛选池内容等价，
@@ -16104,6 +16137,7 @@
           feed.note = '当前筛选条件里能推荐的食谱都看过了，换个筛选条件试试。';
         }
         renderStatus();
+        if (batch.length) autoLoad();
       }).catch(function (error) {
         if (token !== feed.token) return;
         feed.loading = false;
@@ -16280,20 +16314,14 @@
           title: mark.dataset.title || ''
         };
         if (!meal) return;
-        const added = toggleMeal(mark.dataset.mark, meal);
+        toggleMeal(mark.dataset.mark, meal);
         dedupeMeals();
         markDirty();
         syncMarks();
         renderLibraryButtons();
         if (libraryKind) renderLibraryView();
         refreshRecipeEntry();
-        if (added && !libraryKind && filters.source !== '我的食谱' && !filters.query.trim()) {
-          // 刚标记「想做」/「做过」的菜不再留在推荐流里。
-          const card = mark.closest('.movie-card');
-          if (card) card.remove();
-          feed.items = feed.items.filter(function (item) { return item.id !== id; });
-          renderStatus();
-        }
+        // 标记过的菜留在推荐流里，下次推荐由 isSaved / mealSeen 排除。
         return;
       }
 
