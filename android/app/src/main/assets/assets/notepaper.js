@@ -3,23 +3,21 @@
  * 保留原项目核心功能，存储 / 同步 / 图片全部改走宿主链路：
  *   - 便签 CRUD + 分类管理（新建 / 重命名 / 删除，便签随分类迁移，支持拖拽移动）；
  *   - 搜索（标题 / 预览 / 正文）、按分类分组列表、钉住置顶；
- *   - Markdown 编辑器：编辑 / 分栏 / 预览三视图，格式工具栏（粗体 / 斜体 / 标题循环 /
- *     列表 / 引用 / 代码 / 分割线 / 公式），撤销重做走浏览器原生栈；
- *   - 分栏双向同步滚动：按块映射 + 线性插值（原项目 scrollSync 算法移植），
- *     异步测量可取消，图片加载 / 字号 / 分栏宽度变化后自动重测；
- *   - 预览：宿主 renderMarkdown（Lute / marked + 消毒），公式 / mermaid / 高亮 /
- *     图片外置附件与日记同一套；预览里点任务列表复选框直接写回正文；
+ *   - Markdown 编辑：与全站日记 / 记录框共用同一套 Vditor IR 即时渲染编辑器
+ *     （宿主 bindVditorField 注入），边输入边见排版效果，没有视图切换；
+ *     语法 / 图片走右下角快捷选项框（md-quick.js），公式 / mermaid / 高亮 /
+ *     任务列表 / 图片外置附件与日记同一套；
  *   - 磁贴：钉住区便签按原项目 Tile 样式渲染（四角角标 + 自定义底色 + 明暗自适应
  *     文字色），可选 Markdown 渲染（懒加载，进视口才渲染）；
  *   - 悬浮快捷卡片：全局快捷键（默认 Alt+N，可在设置里录制）在任意页面唤起，
  *     选中文本时自动带入选区内容；卡片可拖动、可钉住、可一键进主面板；
- *   - 图片：粘贴 / 拖拽 / 工具栏选择，走宿主压缩 + 哈希外置附件链路；
+ *   - 图片：粘贴 / 拖拽 / 快捷选项框选择，走宿主压缩 + 哈希外置附件链路；
  *   - 回收站：删除进回收站，可恢复 / 彻底删除 / 清空；
  *   - 导入 .md/.txt 成笺、单笺导出 .md、复制全文；
- *   - 自动保存（900ms 防抖，可关）+ Ctrl+S 立即保存，保存即 markDirty，
+ *   - 编辑即时写回（输入即 markDirty，宿主防抖落盘），Ctrl+S 立即落盘，
  *     随日历 MD「## 花笺」章节落盘与云端同步（notepaper-record.js 编解码）。
  *
- * 偏好（字号 / 默认视图 / 自动保存 / 滚动同步 / 磁贴渲染）随 MD 走；
+ * 偏好（字号 / 磁贴渲染）随 MD 走；
  * 快捷键存本机并随 MD 头部「花笺快捷键」行导出 / 恢复。
  * 主题色全部走 style.css 的 --accent 变量，与全站一致。
  */
@@ -33,20 +31,16 @@ window.LifeNotepaper = (function () {
 
   var overlay = null;
   var view = 'list';       // list | editor | trash（设置在全站设置页「花笺」栏目）
-  var activeCat = '';      // '' 全部；'\u0000' 未分类
-  var UNCATEGORIZED = '\u0000';
+  var activeCat = '';      // '' 全部；',uncat' 未分类（DOM 属性哨兵：逗号会被 cleanCat 替换，分类名不可能含逗号，无碰撞；\u0000 会被 HTML 解析替换成 U+FFFD，不能用）
+  var UNCATEGORIZED = ',uncat';
   var search = '';
   var currentId = null;
-  var dirty = false;
-  var saveTimer = null;
   var lastFocus = null;
   var listObserver = null; // 磁贴 Markdown 懒渲染
   var recording = false;   // 全站设置页正在录制花笺快捷键
 
-  // 编辑器运行时
-  var ed = null;           // { textarea, preview, body, divider, epoch, renderEpoch, map, mapRev, syncSource, ratio }
-  var previewRenderTimer = null;
-  var measureTimer = null;
+  // 编辑器运行时：{ id, field, host, body }，field 为宿主 bindVditorField 返回值
+  var ed = null;
 
   var HOTKEY_KEY = 'life.notepaper.hotkey';
   var CARD_POS_KEY = 'life.notepaper.cardpos';
@@ -245,6 +239,8 @@ window.LifeNotepaper = (function () {
     document.removeEventListener('keydown', onMenuKey, true);
   }
   function onMenuOutside(event) {
+    // × 自己按层级退（click → back），不在 pointerdown 抢先收菜单。
+    if (event.target.closest && event.target.closest('[data-np-close]')) return;
     if (menuEl && !menuEl.contains(event.target)) closeMenu();
   }
   function onMenuKey(event) {
@@ -272,12 +268,15 @@ window.LifeNotepaper = (function () {
         btn.addEventListener('click', function (event) {
           event.stopPropagation();
           if (item.sub) {
-            var sub = container.querySelector('.np-menu-sub');
-            if (sub) sub.remove();
+            // 再次点击同一父项收起子菜单；点到别的父项则替换。
+            var prev = container._npSub;
+            if (prev) { prev.el.remove(); container._npSub = null; }
+            if (prev && prev.btn === btn) return;
             var box = document.createElement('div');
             box.className = 'np-menu-sub';
             fill(box, item.sub);
             container.appendChild(box);
+            container._npSub = { btn: btn, el: box };
             return;
           }
           closeMenu();
@@ -421,6 +420,7 @@ window.LifeNotepaper = (function () {
       '    <div class="np-head-actions">' +
       '      <button type="button" class="btn btn-sm btn-primary" data-np-new>＋ 新笺</button>' +
       '      <button type="button" class="btn btn-sm" data-np-import>导入</button>' +
+      '      <button type="button" class="btn btn-sm" data-np-graph>图谱</button>' +
       '      <button type="button" class="btn btn-sm" data-np-trash>回收站</button>' +
       '      <button type="button" class="np-close" data-np-close aria-label="关闭花笺">×</button>' +
       '    </div>' +
@@ -429,12 +429,17 @@ window.LifeNotepaper = (function () {
       '</div>';
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
-    overlay.querySelector('[data-np-close]').addEventListener('click', close);
+    // × 与 Esc / 返回同层级：编辑 / 回收站先回列表，列表才关模块。
+    overlay.querySelector('[data-np-close]').addEventListener('click', back);
     overlay.querySelector('[data-np-new]').addEventListener('click', function () {
       var note = createNote({});
       openEditor(note.id, true);
     });
     overlay.querySelector('[data-np-import]').addEventListener('click', importFiles);
+    overlay.querySelector('[data-np-graph]').addEventListener('click', function (event) {
+      if (hooks.flushEditors) hooks.flushEditors();
+      openGraph(event.currentTarget);
+    });
     overlay.querySelector('[data-np-trash]').addEventListener('click', function () { showView('trash'); });
     document.addEventListener('keydown', onKey);
     window.addEventListener('hashchange', close);
@@ -445,7 +450,10 @@ window.LifeNotepaper = (function () {
 
   function close() {
     if (!overlay) return;
-    flushEditorSave();
+    const graphModal = document.querySelector('.graph-modal');
+    if (graphModal && graphModal.__graphClose) graphModal.__graphClose();
+    else if (graphModal) graphModal.remove();
+    if (hooks.flushEditors) hooks.flushEditors();
     teardownEditor();
     closeMenu();
     if (listObserver) { listObserver.disconnect(); listObserver = null; }
@@ -463,14 +471,16 @@ window.LifeNotepaper = (function () {
     if (event.key !== 'Escape') return;
     if (menuEl) return;                       // 菜单自己吃 Esc
     if (document.querySelector('.img-lightbox')) return;
+    if (document.querySelector('.graph-modal')) return;   // 图谱自己吃 Esc（逐层退出）
     if (window.MdQuick && MdQuick.dismiss()) { event.preventDefault(); return; }
     event.preventDefault();
     back();
   }
 
-  // 安卓返回手势 / Esc 同层级：编辑 → 列表；回收站 → 列表；列表 → 关闭。
+  // 安卓返回手势 / Esc / × 同层级：菜单 → 编辑 / 回收站回列表；列表 → 关闭。
   function back() {
     if (!overlay) return false;
+    if (menuEl) { closeMenu(); return true; }
     if (view === 'editor') { showView('list'); return true; }
     if (view === 'trash') { showView('list'); return true; }
     close();
@@ -485,11 +495,42 @@ window.LifeNotepaper = (function () {
   }
 
   function showView(next) {
-    flushEditorSave();
+    if (hooks.flushEditors) hooks.flushEditors();
     if (view === 'editor' && next !== 'editor') teardownEditor();
     view = next;
     if (next === 'list') renderList();
     else if (next === 'trash') renderTrash();
+  }
+
+  /* ---------------- 图谱二级页 ---------------- */
+
+  // 按需注入 graph-core.js（通用引擎）+ notepaper-graph.js（花笺适配器），
+  // 首次点击才加载，与计划图谱同一套懒加载语义；列表层叠在其下。
+  var graphLoading = false;
+  function openGraph(btn) {
+    if (window.NotepaperGraph) {
+      window.NotepaperGraph.open({ data: data(), renderMarkdown: hooks.renderMd });
+      return;
+    }
+    if (graphLoading) return;
+    graphLoading = true;
+    btn.disabled = true;
+    var finish = function (ok) {
+      graphLoading = false;
+      btn.disabled = false;
+      if (ok && overlay && window.NotepaperGraph) {
+        window.NotepaperGraph.open({ data: data(), renderMarkdown: hooks.renderMd });
+      }
+    };
+    var loadNext = function (srcs, i) {
+      if (i >= srcs.length) { finish(true); return; }
+      var s = document.createElement('script');
+      s.src = srcs[i];
+      s.onload = function () { loadNext(srcs, i + 1); };
+      s.onerror = function () { s.remove(); finish(false); };
+      document.head.appendChild(s);
+    };
+    loadNext(['assets/graph-core.js', 'assets/notepaper-graph.js'], 0);
   }
 
   /* ---------------- 列表视图 ---------------- */
@@ -752,7 +793,8 @@ window.LifeNotepaper = (function () {
 
   function refreshCurrentView() {
     if (!overlay) return;
-    if (view === 'list') renderNoteCards();
+    // 列表整页重渲染：移动分类后侧栏计数 / 高亮同步刷新（renderList 末尾会调 renderNoteCards）。
+    if (view === 'list') renderList();
     else if (view === 'trash') renderTrash();
     else if (view === 'editor') {
       // 编辑器里通过菜单改分类 / 钉住 / 底色：同步头部控件状态。
@@ -866,7 +908,6 @@ window.LifeNotepaper = (function () {
     if (!overlay) return;
     if (ed && ed.body) ed.body.style.setProperty('--np-font', data().prefs.fontSize + 'px');
     if (view === 'list') renderNoteCards();
-    if (ed && ed.mode === 'split') scheduleMeasure();
   }
 
   // container 由全站设置页提供；返回清理函数（设置页关闭 / 切栏目时调用）。
@@ -877,17 +918,9 @@ window.LifeNotepaper = (function () {
         '<input type="checkbox" data-pref="' + key + '"' + (prefs[key] ? ' checked' : '') + '></label>';
     }
     container.innerHTML =
-      '<label class="np-set-row"><span><b>编辑器字号</b><small>编辑与预览正文的字号</small></span>' +
+      '<label class="np-set-row"><span><b>编辑器字号</b><small>编辑正文字号</small></span>' +
       '<span class="np-set-font"><input type="range" min="12" max="24" step="1" value="' + prefs.fontSize + '" data-np-font aria-label="编辑器字号">' +
       '<output data-np-font-out>' + prefs.fontSize + 'px</output></span></label>' +
-      '<label class="np-set-row"><span><b>默认视图</b><small>打开花笺时的编辑 layout</small></span>' +
-      '<select data-np-viewmode aria-label="默认视图">' +
-      '<option value="edit"' + (prefs.viewMode === 'edit' ? ' selected' : '') + '>编辑</option>' +
-      '<option value="split"' + (prefs.viewMode === 'split' ? ' selected' : '') + '>分栏</option>' +
-      '<option value="preview"' + (prefs.viewMode === 'preview' ? ' selected' : '') + '>预览</option>' +
-      '</select></label>' +
-      toggleRow('autoSave', '自动保存', '停止输入 0.9 秒后自动保存；Ctrl+S 随时立即保存') +
-      toggleRow('scrollSync', '分栏滚动同步', '编辑与预览按块对齐双向滚动') +
       toggleRow('tileMd', '磁贴渲染 Markdown', '列表卡片渲染 Markdown（进视口才渲染）') +
       '<div class="np-set-row"><span><b>快捷卡片快捷键</b><small>任意页面唤起悬浮花笺；选中文本时自动带入</small></span>' +
       '<button type="button" class="btn btn-sm np-hotkey" data-np-hotkey>' + esc(hotkeyLabel(hotkey)) + '</button></div>' +
@@ -898,10 +931,6 @@ window.LifeNotepaper = (function () {
       data().prefs.fontSize = Number(fontInput.value);
       touch();
       applyPrefsLive();
-    });
-    container.querySelector('[data-np-viewmode]').addEventListener('change', function (event) {
-      data().prefs.viewMode = event.target.value;
-      touch();
     });
     container.querySelectorAll('[data-pref]').forEach(function (input) {
       input.addEventListener('change', function () {
@@ -946,44 +975,24 @@ window.LifeNotepaper = (function () {
 
   /* ---------------- 编辑器 ---------------- */
 
-  var FORMAT_BUTTONS = [
-    { id: 'bold', label: 'B', title: '粗体 (Ctrl+B)', style: 'font-weight:700' },
-    { id: 'italic', label: 'I', title: '斜体 (Ctrl+I)', style: 'font-style:italic' },
-    { id: 'heading', label: 'H', title: '标题级别循环' },
-    { id: 'ul', label: '•≡', title: '无序列表' },
-    { id: 'ol', label: '1≡', title: '有序列表' },
-    { id: 'quote', label: '❝', title: '引用' },
-    { id: 'code', label: '</>', title: '代码（选区多行成代码块）' },
-    { id: 'hr', label: '―', title: '分割线' },
-    { id: 'inlineMath', label: '$x$', title: '行内公式' },
-    { id: 'blockMath', label: '$$', title: '块级公式' }
-  ];
-
   function openEditor(id, focusTitle) {
     var note = findNote(id);
     if (!note) return;
-    flushEditorSave();
+    if (hooks.flushEditors) hooks.flushEditors();
     teardownEditor();
     currentId = id;
     view = 'editor';
-    dirty = false;
     var box = main();
     if (!box) return;
     var prefs = data().prefs;
-    var mode = prefs.viewMode;
-    var toolbar = FORMAT_BUTTONS.map(function (btn) {
-      return '<button type="button" class="np-fmt" data-fmt="' + btn.id + '" title="' + esc(btn.title) + '"' +
-        (btn.style ? ' style="' + btn.style + '"' : '') + '>' + btn.label + '</button>';
-    }).join('');
     var catOptions = '<option value="">未分类</option>' + data().cats.map(function (cat) {
       return '<option value="' + esc(cat) + '"' + (note.category === cat ? ' selected' : '') + '>' + esc(cat) + '</option>';
     }).join('');
     box.innerHTML =
-      '<div class="np-editor" data-mode="' + mode + '">' +
+      '<div class="np-editor">' +
       '  <div class="np-editor-head">' +
       '    <button type="button" class="btn btn-sm" data-np-back aria-label="返回列表">‹</button>' +
       '    <input type="text" class="np-title-input" data-np-title maxlength="120" placeholder="标题" value="' + esc(note.title) + '" aria-label="花笺标题" data-quick-skip="1">' +
-      '    <span class="np-savestate" data-np-savestate>已保存</span>' +
       '    <button type="button" class="np-icon-btn' + (note.pinned ? ' is-on' : '') + '" data-np-pin title="' + (note.pinned ? '取消钉住' : '钉住置顶') + '" aria-pressed="' + note.pinned + '">📌</button>' +
       '    <button type="button" class="np-icon-btn" data-np-more title="更多操作">⋯</button>' +
       '  </div>' +
@@ -992,80 +1001,44 @@ window.LifeNotepaper = (function () {
       '    <span data-np-words>' + R.countChars(note.content) + ' 字</span>' +
       '    <span class="np-stamps">创建 ' + esc(shortStamp(note.createdAt)) + ' · 更新 <span data-np-updated>' + esc(shortStamp(note.updatedAt)) + '</span></span>' +
       '  </div>' +
-      '  <div class="np-toolbar">' +
-      '    <div class="np-viewgroup" role="group" aria-label="视图模式">' +
-      '      <button type="button" data-mode-btn="edit"' + (mode === 'edit' ? ' class="is-on" aria-pressed="true"' : ' aria-pressed="false"') + '>编辑</button>' +
-      '      <button type="button" data-mode-btn="split"' + (mode === 'split' ? ' class="is-on" aria-pressed="true"' : ' aria-pressed="false"') + '>分栏</button>' +
-      '      <button type="button" data-mode-btn="preview"' + (mode === 'preview' ? ' class="is-on" aria-pressed="true"' : ' aria-pressed="false"') + '>预览</button>' +
-      '    </div>' +
-      '    <div class="np-fmtgroup">' + toolbar + '</div>' +
-      '    <div class="np-fmtgroup">' +
-      '      <button type="button" class="np-fmt" data-np-undo title="撤销 (Ctrl+Z)">↶</button>' +
-      '      <button type="button" class="np-fmt" data-np-redo title="重做 (Ctrl+Y)">↷</button>' +
-      '      <button type="button" class="np-fmt" data-np-image title="插入图片（也可直接粘贴 / 拖拽）">🖼</button>' +
-      '      <button type="button" class="np-fmt" data-np-save title="立即保存 (Ctrl+S)">💾</button>' +
-      '    </div>' +
-      '  </div>' +
-      '  <div class="np-editor-body" data-np-body style="--np-font:' + prefs.fontSize + 'px">' +
-      '    <div class="np-edit-pane"><textarea class="np-textarea" data-np-textarea placeholder="写点什么…支持 Markdown" aria-label="花笺正文" spellcheck="false"></textarea></div>' +
-      '    <div class="np-divider" data-np-divider role="separator" aria-orientation="vertical" title="拖动调整分栏宽度"></div>' +
-      '    <div class="np-preview-pane" data-np-preview-pane><div class="np-preview md-body" data-np-preview></div></div>' +
+      '  <div class="np-editor-body md-field" data-np-body style="--np-font:' + prefs.fontSize + 'px">' +
+      '    <div class="vditor-host" data-np-host></div>' +
       '  </div>' +
       '</div>';
-    var root = box.querySelector('.np-editor');
-    var textarea = box.querySelector('[data-np-textarea]');
-    textarea.value = note.content;
-    // 纯文本框图片钩子（md-quick.js）：走与粘贴相同的宿主入库链路。
-    textarea.__quickImageHook = function (files) { insertImages(files, textarea); };
-    ed = {
-      root: root,
-      textarea: textarea,
-      preview: box.querySelector('[data-np-preview]'),
-      previewPane: box.querySelector('[data-np-preview-pane]'),
-      body: box.querySelector('[data-np-body]'),
-      divider: box.querySelector('[data-np-divider]'),
-      mode: mode,
-      epoch: 0,
-      renderEpoch: 0,
-      map: null,
-      mapRev: null,
-      syncSource: null,
-      ratio: 0.5
-    };
+    var host = box.querySelector('[data-np-host]');
+    // 与日记 / 记录框同一套即时渲染编辑器：输入即写回便签并 markDirty，
+    // 落盘 / 云同步由宿主防抖调度（宿主 flushVditorEditors 已覆盖本编辑器）。
+    function commit(value) {
+      var noteNow = findNote(id);
+      if (!noteNow) return;
+      saveNoteFields(noteNow, { content: value.replace(/\r\n?/g, '\n').replace(/\n+$/, '') });
+      var words = overlay && overlay.querySelector('[data-np-words]');
+      if (words) words.textContent = R.countChars(noteNow.content) + ' 字';
+      var updated = overlay && overlay.querySelector('[data-np-updated]');
+      if (updated) updated.textContent = shortStamp(noteNow.updatedAt);
+      updateCount();
+    }
+    var field = hooks.bindEditor(host, function () {
+      var noteNow = findNote(id);
+      return noteNow ? noteNow.content : '';
+    }, commit, Math.max(320, window.innerHeight - 220), '写点什么…支持 Markdown');
+    ed = { id: id, field: field, host: host, body: box.querySelector('[data-np-body]') };
     box.querySelector('[data-np-back]').addEventListener('click', function () { showView('list'); });
     var titleInput = box.querySelector('[data-np-title]');
-    titleInput.addEventListener('input', markEditorDirty);
-    textarea.addEventListener('input', markEditorDirty);
-    textarea.addEventListener('paste', function (event) {
-      var files = event.clipboardData && event.clipboardData.files;
-      var images = files ? Array.prototype.filter.call(files, function (f) { return /^image\//.test(f.type); }) : [];
-      if (images.length) { event.preventDefault(); insertImages(images, textarea); }
-    });
-    textarea.addEventListener('drop', function (event) {
-      var files = event.dataTransfer && event.dataTransfer.files;
-      var images = files ? Array.prototype.filter.call(files, function (f) { return /^image\//.test(f.type); }) : [];
-      if (images.length) { event.preventDefault(); insertImages(images, textarea); }
-    });
-    textarea.addEventListener('keydown', function (event) {
-      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey) {
-        var key = event.key.toLowerCase();
-        if (key === 'b') { event.preventDefault(); applyFormat(textarea, 'bold'); }
-        else if (key === 'i') { event.preventDefault(); applyFormat(textarea, 'italic'); }
-      }
-      // Tab 缩进两空格（原项目 tabIndentSize 默认 2）。
-      if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
-        event.preventDefault();
-        insertAtCursor(textarea, '  ');
-      }
+    titleInput.addEventListener('input', function () {
+      var noteNow = findNote(id);
+      if (!noteNow) return;
+      saveNoteFields(noteNow, { title: titleInput.value.replace(/\s+/g, ' ').trim().slice(0, 120) });
+      var updated = overlay && overlay.querySelector('[data-np-updated]');
+      if (updated) updated.textContent = shortStamp(noteNow.updatedAt);
     });
     box.querySelector('[data-np-cat]').addEventListener('change', function (event) {
-      var noteNow = findNote(currentId);
-      if (!noteNow) return;
-      flushEditorSave();
-      moveNote(currentId, event.target.value || UNCATEGORIZED);
+      if (!findNote(id)) return;
+      if (hooks.flushEditors) hooks.flushEditors();
+      moveNote(id, event.target.value || UNCATEGORIZED);
     });
     box.querySelector('[data-np-pin]').addEventListener('click', function (event) {
-      var noteNow = findNote(currentId);
+      var noteNow = findNote(id);
       if (!noteNow) return;
       saveNoteFields(noteNow, { pinned: !noteNow.pinned });
       event.currentTarget.classList.toggle('is-on', noteNow.pinned);
@@ -1074,144 +1047,21 @@ window.LifeNotepaper = (function () {
     });
     box.querySelector('[data-np-more]').addEventListener('click', function (event) {
       var rect = event.currentTarget.getBoundingClientRect();
-      noteMenu(currentId, rect.left, rect.bottom + 4);
+      noteMenu(id, rect.left, rect.bottom + 4);
     });
-    box.querySelectorAll('[data-fmt]').forEach(function (btn) {
-      btn.addEventListener('click', function () { applyFormat(textarea, btn.getAttribute('data-fmt')); });
-    });
-    box.querySelector('[data-np-undo]').addEventListener('click', function () { editorCommand(textarea, 'undo'); });
-    box.querySelector('[data-np-redo]').addEventListener('click', function () { editorCommand(textarea, 'redo'); });
-    box.querySelector('[data-np-save]').addEventListener('click', function () { flushEditorSave(true); });
-    box.querySelector('[data-np-image]').addEventListener('click', function () {
-      var picker = document.createElement('input');
-      picker.type = 'file';
-      picker.accept = 'image/*';
-      picker.multiple = true;
-      picker.hidden = true;
-      picker.dataset.quickSkip = '1';
-      document.body.appendChild(picker);
-      picker.addEventListener('change', function () {
-        var files = Array.prototype.slice.call(picker.files || []);
-        picker.remove();
-        if (files.length) insertImages(files, textarea);
-      });
-      picker.click();
-    });
-    box.querySelectorAll('[data-mode-btn]').forEach(function (btn) {
-      btn.addEventListener('click', function () { setEditorMode(btn.getAttribute('data-mode-btn')); });
-    });
-    // 预览任务列表：点复选框写回正文第 n 个任务行。
-    ed.preview.addEventListener('click', function (event) {
-      var boxEl = event.target.closest('input[type="checkbox"]');
-      if (!boxEl) return;
-      event.preventDefault();
-      var boxes = Array.prototype.slice.call(ed.preview.querySelectorAll('input[type="checkbox"]'));
-      var index = boxes.indexOf(boxEl);
-      if (index < 0) return;
-      toggleTaskLine(textarea, index);
-    });
-    bindDivider();
-    bindScrollSync();
-    setEditorMode(mode, true);
     if (focusTitle) titleInput.focus();
-    else textarea.focus();
+    else setTimeout(function () {
+      var pre = host.querySelector('.vditor-ir pre.vditor-reset') || host.querySelector('textarea');
+      if (pre) pre.focus();
+    }, 60);
   }
 
   function teardownEditor() {
-    clearTimeout(saveTimer);
-    clearTimeout(previewRenderTimer);
-    clearTimeout(measureTimer);
-    saveTimer = previewRenderTimer = measureTimer = null;
-    if (ed) {
-      ed.epoch += 1;
-      ed.renderEpoch += 1;
-      if (ed.resizeObserver) ed.resizeObserver.disconnect();
-      window.removeEventListener('resize', ed.onResize);
-    }
+    if (ed && ed.field && hooks.releaseEditor) hooks.releaseEditor(ed.field.editor);
     ed = null;
   }
 
-  function setSaveState(text, cls) {
-    var el = overlay && overlay.querySelector('[data-np-savestate]');
-    if (!el) return;
-    el.textContent = text;
-    el.className = 'np-savestate' + (cls ? ' ' + cls : '');
-  }
-
-  function markEditorDirty() {
-    dirty = true;
-    setSaveState('未保存', 'is-dirty');
-    updateCount();
-    var words = overlay && overlay.querySelector('[data-np-words]');
-    if (words && ed) words.textContent = R.countChars(ed.textarea.value) + ' 字';
-    schedulePreviewRender();
-    clearTimeout(saveTimer);
-    if (data().prefs.autoSave) {
-      saveTimer = setTimeout(function () { flushEditorSave(); }, 900);
-    }
-  }
-
-  // 保存是同步内存写 + 宿主 markDirty（落盘 / 云同步由宿主防抖调度）。
-  function flushEditorSave(force) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-    if (!ed || !currentId || (!dirty && !force)) return;
-    var note = findNote(currentId);
-    if (!note) return;
-    var titleInput = overlay.querySelector('[data-np-title]');
-    var changed = saveNoteFields(note, {
-      title: titleInput.value.replace(/\s+/g, ' ').trim().slice(0, 120),
-      content: ed.textarea.value.replace(/\r\n?/g, '\n').replace(/\n+$/, '')
-    });
-    dirty = false;
-    setSaveState('已保存', 'is-saved');
-    if (changed) {
-      var updated = overlay.querySelector('[data-np-updated]');
-      if (updated) updated.textContent = shortStamp(note.updatedAt);
-    }
-  }
-
-  function setEditorMode(mode, initial) {
-    if (!ed) return;
-    ed.mode = mode;
-    ed.root.setAttribute('data-mode', mode);
-    overlay.querySelectorAll('[data-mode-btn]').forEach(function (btn) {
-      var on = btn.getAttribute('data-mode-btn') === mode;
-      btn.classList.toggle('is-on', on);
-      btn.setAttribute('aria-pressed', String(on));
-    });
-    if (mode !== 'edit') schedulePreviewRender(true);
-    if (mode === 'split') scheduleMeasure();
-    if (!initial && ed.textarea && mode !== 'preview') ed.textarea.focus();
-  }
-
-  function schedulePreviewRender(immediate) {
-    if (!ed || ed.mode === 'edit') return;
-    clearTimeout(previewRenderTimer);
-    previewRenderTimer = setTimeout(renderPreview, immediate ? 0 : 260);
-  }
-
-  function renderPreview() {
-    if (!ed || !hooks.renderMd) return;
-    var epoch = ++ed.renderEpoch;
-    var source = ed.textarea.value;
-    hooks.renderMd(source).then(function (html) {
-      if (!ed || ed.renderEpoch !== epoch) return;
-      ed.preview.innerHTML = html || '<p class="np-preview-empty">（空）</p>';
-      if (hooks.decorate) hooks.decorate(ed.preview);
-      // Lute 产出的任务复选框带 disabled：花笺预览允许直接勾选写回。
-      ed.preview.querySelectorAll('input[type="checkbox"]').forEach(function (box) {
-        box.disabled = false;
-      });
-      // 图片异步解码完成后高度会变：加载事件触发重测。
-      ed.preview.querySelectorAll('img').forEach(function (img) {
-        if (!img.complete) img.addEventListener('load', function () { scheduleMeasure(); }, { once: true });
-      });
-      if (ed.mode === 'split') scheduleMeasure();
-    }).catch(function () { /* 渲染失败保留上一版预览 */ });
-  }
-
-  /* ---- 格式工具栏（原项目 applyFormat 移植） ---- */
+  /* ---- 光标插入（悬浮快捷卡片图片链路） ---- */
 
   function replaceSelection(textarea, result, cursorStart, cursorEnd) {
     var previousScrollTop = textarea.scrollTop;
@@ -1238,124 +1088,6 @@ window.LifeNotepaper = (function () {
     replaceSelection(textarea, result, start + text.length, start + text.length);
   }
 
-  function applyFormat(textarea, action) {
-    var start = textarea.selectionStart;
-    var end = textarea.selectionEnd;
-    var value = textarea.value;
-    var selected = value.slice(start, end);
-    var before = value.slice(0, start);
-    var after = value.slice(end);
-    var lineStart = before.lastIndexOf('\n') + 1;
-    var currentLine = before.slice(lineStart);
-    var result, cursorStart, cursorEnd;
-
-    function wrap(mark, fallback) {
-      var inner = selected || fallback;
-      result = before + mark + inner + mark + after;
-      cursorStart = start + mark.length;
-      cursorEnd = cursorStart + inner.length;
-    }
-    function linePrefix(prefix, ordered) {
-      if (selected.indexOf('\n') >= 0) {
-        var lines = selected.split('\n').map(function (line, index) {
-          return (ordered ? (index + 1) + '. ' : prefix) + line;
-        }).join('\n');
-        result = before + lines + after;
-        cursorStart = start;
-        cursorEnd = start + lines.length;
-      } else {
-        var inner = selected || '列表项';
-        var head = ordered ? '1. ' : prefix;
-        result = before + head + inner + after;
-        cursorStart = start + head.length;
-        cursorEnd = cursorStart + inner.length;
-      }
-    }
-
-    switch (action) {
-      case 'bold': wrap('**', '粗体文本'); break;
-      case 'italic': wrap('*', '斜体文本'); break;
-      case 'heading': {
-        var prefix = currentLine.match(/^(#{1,5})\s/);
-        if (prefix) {
-          var newLevel = prefix[1].length < 5 ? '#'.repeat(prefix[1].length + 1) : '#';
-          result = value.slice(0, lineStart) + newLevel + ' ' + value.slice(lineStart + prefix[0].length);
-          var offset = newLevel.length + 1 - prefix[0].length;
-          cursorStart = start + offset;
-          cursorEnd = end + offset;
-        } else if (currentLine.length > 0 && start === end) {
-          result = value.slice(0, lineStart) + '## ' + value.slice(lineStart);
-          cursorStart = cursorEnd = start + 3;
-        } else {
-          var inner = selected || '标题';
-          result = before + '## ' + inner + after;
-          cursorStart = start + 3;
-          cursorEnd = cursorStart + inner.length;
-        }
-        break;
-      }
-      case 'hr': {
-        var nlBefore = before.endsWith('\n') || before === '' ? '' : '\n';
-        var nlAfter = after.startsWith('\n') || after === '' ? '' : '\n';
-        result = before + nlBefore + '---' + nlAfter + after;
-        cursorStart = cursorEnd = before.length + nlBefore.length + 3;
-        break;
-      }
-      case 'ul': linePrefix('- ', false); break;
-      case 'ol': linePrefix('', true); break;
-      case 'quote': linePrefix('> ', false); break;
-      case 'code':
-        if (selected.indexOf('\n') >= 0) {
-          result = before + '```\n' + selected + '\n```' + after;
-          cursorStart = start + 4;
-          cursorEnd = cursorStart + selected.length;
-        } else {
-          wrap('`', '代码');
-        }
-        break;
-      case 'inlineMath': wrap('$', 'E=mc^2'); break;
-      case 'blockMath': {
-        var inner = selected || 'x^2 + y^2 = r^2';
-        result = before + '\n$$\n' + inner + '\n$$\n' + after;
-        cursorStart = start + 4;
-        cursorEnd = cursorStart + inner.length;
-        break;
-      }
-      default: return;
-    }
-    replaceSelection(textarea, result, cursorStart, cursorEnd);
-  }
-
-  function editorCommand(textarea, command) {
-    textarea.focus();
-    try { document.execCommand(command); } catch (err) { /* 浏览器不支持时忽略 */ }
-  }
-
-  function toggleTaskLine(textarea, index) {
-    var lines = textarea.value.split('\n');
-    var seen = 0;
-    var fence = '';
-    for (var i = 0; i < lines.length; i += 1) {
-      var line = lines[i];
-      var fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-      if (fenceMatch) {
-        var mark = fenceMatch[1].charAt(0);
-        if (!fence) fence = mark;
-        else if (mark === fence) fence = '';
-        continue;
-      }
-      if (fence) continue;
-      var match = /^(\s*[-*+]\s+\[)([ xX])(\].*)$/.exec(line);
-      if (!match) continue;
-      if (seen === index) {
-        lines[i] = match[1] + (match[2] === ' ' ? 'x' : ' ') + match[3];
-        textarea.value = lines.join('\n');
-        textarea.dispatchEvent(new Event('input', { bubbles: true }));
-        return;
-      }
-      seen += 1;
-    }
-  }
 
   /* ---- 图片插入（宿主压缩 + 外置附件链路） ---- */
 
@@ -1379,283 +1111,8 @@ window.LifeNotepaper = (function () {
     });
   }
 
-  /* ---- 分栏宽度拖拽 ---- */
-
-  function bindDivider() {
-    var divider = ed.divider;
-    var body = ed.body;
-    var dragging = false;
-    divider.addEventListener('pointerdown', function (event) {
-      if (ed.mode !== 'split') return;
-      dragging = true;
-      divider.setPointerCapture(event.pointerId);
-      event.preventDefault();
-    });
-    divider.addEventListener('pointermove', function (event) {
-      if (!dragging) return;
-      var rect = body.getBoundingClientRect();
-      var ratio = (event.clientX - rect.left) / rect.width;
-      ed.ratio = Math.min(0.8, Math.max(0.2, ratio));
-      body.style.setProperty('--np-split', (ed.ratio * 100).toFixed(1) + '%');
-    });
-    function stop() {
-      if (!dragging) return;
-      dragging = false;
-      scheduleMeasure();
-    }
-    divider.addEventListener('pointerup', stop);
-    divider.addEventListener('pointercancel', stop);
-  }
-
-  /* ---- 双向同步滚动（原项目 scrollSync 算法移植） ---- */
-
-  function parseBlocks(text) {
-    var lines = text.split('\n');
-    var blocks = [];
-    var i = 0;
-    function push(start, end) { blocks.push({ startLine: start, endLine: end }); }
-    while (i < lines.length) {
-      if (lines[i].trim() === '') { i += 1; continue; }
-      var line = lines[i];
-      var trimmed = line.trim();
-      if (/^\s{0,3}\[[^\]]+]:\s*\S/.test(line)) { i += 1; continue; }
-      var fenceMatch = trimmed.match(/^(```|~~~)/);
-      if (fenceMatch) {
-        var fence = fenceMatch[1];
-        var start = i;
-        i += 1;
-        while (i < lines.length && !lines[i].trim().startsWith(fence)) i += 1;
-        if (i < lines.length) i += 1;
-        push(start, i);
-        continue;
-      }
-      if (trimmed === '$$') {
-        var mstart = i;
-        i += 1;
-        while (i < lines.length && lines[i].trim() !== '$$') i += 1;
-        if (i < lines.length) i += 1;
-        push(mstart, i);
-        continue;
-      }
-      if (/^#{1,6}\s/.test(line) || /^(-{3,}|\*{3,}|_{3,})\s*$/.test(trimmed)) {
-        push(i, i + 1);
-        i += 1;
-        continue;
-      }
-      if (line.startsWith('>')) {
-        var qstart = i;
-        while (i < lines.length && lines[i].startsWith('>')) i += 1;
-        push(qstart, i);
-        continue;
-      }
-      if (/^\s*\|/.test(line)) {
-        var tstart = i;
-        while (i < lines.length && /^\s*\|/.test(lines[i])) i += 1;
-        push(tstart, i);
-        continue;
-      }
-      if (/^(\s*[-*+]\s|\s*\d+[.)]\s)/.test(line)) {
-        var lstart = i;
-        while (i < lines.length) {
-          var l = lines[i];
-          if (l.trim() === '') {
-            var next = i + 1;
-            if (next < lines.length && /^(\s*[-*+]\s|\s*\d+[.)]\s)/.test(lines[next])) { i += 1; continue; }
-            break;
-          }
-          if (/^(#{1,6}\s|```|~~~|>)/.test(l) || l.trim() === '$$') break;
-          i += 1;
-        }
-        push(lstart, i);
-        continue;
-      }
-      var pstart = i;
-      while (i < lines.length && lines[i].trim() !== '') {
-        var pl = lines[i];
-        if (/^(#{1,6}\s|```|~~~|>)/.test(pl)) break;
-        if (pl.trim() === '$$') break;
-        if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(pl.trim())) break;
-        i += 1;
-      }
-      if (i > pstart) push(pstart, i);
-      else i += 1;
-    }
-    return blocks;
-  }
-
-  var MIRROR_PROPS = ['font', 'fontSize', 'fontFamily', 'fontWeight', 'fontStyle', 'lineHeight',
-    'letterSpacing', 'wordSpacing', 'wordBreak', 'overflowWrap', 'wordWrap', 'tabSize',
-    'padding', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
-    'border', 'borderTop', 'borderRight', 'borderBottom', 'borderLeft'];
-
-  function yieldToPending() { return new Promise(function (resolve) { setTimeout(resolve, 0); }); }
-
-  // 镜像 div 测量每个块在 textarea 里的 scrollTop 偏移；epoch 失效即中止。
-  function measureBlockOffsets(content, textarea, epoch) {
-    var blocks = parseBlocks(content);
-    if (!blocks.length) return Promise.resolve([]);
-    var style = getComputedStyle(textarea);
-    var paddingTop = parseFloat(style.paddingTop) || 0;
-    var measure = document.createElement('div');
-    var width = style.width && style.width !== 'auto' ? style.width : textarea.clientWidth + 'px';
-    measure.style.cssText = 'position:fixed;top:-9999px;left:-9999px;visibility:hidden;width:' + width +
-      ';height:auto;margin:0;box-sizing:' + style.boxSizing + ';white-space:pre-wrap;overflow:hidden;' +
-      'pointer-events:none;contain:layout style;' +
-      MIRROR_PROPS.map(function (prop) {
-        var cssName = prop.replace(/[A-Z]/g, function (letter) { return '-' + letter.toLowerCase(); });
-        return cssName + ':' + style[prop] + ';';
-      }).join('');
-    var markers = [];
-    var markerLines = new Map();
-    blocks.forEach(function (block, index) { markerLines.set(block.startLine, index); });
-    var lines = content.split('\n');
-    return (async function () {
-      for (var lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-        var markerIndex = markerLines.get(lineIndex);
-        if (markerIndex !== undefined) {
-          var marker = document.createElement('span');
-          marker.style.cssText = 'display:inline-block;width:0;height:0;overflow:hidden;line-height:0;font-size:0;vertical-align:top;';
-          markers[markerIndex] = marker;
-          measure.appendChild(marker);
-        }
-        measure.appendChild(document.createTextNode(lines[lineIndex]));
-        if (lineIndex < lines.length - 1) measure.appendChild(document.createTextNode('\n'));
-        if ((lineIndex + 1) % 500 === 0) {
-          await yieldToPending();
-          if (!ed || ed.epoch !== epoch) return [];
-        }
-      }
-      if (!ed || ed.epoch !== epoch) return [];
-      document.body.appendChild(measure);
-      var offsets = [];
-      try {
-        for (var index = 0; index < markers.length; index += 1) {
-          if (!ed || ed.epoch !== epoch) break;
-          var mark = markers[index];
-          offsets.push(mark ? Math.max(0, mark.offsetTop - paddingTop) : 0);
-          if ((index + 1) % 64 === 0) await yieldToPending();
-        }
-      } finally {
-        measure.remove();
-      }
-      return offsets;
-    })();
-  }
 
   function clamp(value, min, max) { return Math.min(Math.max(value, min), max); }
-
-  function createScrollSyncMap(sourceOffsets, targetOffsets, sourceMaxScroll, targetMaxScroll) {
-    var sourceMax = Math.max(0, sourceMaxScroll);
-    var targetMax = Math.max(0, targetMaxScroll);
-    var source = [0];
-    var target = [0];
-    var count = Math.min(sourceOffsets.length, targetOffsets.length);
-    for (var index = 0; index < count; index += 1) {
-      var rawSource = sourceOffsets[index];
-      var rawTarget = targetOffsets[index];
-      if (!Number.isFinite(rawSource) || !Number.isFinite(rawTarget)) continue;
-      var nextSource = clamp(rawSource, 0, sourceMax);
-      if (nextSource <= 0 || nextSource >= sourceMax) continue;
-      var previousSource = source[source.length - 1];
-      var nextTarget = Math.max(target[target.length - 1], clamp(rawTarget, 0, targetMax));
-      if (nextSource <= previousSource) {
-        if (nextSource === previousSource) target[target.length - 1] = nextTarget;
-        continue;
-      }
-      source.push(nextSource);
-      target.push(nextTarget);
-    }
-    if (sourceMax > 0) {
-      source.push(sourceMax);
-      target.push(targetMax);
-    }
-    return { source: source, target: target };
-  }
-
-  function interpolateScrollOffset(map, scrollTop) {
-    if (!map || map.source.length < 2) return 0;
-    var source = map.source;
-    var target = map.target;
-    var maxSource = source[source.length - 1];
-    var position = clamp(scrollTop, 0, maxSource);
-    if (position <= 0) return 0;
-    if (position >= maxSource) return target[target.length - 1];
-    var low = 0;
-    var high = source.length - 1;
-    while (low + 1 < high) {
-      var middle = Math.floor((low + high) / 2);
-      if (source[middle] <= position) low = middle;
-      else high = middle;
-    }
-    var range = source[high] - source[low];
-    if (range <= 0) return target[high];
-    var progress = (position - source[low]) / range;
-    return target[low] + (target[high] - target[low]) * progress;
-  }
-
-  function scheduleMeasure() {
-    if (!ed || ed.mode !== 'split' || !data().prefs.scrollSync) return;
-    clearTimeout(measureTimer);
-    measureTimer = setTimeout(measureSync, 180);
-  }
-
-  function measureSync() {
-    if (!ed || ed.mode !== 'split') return;
-    var epoch = ++ed.epoch;
-    var textarea = ed.textarea;
-    var pane = ed.previewPane;
-    var preview = ed.preview;
-    measureBlockOffsets(textarea.value, textarea, epoch).then(function (sourceOffsets) {
-      if (!ed || ed.epoch !== epoch) return;
-      // 预览块打标：根元素直接子节点按序编号（与 parseBlocks 近似对齐）。
-      var children = preview.children;
-      for (var i = 0; i < children.length; i += 1) children[i].setAttribute('data-block-index', String(i));
-      var paneRect = pane.getBoundingClientRect();
-      var targetOffsets = [];
-      preview.querySelectorAll('[data-block-index]').forEach(function (el) {
-        var index = Number(el.getAttribute('data-block-index'));
-        if (!Number.isFinite(index)) return;
-        targetOffsets[index] = Math.max(0, pane.scrollTop + el.getBoundingClientRect().top - paneRect.top - pane.clientTop);
-      });
-      var sourceMax = textarea.scrollHeight - textarea.clientHeight;
-      var targetMax = pane.scrollHeight - pane.clientHeight;
-      ed.map = createScrollSyncMap(sourceOffsets, targetOffsets, sourceMax, targetMax);
-      ed.mapRev = createScrollSyncMap(targetOffsets, sourceOffsets, targetMax, sourceMax);
-    }).catch(function () { /* 测量失败保持上次映射 */ });
-  }
-
-  function releaseSyncSource() {
-    requestAnimationFrame(function () {
-      requestAnimationFrame(function () {
-        if (ed) ed.syncSource = null;
-      });
-    });
-  }
-
-  function bindScrollSync() {
-    var textarea = ed.textarea;
-    var pane = ed.previewPane;
-    textarea.addEventListener('scroll', function () {
-      if (!ed || ed.mode !== 'split' || !data().prefs.scrollSync || !ed.map) return;
-      if (ed.syncSource === 'preview') return;
-      ed.syncSource = 'editor';
-      pane.scrollTop = interpolateScrollOffset(ed.map, textarea.scrollTop);
-      releaseSyncSource();
-    }, { passive: true });
-    pane.addEventListener('scroll', function () {
-      if (!ed || ed.mode !== 'split' || !data().prefs.scrollSync || !ed.mapRev) return;
-      if (ed.syncSource === 'editor') return;
-      ed.syncSource = 'preview';
-      textarea.scrollTop = interpolateScrollOffset(ed.mapRev, pane.scrollTop);
-      releaseSyncSource();
-    }, { passive: true });
-    ed.onResize = function () { scheduleMeasure(); };
-    window.addEventListener('resize', ed.onResize);
-    if (typeof ResizeObserver === 'function') {
-      ed.resizeObserver = new ResizeObserver(function () { scheduleMeasure(); });
-      ed.resizeObserver.observe(ed.body);
-    }
-  }
 
   /* ---------------- 悬浮快捷卡片 ---------------- */
 
@@ -1740,10 +1197,10 @@ window.LifeNotepaper = (function () {
     el.querySelector('[data-card-open]').addEventListener('click', function () {
       var id = saveCard(true);
       closeCard(true);
-      if (id) {
-        open();
-        openEditor(id, false);
-      }
+      open();
+      // 空卡片没有便签 id：新建一笺进编辑器接着写，不能静默无反应。
+      if (id) openEditor(id, false);
+      else openEditor(createNote({}).id, true);
     });
     el.querySelector('[data-card-close]').addEventListener('click', function () { closeCard(false); });
     el.querySelector('[data-card-pin]').addEventListener('click', function (event) {
@@ -1807,7 +1264,7 @@ window.LifeNotepaper = (function () {
     card.dirty = false;
     var status = card.el.querySelector('[data-card-status]');
     if (status) status.textContent = '已保存 ' + R.nowStamp().slice(11);
-    if (overlay && view === 'list') renderNoteCards();
+    if (overlay && view === 'list') renderList();
     updateCount();
     return note.id;
   }
@@ -1843,7 +1300,7 @@ window.LifeNotepaper = (function () {
     document.addEventListener('keydown', onGlobalKey, true);
   }
 
-  // 云端拉取 / 导入替换数据后调用：列表刷新；编辑器无未保存修改时重载正文。
+  // 云端拉取 / 导入替换数据后调用：列表刷新；编辑器重载为最新正文。
   function refresh() {
     if (card && card.noteId && !findNote(card.noteId)) { card.noteId = null; }
     if (!overlay) return;
@@ -1853,11 +1310,16 @@ window.LifeNotepaper = (function () {
     else if (view === 'editor') {
       var note = findNote(currentId);
       if (!note) { showView('list'); return; }
-      if (!dirty && ed) {
-        ed.textarea.value = note.content;
-        overlay.querySelector('[data-np-title]').value = note.title;
-        schedulePreviewRender(true);
-        scheduleMeasure();
+      overlay.querySelector('[data-np-title]').value = note.title;
+      if (ed && !ed.host.querySelector('.vditor, textarea')) {
+        // 编辑器已被宿主切页销毁（导入触发 render）：原位重建。
+        openEditor(currentId, false);
+        return;
+      }
+      if (ed && ed.field && ed.field.refresh) ed.field.refresh(note.content);
+      else if (ed) {
+        var textarea = ed.host.querySelector('textarea');
+        if (textarea) textarea.value = note.content;
       }
     }
   }

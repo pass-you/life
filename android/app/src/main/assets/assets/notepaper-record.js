@@ -3,7 +3,7 @@
  *
  * 「## 花笺」章节：
  *   - 分类：工作,生活
- *   - 偏好：字号=15 · 视图=split · 自动保存=开 · 滚动同步=开 · 磁贴渲染=开
+ *   - 偏好：字号=15 · 磁贴渲染=开
  *   ### 标题 · np-xxxx · 分类=工作 · 创建=2026-12-14 10:00 · 更新=2026-12-14 10:05 · 钉住=1 · 颜色=#f6f3ec
  *   - 内容：
  *     正文行（两空格缩进；# / \ 开头的行加 \ 转义，读回还原）
@@ -22,8 +22,7 @@
   const ID_RE = /^np-[0-9a-z]{4,20}$/;
   const STAMP_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
   const COLOR_RE = /^#[0-9a-f]{6}$/;
-  const VIEW_MODES = ['edit', 'split', 'preview'];
-  const DEFAULT_PREFS = { fontSize: 15, viewMode: 'split', autoSave: true, scrollSync: true, tileMd: true };
+  const DEFAULT_PREFS = { fontSize: 15, tileMd: true };
   const TITLE_MAX = 120;
   const CAT_MAX = 40;
 
@@ -78,9 +77,6 @@
     const src = raw && typeof raw === 'object' ? raw : {};
     return {
       fontSize: clampFontSize(src.fontSize),
-      viewMode: VIEW_MODES.indexOf(src.viewMode) >= 0 ? src.viewMode : DEFAULT_PREFS.viewMode,
-      autoSave: src.autoSave !== false,
-      scrollSync: src.scrollSync !== false,
       tileMd: src.tileMd !== false
     };
   }
@@ -245,12 +241,10 @@
         if (match) {
           prefs = {};
           match[1].split(/\s+·\s+/).forEach(function (bit) {
-            const kv = /^(字号|视图|自动保存|滚动同步|磁贴渲染)=(.+)$/.exec(bit.trim());
+            // 旧文件的 视图 / 自动保存 / 滚动同步 键不再匹配，读回即忽略（三视图已删除）。
+            const kv = /^(字号|磁贴渲染)=(.+)$/.exec(bit.trim());
             if (!kv) return;
             if (kv[1] === '字号') prefs.fontSize = Number(kv[2]);
-            else if (kv[1] === '视图') prefs.viewMode = kv[2];
-            else if (kv[1] === '自动保存') prefs.autoSave = kv[2] === '开';
-            else if (kv[1] === '滚动同步') prefs.scrollSync = kv[2] === '开';
             else if (kv[1] === '磁贴渲染') prefs.tileMd = kv[2] === '开';
           });
         }
@@ -297,9 +291,7 @@
     const lines = [];
     if (normalized.cats.length) lines.push('- 分类：' + normalized.cats.join(','));
     const prefs = normalized.prefs;
-    lines.push('- 偏好：字号=' + prefs.fontSize + ' · 视图=' + prefs.viewMode +
-      ' · 自动保存=' + (prefs.autoSave ? '开' : '关') +
-      ' · 滚动同步=' + (prefs.scrollSync ? '开' : '关') +
+    lines.push('- 偏好：字号=' + prefs.fontSize +
       ' · 磁贴渲染=' + (prefs.tileMd ? '开' : '关'));
     if (normalized.cats.length || normalized.notes.length || normalized.trash.length) lines.push('');
     normalized.notes.forEach(function (note) {
@@ -314,7 +306,6 @@
 
   return {
     DEFAULT_PREFS: DEFAULT_PREFS,
-    VIEW_MODES: VIEW_MODES,
     newId: newId,
     nowStamp: nowStamp,
     cleanCat: cleanCat,

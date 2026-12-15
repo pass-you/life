@@ -344,7 +344,8 @@
       if (tocButton) tocButton.setAttribute('aria-expanded', String(next));
     }
 
-    layer.querySelector('.book-reader-close').addEventListener('click', closeReader);
+    // × 与 Esc / 返回同层级：翻译卡 → 目录 → 关阅读器回书架。
+    layer.querySelector('.book-reader-close').addEventListener('click', back);
     if (tocButton) tocButton.addEventListener('click', function () { toggleToc(); });
     if (prevButton) prevButton.addEventListener('click', function () { if (state.view) state.view.goLeft(); });
     if (nextButton) nextButton.addEventListener('click', function () { if (state.view) state.view.goRight(); });

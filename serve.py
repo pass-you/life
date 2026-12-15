@@ -222,6 +222,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/music/"):
             self.handle_music_get(path, head_only)
             return
+        if path.startswith("/api/weread/"):
+            self.handle_weread(path, head_only)
+            return
         try:
             self.handle_static(path, head_only)
         except BrokenPipeError:
@@ -292,6 +295,66 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(404, {"error": "not found"}, head_only)
 
+
+    # ---------- 微信读书白名单代理（读书模块在线书源） ----------
+    # 微信读书网页接口不返回 CORS 头，浏览器直连被拦。这里只放行固定的
+    # search / category 路径与受限参数，不做通用代理（防 SSRF）；仅本机页面可用。
+
+    WEREAD_UPSTREAM = "https://weread.qq.com/web/"
+    WEREAD_MAX_BYTES = 8 * 1024 * 1024
+
+    def weread_auth(self, head_only: bool) -> bool:
+        remote = self.client_address[0] if self.client_address else ""
+        origin = (self.headers.get("Origin") or "").strip()
+        if remote in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and (
+                not origin or LOCAL_ORIGIN.match(origin)):
+            return True
+        self.send_json(403, {"error": "只允许本机页面使用书源代理"}, head_only)
+        return False
+
+    def weread_upstream_url(self, path: str) -> str:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        if path == "/api/weread/search":
+            keyword = (query.get("keyword") or [""])[0].strip()
+            max_idx = (query.get("maxIdx") or ["0"])[0]
+            count = (query.get("count") or ["20"])[0]
+            if not keyword or len(keyword) > 100:
+                return ""
+            if not re.fullmatch(r"\d{1,5}", max_idx) or not re.fullmatch(r"\d{1,2}", count):
+                return ""
+            if not 1 <= int(count) <= 40 or int(max_idx) > 100000:
+                return ""
+            return (self.WEREAD_UPSTREAM + "search/global?keyword=" +
+                    urllib.parse.quote(keyword) + "&maxIdx=" + max_idx +
+                    "&fragmentSize=120&count=" + count)
+        if path == "/api/weread/category":
+            cat_id = (query.get("id") or [""])[0]
+            if not re.fullmatch(r"all|\d{1,10}", cat_id):
+                return ""
+            return self.WEREAD_UPSTREAM + "category/" + cat_id
+        return ""
+
+    def handle_weread(self, path: str, head_only: bool) -> None:
+        if not self.weread_auth(head_only):
+            return
+        if path == "/api/weread/probe":
+            self.send_json(200, {"ok": True}, head_only)
+            return
+        url = self.weread_upstream_url(path)
+        if not url:
+            self.send_json(400, {"error": "不支持的书源请求"}, head_only)
+            return
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(request, timeout=20) as response:
+                data = response.read(self.WEREAD_MAX_BYTES)
+                mime = response.headers.get("Content-Type", "") or "application/octet-stream"
+        except Exception as exc:  # noqa: BLE001 网络失败如实上报
+            self.send_json(502, {"error": "书源请求失败：" + str(exc)}, head_only)
+            return
+        self.send_bytes(200, data, mime.split(";")[0] + ("; charset=utf-8" if "charset" not in mime and
+                        ("json" in mime or "html" in mime or "text" in mime) else ""),
+                        "no-store", head_only, compress=True)
     # ---------- 本地音乐库 ----------
 
     def music_cors(self) -> dict[str, str]:

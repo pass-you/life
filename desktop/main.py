@@ -871,7 +871,6 @@ class Bridge:
         if len(data) > limit:
             return result(False, error="文件超过 200MB 上限，请手动下载后本地导入")
         name = ""
-        import urllib.parse
         match = re.search(r"filename\*?=(?:UTF-8''|\")?([^\";]+)", disposition, re.I)
         if match:
             name = urllib.parse.unquote(match.group(1).strip().rstrip('"'))

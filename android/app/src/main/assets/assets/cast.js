@@ -2501,7 +2501,13 @@
       if (entry) entry.focus();
     }
 
-    overlay.querySelector('.cast-close').addEventListener('click', close);
+    // × 与 Esc / 返回同层级：照片预览 → 退出全屏 → 关面板。
+    overlay.querySelector('.cast-close').addEventListener('click', function () {
+      var lb = overlay.querySelector('.cast-lightbox');
+      if (lb) { lb.querySelector('.cast-lightbox-close').click(); return; }
+      if (viewMain.classList.contains('is-full')) { setFull(false); return; }
+      close();
+    });
     overlay.addEventListener('keydown', function (event) {
       if (event.key !== 'Escape' || document.activeElement === keyInput) return;
       // 照片预览在最上层：先收预览，再退全屏，最后才关面板（与返回手势一致）。

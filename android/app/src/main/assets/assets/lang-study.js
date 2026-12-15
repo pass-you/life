@@ -293,7 +293,8 @@ window.LangStudy = (function () {
       '</div>';
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
-    overlay.querySelector('[data-lang-close]').addEventListener('click', close);
+    // × 与 Esc / 返回同层级：学习 / 随身听 / 完成页先回首页，首页才关模块。
+    overlay.querySelector('[data-lang-close]').addEventListener('click', back);
     document.addEventListener('keydown', onKey);
     window.addEventListener('hashchange', close);
     view = 'home';

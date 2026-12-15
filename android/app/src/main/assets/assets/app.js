@@ -676,6 +676,8 @@
     filmNotes: [],
     // 书架：导入/下载的书籍元数据随 MD 走，书本体存各设备 <MD名>.ebooks/（永不进 git）。
     books: [],
+    // 想读 / 读过的在线书目清单（微信读书 / Open Library，键=WR…/OL…），随 MD 保存。
+    bookLibrary: { wish: [], read: [] },
     // 书源：长期订阅（OPDS 目录 / 直链），随 MD「书源」章节保存，支持删源/清空。
     bookSources: [],
     // 计划：全局列表（时间段可跨月/跨年），每项 { text, start, end, progress, children }
@@ -2046,7 +2048,11 @@
         renderMd: renderMarkdown,
         decorate: decorateMarkdown,
         ingestImage: ingestImageBlob,
-        notice: setNotice
+        notice: setNotice,
+        // 花笺编辑器与日记 / 记录框共用同一套 Vditor IR 即时渲染链路。
+        bindEditor: bindVditorField,
+        releaseEditor: releaseVditorEditor,
+        flushEditors: flushVditorEditors
       }
     });
   }
@@ -3087,30 +3093,45 @@
    * renderSettingsPanel(container) 渲染（返回清理函数），模块内部不再有设置页。 */
 
   const SETTINGS_TABS = [
-    { id: 'general', label: '通用' },
-    { id: 'appearance', label: '外观' },
-    { id: 'notepaper', label: '花笺' },
-    { id: 'translate', label: '翻译' },
-    { id: 'lang', label: '语言学习' },
-    { id: 'movie', label: '找电影' },
-    { id: 'meal', label: '食谱' },
-    { id: 'world', label: '世界地图' },
-    { id: 'book', label: '读书' },
-    { id: 'cast', label: '互联' }
+    { id: 'general', label: '通用', group: '应用', desc: '数据、同步与更新' },
+    { id: 'appearance', label: '外观', group: '应用', desc: '主题色与界面字体' },
+    { id: 'notepaper', label: '花笺', group: '模块', desc: '便签与随手记' },
+    { id: 'translate', label: '翻译', group: '模块', desc: '悬浮翻译与快捷键' },
+    { id: 'lang', label: '语言学习', group: '模块', desc: '雅思与日语 N2' },
+    { id: 'movie', label: '找电影', group: '模块', desc: '片源与 API Key' },
+    { id: 'meal', label: '食谱', group: '模块', desc: '中餐源与 API Key' },
+    { id: 'world', label: '世界地图', group: '模块', desc: '图源与地理编码' },
+    { id: 'book', label: '读书', group: '模块', desc: '字号与翻页模式' },
+    { id: 'cast', label: '互联', group: '模块', desc: '遥控与自定义按钮' }
   ];
+
+  // 设置页导航图标：与顶栏模块入口同一套线描（stroke 随主题色）。
+  function settingsIcon(path) {
+    return '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' + path + '</svg>';
+  }
+  const SETTINGS_ICONS = {
+    general: settingsIcon('<path d="M4 7.5h8M17.5 7.5H20M4 16.5h2.5M12 16.5h8"/><circle cx="14.8" cy="7.5" r="2.2"/><circle cx="9.2" cy="16.5" r="2.2"/>'),
+    appearance: settingsIcon('<path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.4 0 2.2-.9 2.2-2 0-1.5-1.3-1.9-1.3-3.1 0-1.1.9-1.9 2.1-1.9h1.7c2.2 0 3.8-1.7 3.8-3.9C20.5 6 16.6 3.5 12 3.5Z"/><circle cx="7.6" cy="10.2" r="1.1"/><circle cx="11.2" cy="7.3" r="1.1"/><circle cx="15.6" cy="8.4" r="1.1"/>'),
+    notepaper: settingsIcon('<circle cx="12" cy="12" r="2.1"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(72 12 12)"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(144 12 12)"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(216 12 12)"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(288 12 12)"/>'),
+    translate: settingsIcon('<path d="M4 5.5h8M8 3.5v2M6.3 5.5c.8 3.4 3.1 6.2 6.2 8"/><path d="M10.8 5.5c-.9 3.7-3.5 6.9-7.3 8.7"/><path d="M13.5 20.5l4-9.5 4 9.5M14.9 17.2h5.2"/>'),
+    lang: settingsIcon('<path d="M12 5.6C10.2 4.3 7.6 3.8 4.5 4.2v14.2c3.1-.4 5.7.1 7.5 1.4 1.8-1.3 4.4-1.8 7.5-1.4V4.2c-3.1-.4-5.7.1-7.5 1.4Z"/><path d="M12 5.6v14.2"/>'),
+    movie: settingsIcon('<rect x="3" y="5.5" width="18" height="13" rx="2.4"/><path d="M7.6 5.5v13M16.4 5.5v13M3.6 9h4M3.6 15h4M16.4 9h4M16.4 15h4"/>'),
+    meal: settingsIcon('<path d="M4 11h16v2.6a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2.5 11h19"/><path d="M9.2 8c0-1.3 1-1.5 1-2.8M13.8 8c0-1.3 1-1.5 1-2.8"/>'),
+    world: settingsIcon('<circle cx="12" cy="12" r="8.6"/><path d="M3.4 12h17.2M12 3.4c2.6 2.3 3.9 5.2 3.9 8.6s-1.3 6.3-3.9 8.6c-2.6-2.3-3.9-5.2-3.9-8.6s1.3-6.3 3.9-8.6Z"/>'),
+    book: settingsIcon('<path d="M5 4.5h6a2 2 0 0 1 2 2v13a2.4 2.4 0 0 0-2.4-2.4H5z"/><path d="M19 4.5h-4a2 2 0 0 0-2 2v13a2.4 2.4 0 0 1 2.4-2.4H19z"/>'),
+    cast: settingsIcon('<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M6.5 14.5a4.5 4.5 0 0 1 4.5 4.5M6.5 11.5a7.5 7.5 0 0 1 7.5 7.5" opacity="0.55"/>')
+  };
 
   // 找电影栏目：片源切换 + TMDB Key（原电影面板内的 Key 面板迁到这里）。
   function renderMovieSettings(box) {
     box.innerHTML =
       '<section class="settings-section">' +
       '<h3>片源</h3>' +
-      '<div class="settings-actions" role="group" aria-label="选择片源">' +
-      '<button type="button" class="btn btn-sm settings-choice" data-mprovider="cinemeta">Cinemeta 英文片库（免 Key）</button>' +
-      '<button type="button" class="btn btn-sm settings-choice" data-mprovider="tmdb">TMDB 中文片库</button>' +
-      '</div>' +
+      '<div class="np-set-row"><span><b>Cinemeta 英文片库</b><small>免 Key · 英文片名、简介与类型</small></span>' +
+      '<button type="button" class="btn btn-sm settings-choice" data-mprovider="cinemeta">使用</button></div>' +
+      '<div class="np-set-row"><span><b>TMDB 中文片库</b><small>需 API Key · 中文片名、简介与类型，筛选更精确</small></span>' +
+      '<button type="button" class="btn btn-sm settings-choice" data-mprovider="tmdb">使用</button></div>' +
       '<p class="settings-status" id="movie-set-status" role="status" aria-live="polite"></p>' +
-      '<p class="settings-hint">不填 Key 也能用——Cinemeta 是英文全量片库。填一个免费的 TMDB ' +
-      '<b>API Key (v3 auth)</b> 后可切到中文片库：片名、简介、类型都是中文，筛选也更精确。</p>' +
       '</section>' +
       '<section class="settings-section">' +
       '<h3>TMDB API Key</h3>' +
@@ -3194,8 +3215,8 @@
     box.innerHTML =
       '<section class="settings-section">' +
       '<h3>天聚数行中餐源</h3>' +
-      '<label class="settings-toggle"><input type="checkbox" id="meal-set-on">' +
-      '<span>启用中餐源（「中国」筛选 / 中文搜索）</span></label>' +
+      '<label class="np-set-row"><span><b>启用中餐源</b><small>「中国」筛选 / 中文搜索改用天聚中餐源</small></span>' +
+      '<input type="checkbox" id="meal-set-on"></label>' +
       '<div class="movie-keyrow">' +
       '<input id="meal-set-key" type="password" spellcheck="false" autocomplete="off" ' +
       'aria-label="天聚数行 API Key" placeholder="粘贴天聚数行 API Key（填完点别处或回车生效）">' +
@@ -3256,17 +3277,28 @@
     overlay.setAttribute('aria-labelledby', 'settings-title');
     overlay.innerHTML =
       '<div class="expense-sheet settings-sheet">' +
-      '<div class="expense-head"><div>' +
-      '<p class="eyebrow">人生日历</p>' +
+      '<div class="settings-top">' +
       '<h2 id="settings-title">设置</h2>' +
-      '<p class="sub">全站所有设置都在这里，按栏目分类管理</p>' +
-      '</div><button type="button" class="expense-close" aria-label="关闭设置">×</button></div>' +
-      '<div class="settings-tabs" role="tablist" aria-label="设置分类">' +
-      SETTINGS_TABS.map(function (tab) {
-        return '<button type="button" class="settings-tab" role="tab" id="settings-tab-' + tab.id +
-          '" data-tab="' + tab.id + '" aria-selected="' + (tab.id === 'general') +
-          '" aria-controls="settings-panel-' + tab.id + '">' + tab.label + '</button>';
+      '<button type="button" class="expense-close" aria-label="关闭设置">×</button>' +
+      '</div>' +
+      '<div class="settings-body">' +
+      '<nav class="settings-nav" role="tablist" aria-label="设置分类">' +
+      ['应用', '模块'].map(function (group) {
+        return '<p class="settings-nav-group">' + group + '</p>' +
+          SETTINGS_TABS.filter(function (tab) { return tab.group === group; }).map(function (tab) {
+            return '<button type="button" class="settings-nav-item" role="tab" id="settings-tab-' + tab.id +
+              '" data-tab="' + tab.id + '" aria-selected="' + (tab.id === 'general') +
+              '" aria-controls="settings-panel-' + tab.id + '">' +
+              '<span class="settings-nav-icon">' + SETTINGS_ICONS[tab.id] + '</span>' +
+              '<span class="settings-nav-text"><b>' + tab.label + '</b><small>' + tab.desc + '</small></span>' +
+              '</button>';
+          }).join('');
       }).join('') +
+      '</nav>' +
+      '<div class="settings-content">' +
+      '<div class="settings-page-head">' +
+      '<button type="button" class="settings-back" aria-label="返回设置分类">‹</button>' +
+      '<h3 id="settings-page-title">通用</h3>' +
       '</div>' +
       '<div class="settings-tabpanel" role="tabpanel" id="settings-panel-general" data-tabpanel="general" aria-labelledby="settings-tab-general">' +
       '<section class="settings-section">' +
@@ -3347,10 +3379,14 @@
           '" data-tabpanel="' + tab.id + '" aria-labelledby="settings-tab-' + tab.id + '" hidden>' +
           '<div class="settings-module" data-module="' + tab.id + '"></div></div>';
       }).join('') +
+      '</div>' +
+      '</div>' +
       '</div>';
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
     refreshSettingsStatus();
+    const pageTitle = overlay.querySelector('#settings-page-title');
+    const content = overlay.querySelector('.settings-content');
 
     // 模块栏目渲染器：返回清理函数（切栏目 / 关设置时调用，收尾录制等全局监听）。
     const moduleRenderers = {
@@ -3378,6 +3414,10 @@
       Array.prototype.forEach.call(overlay.querySelectorAll('[data-tabpanel]'), function (panel) {
         panel.hidden = panel.dataset.tabpanel !== id;
       });
+      const tab = SETTINGS_TABS.find(function (t) { return t.id === id; });
+      pageTitle.textContent = tab ? tab.label : '';
+      overlay.classList.add('is-detail');
+      content.scrollTop = 0;
       // 主题色控件整体挂进「外观」栏目（事件绑定不变）；离开时收回停靠区。
       if (id === 'appearance') {
         themeMount.appendChild(themeNode);
@@ -3393,6 +3433,9 @@
       }
       refreshSettingsStatus();
     }
+
+    // 手机：打开即进「通用」详情（列表⇄详情单页切换）；桌面双栏常驻。
+    showTab('general');
 
     function close() {
       if (!overlay.isConnected) return;
@@ -3419,7 +3462,14 @@
       event.preventDefault();
       event.stopPropagation();
       if (!colorPanel.hidden) { closeColorPanel(); return; }
+      if (mobileDetail()) { showList(); return; }
       close();
+    }
+
+    // 手机窄屏：详情态先退回分类列表，再按一次 Esc 才关设置。
+    function mobileDetail() {
+      return overlay.classList.contains('is-detail') &&
+        window.matchMedia('(max-width: 720px)').matches;
     }
 
     overlay.querySelector('.expense-close').addEventListener('click', close);
@@ -3428,6 +3478,10 @@
     });
     document.addEventListener('keydown', onKey, true);
     window.addEventListener('hashchange', close);
+    function showList() {
+      overlay.classList.remove('is-detail');
+    }
+    overlay.querySelector('.settings-back').addEventListener('click', showList);
 
     const tabButtons = Array.prototype.slice.call(overlay.querySelectorAll('[data-tab]'));
     tabButtons.forEach(function (btn, index) {
@@ -3435,8 +3489,8 @@
       btn.addEventListener('click', function () { showTab(btn.dataset.tab); });
       btn.addEventListener('keydown', function (event) {
         let next = null;
-        if (event.key === 'ArrowRight') next = (index + 1) % tabButtons.length;
-        else if (event.key === 'ArrowLeft') next = (index - 1 + tabButtons.length) % tabButtons.length;
+        if (event.key === 'ArrowDown' || event.key === 'ArrowRight') next = (index + 1) % tabButtons.length;
+        else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') next = (index - 1 + tabButtons.length) % tabButtons.length;
         else if (event.key === 'Home') next = 0;
         else if (event.key === 'End') next = tabButtons.length - 1;
         if (next === null) return;
@@ -3615,6 +3669,11 @@
     // 书架与书源同理随文件恢复：导入含书源章节的 MD 即覆盖本机书源列表；
     // 文件里没有书源章节时保留本机列表，随下次落盘补写（与字体/Key 同语义）。
     state.books = window.BookRecord ? BookRecord.uniqueBooks(parsed.books) : (parsed.books || []);
+    // 想读 / 读过清单同理随文件恢复：在线书目与本地书架互不覆盖。
+    state.bookLibrary = window.BookRecord ? {
+      wish: BookRecord.uniqueBookMarks((parsed.bookLibrary || {}).wish),
+      read: BookRecord.uniqueBookMarks((parsed.bookLibrary || {}).read)
+    } : (parsed.bookLibrary || { wish: [], read: [] });
     if (parsed.bookSources && window.BookRecord) {
       state.bookSources = BookRecord.uniqueSources(parsed.bookSources);
     }
@@ -8404,6 +8463,8 @@
       if (!catPicker) return;
       if (catPicker.panel.contains(event.target)) return;
       if (catPicker.trigger && catPicker.trigger.contains(event.target)) return;
+      // × 自己按层级退（click 里处理），不在 pointerdown 抢先收选择器。
+      if (event.target.closest && event.target.closest('.expense-close')) return;
       closeCatPicker();
     }
 
@@ -8721,7 +8782,11 @@
       renderRows(node.expenses.length - 1);
       markDirty();
     });
-    closeButton.addEventListener('click', close);
+    // × 与 Esc 同层级：分类选择器开着先收选择器，再关记账。
+    closeButton.addEventListener('click', function () {
+      if (catPicker) { closeCatPicker(); return; }
+      close();
+    });
     undoBar.addEventListener('click', function (event) {
       if (event.target.closest('.expense-undo-btn')) undoDelete();
     });
@@ -8862,7 +8927,7 @@
   }
 
   // 花笺入口与记账同款小圆按钮：打开便签面板（Floral Notepaper 移植，
-  // 列表 / 分类 / 分栏编辑 / 磁贴 / 回收站）；全局快捷键悬浮卡片在 notepaper.js。
+  // 列表 / 分类 / 即时渲染编辑 / 磁贴 / 回收站）；全局快捷键悬浮卡片在 notepaper.js。
   const NOTEPAPER_ICON =
     '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
     '<circle cx="12" cy="12" r="2.1"/>' +
@@ -9406,8 +9471,9 @@
       openEditor(null, null);
     });
 
-    // 计划图谱二级页：按需注入 plan-graph.js（首次点击才加载，不随启动解析），
-    // 与 world-map 的数据懒加载同一套语义；列表层叠在其下，Esc / 返回键逐层退出。
+    // 计划图谱二级页：按需注入 graph-core.js（通用引擎）+ plan-graph.js（计划适配器），
+    // 首次点击才加载，不随启动解析，与 world-map 的数据懒加载同一套语义；
+    // 列表层叠在其下，Esc / 返回键逐层退出。
     let graphLoading = false;
     const graphBtn = overlay.querySelector('#plan-graph-open');
     function openPlanGraph() {
@@ -9419,21 +9485,22 @@
       if (graphLoading) return;
       graphLoading = true;
       graphBtn.disabled = true;
-      const s = document.createElement('script');
-      s.src = 'assets/plan-graph.js';
-      s.onload = function () {
+      const finish = function (ok) {
         graphLoading = false;
         graphBtn.disabled = false;
-        if (overlay.isConnected && window.PlanGraph) {
+        if (ok && overlay.isConnected && window.PlanGraph) {
           window.PlanGraph.open({ plans: state.plans, renderMarkdown: renderMarkdown });
         }
       };
-      s.onerror = function () {
-        graphLoading = false;
-        graphBtn.disabled = false;
-        s.remove();
+      const loadNext = function (srcs, i) {
+        if (i >= srcs.length) { finish(true); return; }
+        const s = document.createElement('script');
+        s.src = srcs[i];
+        s.onload = function () { loadNext(srcs, i + 1); };
+        s.onerror = function () { s.remove(); finish(false); };
+        document.head.appendChild(s);
       };
-      document.head.appendChild(s);
+      loadNext(['assets/graph-core.js', 'assets/plan-graph.js'], 0);
     }
     graphBtn.addEventListener('click', openPlanGraph);
 
@@ -9453,8 +9520,8 @@
       if (!overlay.isConnected) return;
       const dtp = document.querySelector('.plan-dtp-overlay');
       if (dtp) dtp.remove();
-      const graphModal = document.querySelector('.plan-graph-modal');
-      if (graphModal && graphModal.__planGraphClose) graphModal.__planGraphClose();
+      const graphModal = document.querySelector('.graph-modal');
+      if (graphModal && graphModal.__graphClose) graphModal.__graphClose();
       else if (graphModal) graphModal.remove();
       releaseEdit();
       clearInterval(tick);
@@ -9470,13 +9537,18 @@
       if (event.key !== 'Escape') return;
       if (document.querySelector('.img-lightbox')) return;
       if (document.querySelector('.plan-dtp-overlay')) return;
-      if (document.querySelector('.plan-graph-modal')) return;
+      if (document.querySelector('.graph-modal')) return;
       // 编辑视图先返回列表（草稿自动提交），与返回手势同层级。
       const backBtn = overlay.querySelector('#plan-back');
       if (backBtn) { backBtn.click(); return; }
       close();
     }
-    overlay.querySelector('.expense-close').addEventListener('click', close);
+    // × 与 Esc 同层级：编辑视图先返回列表（草稿自动提交），列表才关模块。
+    overlay.querySelector('.expense-close').addEventListener('click', function () {
+      const backBtn = overlay.querySelector('#plan-back');
+      if (backBtn) { backBtn.click(); return; }
+      close();
+    });
     overlay.addEventListener('click', function (event) {
       if (event.target === overlay) close();
     });
@@ -9743,7 +9815,9 @@
         return;
       }
       if (event.target.closest('.movie-close')) {
-        close();
+        if (closeFilmNoteIfOpen(detail)) return;
+        if (!detail.hidden) closeDetailView();
+        else close();
         return;
       }
       if (event.target.closest('[data-detail-close]')) {
@@ -10812,21 +10886,23 @@
       if (entry) entry.focus();
     }
 
+    // × / Esc / 返回同层级：笔记 → 详情 → 清单 → 关闭模块。
+    function back() {
+      if (closeFilmNoteIfOpen(detail)) return;
+      if (!detail.hidden) { closeDetail(); return; }
+      if (libraryKind && !libraryEl.hidden) { closeLibrary(); return; }
+      close();
+    }
     function onKey(event) {
       if (event.key !== 'Escape') return;
       event.preventDefault();
-      if (closeFilmNoteIfOpen(detail)) return;
-      if (!detail.hidden) {
-        closeDetail();
-        return;
-      }
-      close();
+      back();
     }
 
     overlay.addEventListener('click', function (event) {
       if (event.target === overlay) close();
     });
-    closeButton.addEventListener('click', close);
+    closeButton.addEventListener('click', back);
     moreButton.addEventListener('click', loadMore);
 
     // 悬停/聚焦就预取条目页，点击时 iframe 直接命中缓存。
@@ -11866,7 +11942,8 @@
         return;
       }
       if (event.target.closest('.movie-close')) {
-        close();
+        if (!detail.hidden) closeDetailView();
+        else close();
         return;
       }
       if (event.target.closest('[data-detail-close]')) {
@@ -12647,6 +12724,12 @@
       if (entry) entry.focus();
     }
 
+    // × / Esc / 返回同层级：详情 → 清单 → 关闭模块。
+    function back() {
+      if (!detail.hidden) { closeDetail(); return; }
+      if (libraryKind && !libraryEl.hidden) { closeLibrary(); return; }
+      close();
+    }
     function onKey(event) {
       if (event.key !== 'Escape') return;
       // 播放页 / 同步面板 / 灯箱在上层时，Esc 先交给它们。
@@ -12654,17 +12737,13 @@
           document.querySelector('.local-sync-overlay') ||
           document.querySelector('.img-lightbox')) return;
       event.preventDefault();
-      if (!detail.hidden) {
-        closeDetail();
-        return;
-      }
-      close();
+      back();
     }
 
     overlay.addEventListener('click', function (event) {
       if (event.target === overlay) close();
     });
-    closeButton.addEventListener('click', close);
+    closeButton.addEventListener('click', back);
     moreButton.addEventListener('click', loadMore);
 
     const playerEntryButton = overlay.querySelector('[data-player-open]');
@@ -13294,23 +13373,153 @@
     return state.bookSources;
   }
 
-  function bookCounts() {
-    const list = bookList();
-    let wish = 0;
-    let read = 0;
-    list.forEach(function (item) {
-      if (item.status === 'wish') wish += 1;
-      else if (item.status === 'read') read += 1;
-    });
-    return { total: list.length, wish: wish, read: read };
+  /* ---- 想读 / 读过：在线书目清单（键=WR…/OL…，与电影清单同口径） ---- */
+
+  const BOOK_COLLECTIONS = ['wish', 'read'];
+
+  function bookCollectionList(kind) {
+    if (!state.bookLibrary || typeof state.bookLibrary !== 'object') {
+      state.bookLibrary = { wish: [], read: [] };
+    }
+    if (!Array.isArray(state.bookLibrary[kind])) state.bookLibrary[kind] = [];
+    return state.bookLibrary[kind];
   }
 
-  // 月 / 年归档：按加入日期前缀筛「读过」的书（与电影/音乐归档同口径）。
+  // 同一本书：键相同，或书名+作者都相同（跨源宽松认同，作者缺失不宽松）。
+  function sameBookMark(a, b) {
+    if (!a || !b) return false;
+    if (a.id && b.id && a.id === b.id) return true;
+    const ka = BookRecord.bookMarkTitleKey(a);
+    return !!ka && ka === BookRecord.bookMarkTitleKey(b);
+  }
+
+  function findBookMark(item) {
+    const lists = BOOK_COLLECTIONS.map(bookCollectionList);
+    for (let index = 0; index < lists.length; index += 1) {
+      const found = lists[index].filter(function (entry) { return sameBookMark(entry, item); })[0];
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function removeBookMark(item) {
+    BOOK_COLLECTIONS.forEach(function (kind) {
+      const list = bookCollectionList(kind);
+      for (let index = list.length - 1; index >= 0; index -= 1) {
+        if (sameBookMark(list[index], item)) list.splice(index, 1);
+      }
+    });
+  }
+
+  // 打开读书 / 导入 MD 后合并重复：读过优先，清单内同键/同书合并。
+  function dedupeBookLibrary() {
+    let total = BookRecord.absorbBookMarks(bookCollectionList('read'), bookCollectionList('wish'));
+    BOOK_COLLECTIONS.forEach(function (kind) {
+      const list = bookCollectionList(kind);
+      const unique = BookRecord.uniqueBookMarks(list);
+      total += list.length - unique.length;
+      list.length = 0;
+      unique.forEach(function (item) { list.push(item); });
+    });
+    return total;
+  }
+
+  function isBookMarked(kind, item) {
+    if (!item || (!item.id && !item.title)) return false;
+    return bookCollectionList(kind).some(function (entry) { return sameBookMark(entry, item); });
+  }
+
+  function addBookMark(kind, item) {
+    const next = BookRecord.normalizeBookMark(item);
+    if (!next.title || !next.id) return false;
+    const previous = findBookMark(next);
+    if (previous) {
+      if (previous.added && !next.added) next.added = previous.added;
+      BookRecord.mergeBookMark(next, previous);
+    }
+    removeBookMark(next);
+    if (!next.added) next.added = dayStamp();
+    bookCollectionList(kind).push(next);
+    return true;
+  }
+
+  // 想读 / 读过 互斥切换：再点一次同一状态即取消。
+  function toggleBookMark(kind, item) {
+    if (!item || !item.id) return false;
+    if (isBookMarked(kind, item)) {
+      removeBookMark(item);
+      return false;
+    }
+    addBookMark(kind, {
+      id: item.id, title: item.title || '', author: item.author || '',
+      year: item.year || '', rating: item.rating || 0, cover: item.cover || '',
+      genres: item.genres || [], url: item.url || '', added: dayStamp()
+    });
+    return true;
+  }
+
+  function bookMarkButton(kind, item, label) {
+    const on = isBookMarked(kind, item);
+    const id = item && item.id ? item.id : '';
+    return '<button type="button" class="movie-mark' + (on ? ' is-on' : '') +
+      '" data-bmark="' + kind + '" data-id="' + esc(id) +
+      '" data-title="' + esc(item && item.title || '') +
+      '" aria-pressed="' + on + '">' +
+      (on ? '✓' : '＋') + ' ' + label + '</button>';
+  }
+
+  // 书架 ↔ 在线清单打通：书架书带键（或书名+作者命中）时，状态以在线清单为准；
+  // 旧书架条目（只有 状态=想读/读过、无键）首次打开时迁移进在线清单，避免两处状态打架。
+  function bookStatusOf(item) {
+    if (isBookMarked('read', item)) return 'read';
+    if (isBookMarked('wish', item)) return 'wish';
+    return item.status === 'read' || item.status === 'wish' ? item.status : '';
+  }
+
+  function migrateShelfMarks() {
+    let changed = false;
+    bookList().forEach(function (item) {
+      if (!item.status) return;
+      if (findBookMark(item)) {
+        // 在线清单已有记录：书架行不再重复存状态。
+        item.status = '';
+        changed = true;
+        return;
+      }
+      if (!item.key) return; // 无键的旧条目保留书架内状态，等下载/导入时补键
+      addBookMark(item.status, {
+        id: item.key, title: item.title, author: item.author, added: item.added || dayStamp()
+      });
+      item.status = '';
+      changed = true;
+    });
+    return changed;
+  }
+
+  function bookCounts() {
+    // 入口与清单徽标都按「同一本书只算一次」：读过优先，与 dedupeBookLibrary 同口径。
+    const readKeys = new Set();
+    let read = 0;
+    bookCollectionList('read').forEach(function (item) {
+      const key = item.id || BookRecord.bookMarkTitleKey(item);
+      if (!key || !readKeys.has(key)) { readKeys.add(key); read += 1; }
+    });
+    const wishKeys = new Set();
+    let wish = 0;
+    bookCollectionList('wish').forEach(function (item) {
+      const key = item.id || BookRecord.bookMarkTitleKey(item);
+      if (key && (readKeys.has(key) || wishKeys.has(key))) return;
+      wishKeys.add(key);
+      wish += 1;
+    });
+    return { total: bookList().length, wish: wish, read: read };
+  }
+
+  // 月 / 年归档：按加入日期前缀筛「读过的书」清单（与电影归档同口径）。
   function bookArchive(year, month) {
     const prefix = month ? year + '-' + pad2(month) : year + '-';
-    return bookList().filter(function (item) {
-      return item.status === 'read' && typeof item.added === 'string' &&
-        item.added.indexOf(prefix) === 0;
+    return bookCollectionList('read').filter(function (item) {
+      return typeof item.added === 'string' && item.added.indexOf(prefix) === 0;
     }).sort(function (a, b) {
       return String(b.added || '').localeCompare(String(a.added || ''));
     });
@@ -13325,8 +13534,8 @@
       const count = route.y ? bookArchive(route.y, scope === 'month' ? route.m : 0).length : 0;
       const label = scope === 'month' ? '本月读过的书' : '本年读过的书';
       entry.classList.toggle('has-movies', count > 0);
-      entry.title = label + ' · ' + count + ' 本 · 打开书架';
-      entry.setAttribute('aria-label', label + '，' + count + ' 本，打开书架');
+      entry.title = label + ' · ' + count + ' 本 · 打开读书';
+      entry.setAttribute('aria-label', label + '，' + count + ' 本，打开读书');
       return;
     }
     const counts = bookCounts();
@@ -13341,8 +13550,8 @@
     const label = scope === 'month' ? '本月读过的书' : '本年读过的书';
     return '<button type="button" class="expense-entry film-entry book-entry' +
       (count ? ' has-movies' : '') + '" data-books-open data-book-scope="' + scope +
-      '" aria-haspopup="dialog" title="' + label + ' · ' + count + ' 本 · 打开书架' +
-      '" aria-label="' + label + '，' + count + ' 本，打开书架">' + BOOK_ICON + '</button>';
+      '" aria-haspopup="dialog" title="' + label + ' · ' + count + ' 本 · 打开读书' +
+      '" aria-label="' + label + '，' + count + ' 本，打开读书">' + BOOK_ICON + '</button>';
   }
 
   function wireBookEntry(year, month, day) {
@@ -13388,9 +13597,23 @@
     refreshBookEntry();
   }
 
+  // 书架书的状态切换：有键走在线清单（与想读/读过页同一份数据）；
+  // 无键的旧条目仍写书架行内状态，等补键后由 migrateShelfMarks 迁移。
   function toggleBookStatus(item, status) {
-    item.status = item.status === status ? '' : status;
-    if (item.status === 'read' && !item.added) item.added = dayStamp();
+    const current = bookStatusOf(item);
+    if (item.key) {
+      if (current === status) {
+        removeBookMark({ id: item.key, title: item.title, author: item.author });
+      } else {
+        addBookMark(status, {
+          id: item.key, title: item.title, author: item.author,
+          added: item.added || dayStamp()
+        });
+      }
+    } else {
+      item.status = current === status ? '' : status;
+      if (item.status === 'read' && !item.added) item.added = dayStamp();
+    }
     markDirty();
     refreshBookEntry();
   }
@@ -13447,20 +13670,245 @@
   let bookShelfRefresh = null;
   let bookShelfImport = null;
 
+  /* ---- 在线书目详情弹层（推荐流 / 清单 / 归档共用，仿影片详情布局） ---- */
+
+  const BOOK_DETAIL_SHELL =
+    '<div class="movie-detail book-detail" id="book-detail" hidden>' +
+    '<div class="detail-bar"><button type="button" class="detail-back" data-detail-close>← 返回</button>' +
+    '<a class="detail-source" href="https://weread.qq.com/" target="_blank" rel="noopener noreferrer" ' +
+    'aria-label="在书源网站打开这本书"></a></div>' +
+    '<div class="detail-body" id="book-detail-body"></div>' +
+    '</div>';
+
+  // 推荐流已展示记录：跨会话持久保存（与找电影同思路），换一批不重复。
+  const BOOK_SEEN_KEY = 'life.book.seen';
+  let seenBooks = null;
+  let bookSeenTimer = 0;
+
+  function loadSeenBooks() {
+    if (seenBooks) return seenBooks;
+    seenBooks = new Set();
+    try {
+      const raw = JSON.parse(localStorage.getItem(BOOK_SEEN_KEY) || '[]');
+      if (Array.isArray(raw)) {
+        raw.forEach(function (key) { if (typeof key === 'string' && key) seenBooks.add(key); });
+      }
+    } catch (error) { /* 存储不可用：本次会话内仍然有效 */ }
+    return seenBooks;
+  }
+
+  function bookSeenKey(item) {
+    return item && item.id ? item.id : BookRecord.bookMarkTitleKey(item || {});
+  }
+
+  function bookSeen(item) {
+    const key = bookSeenKey(item);
+    return !!key && loadSeenBooks().has(key);
+  }
+
+  function rememberBook(item) {
+    const key = bookSeenKey(item);
+    if (!key || loadSeenBooks().has(key)) return;
+    loadSeenBooks().add(key);
+    clearTimeout(bookSeenTimer);
+    bookSeenTimer = setTimeout(function () {
+      try {
+        let list = Array.from(seenBooks);
+        if (list.length > 4000) list = list.slice(list.length - 4000);
+        localStorage.setItem(BOOK_SEEN_KEY, JSON.stringify(list));
+      } catch (error) { /* 存储满或隐私模式 */ }
+    }, 120);
+  }
+
+  // 推荐流排除：想读/读过清单 + 书架里已有的书（键或书名+作者宽松认同）。
+  function isBookSaved(item) {
+    if (!item) return false;
+    if (findBookMark(item)) return true;
+    return bookList().some(function (entry) {
+      if (item.id && entry.key === item.id) return true;
+      const ka = BookRecord.bookMarkTitleKey(entry);
+      return !!ka && ka === BookRecord.bookMarkTitleKey(item);
+    });
+  }
+
+  // ui 回调：onChange 在标记切换后刷新计数与当前视图；onGet 引导获取本书（归档页不提供）。
+  function setupBookDetail(overlay, onChange, onGet) {
+    const detail = overlay.querySelector('#book-detail');
+    const body = overlay.querySelector('#book-detail-body');
+    const sourceLink = overlay.querySelector('.book-detail .detail-source');
+    let current = null;
+
+    function close() {
+      detail.hidden = true;
+      body.innerHTML = '';
+      current = null;
+    }
+
+    function syncMarks() {
+      if (!current) return;
+      Array.prototype.forEach.call(body.querySelectorAll('[data-bmark]'), function (button) {
+        const on = isBookMarked(button.dataset.bmark, current);
+        button.classList.toggle('is-on', on);
+        button.setAttribute('aria-pressed', String(on));
+        button.textContent = (on ? '✓' : '＋') + ' ' +
+          (button.dataset.bmark === 'wish' ? '想读' : '读过');
+      });
+    }
+
+    function render(item) {
+      current = item;
+      BookSource.remember(item);
+      const score = item.rating ? item.rating.toFixed(1) : '';
+      const votes = item.votes ? item.votes.toLocaleString('zh-CN') + ' 人评分' : '';
+      const ratingLine = [score, item.ratingTitle || '', votes].filter(Boolean).join(' · ');
+      const shelfHit = bookList().filter(function (entry) {
+        return (item.id && entry.key === item.id) ||
+          (BookRecord.bookMarkTitleKey(entry) &&
+            BookRecord.bookMarkTitleKey(entry) === BookRecord.bookMarkTitleKey(item));
+      })[0];
+      const fact = function (label, value) {
+        return value ? '<div class="fact-row"><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>' : '';
+      };
+      const facts =
+        fact('作者', item.author) +
+        fact('出版年份', item.year) +
+        fact('出版社', item.publisher) +
+        fact('分类', (item.genres || []).join(' / ')) +
+        fact('在读人数', item.readingCount ? item.readingCount.toLocaleString('zh-CN') + ' 人' : '');
+      const external = item.url || BookSource.pageUrl(item);
+      if (sourceLink) {
+        sourceLink.href = external;
+        sourceLink.textContent = item.provider === 'openlibrary' ? 'OL ↗' : '微读 ↗';
+        sourceLink.setAttribute('aria-label', '在书源网站打开《' + (item.title || '') + '》');
+      }
+      body.innerHTML =
+        '<article class="movie-fiche book-fiche">' +
+        '<header class="fiche-hero is-plain">' +
+        '<div class="fiche-hero-inner">' +
+        '<div class="fiche-posterbox">' +
+        (item.cover
+          ? '<img class="fiche-poster" src="' + esc(item.cover) + '" alt="" decoding="async">'
+          : '<div class="fiche-poster is-plain">' + esc((item.title || '').slice(0, 4)) + '</div>') +
+        '</div>' +
+        '<div class="fiche-info">' +
+        '<p class="fiche-kicker">' + (item.provider === 'openlibrary' ? 'Open Library' : '微信读书') +
+        (item.year ? ' · ' + esc(item.year) : '') + '</p>' +
+        '<h2 class="fiche-title">' + esc(item.title || '') + '</h2>' +
+        (item.author ? '<p class="fiche-original">' + esc(item.author) + '</p>' : '') +
+        (ratingLine ? '<p class="fiche-meta">' + esc(ratingLine) + '</p>' : '') +
+        '<div class="movie-marks fiche-marks">' +
+        bookMarkButton('wish', item, '想读') + bookMarkButton('read', item, '读过') + '</div>' +
+        '<div class="fiche-links book-fiche-links">' +
+        (shelfHit
+          ? '<button type="button" class="btn btn-primary" data-bget="' + esc(item.id) + '">已在书架 · 去阅读</button>'
+          : onGet ? '<button type="button" class="btn btn-primary" data-bget="' + esc(item.id) + '">获取本书</button>' : '') +
+        '<a class="btn" href="' + esc(external) + '" target="_blank" rel="noopener noreferrer">' +
+        (item.provider === 'openlibrary' ? '在 Open Library 打开 ↗' : '在微信读书打开 ↗') + '</a>' +
+        '</div></div></div></header>' +
+        '<div class="fiche-body"><div class="fiche-main">' +
+        '<section class="fiche-section"><h3 class="fiche-label">内容简介</h3>' +
+        '<p class="fiche-overview">' + esc(item.overview || '这本书暂时没有简介。') + '</p></section>' +
+        '</div><aside class="fiche-side"><dl class="fiche-facts">' + facts + '</dl></aside></div>' +
+        '</article>';
+    }
+
+    function open(id, title) {
+      if (!id) return;
+      detail.hidden = false;
+      body.innerHTML = '<div class="detail-loading">' +
+        '<span class="detail-spinner"></span><span>正在读取书目资料…</span></div>';
+      const back = detail.querySelector('.detail-back');
+      if (back) back.focus();
+      const cached = BookSource.known(id) || findBookMark({ id: id, title: title || '' }) ||
+        { id: id, title: title || '' };
+      BookSource.detail(id, title).catch(function () {
+        if (cached && cached.title) return cached;
+        throw new Error('书目资料读取失败，可稍后重试');
+      }).then(function (item) {
+        if (detail.hidden) return;
+        render(item);
+      }).catch(function (error) {
+        if (detail.hidden) return;
+        body.innerHTML = '<p class="movie-empty">' +
+          esc(error && error.message ? error.message : '书目资料读取失败') + '</p>';
+      });
+    }
+
+    detail.addEventListener('click', function (event) {
+      if (event.target.closest('[data-detail-close]')) { close(); return; }
+      const mark = event.target.closest('[data-bmark]');
+      if (mark && current) {
+        toggleBookMark(mark.dataset.bmark, current);
+        dedupeBookLibrary();
+        markDirty();
+        syncMarks();
+        if (onChange) onChange(current);
+        return;
+      }
+      const get = event.target.closest('[data-bget]');
+      if (get && current && onGet) onGet(current);
+    });
+
+    return { open: open, close: close, isOpen: function () { return !detail.hidden; } };
+  }
+
+  // 在线书目卡片（推荐流 / 想读 / 读过 / 归档共用）。
+  function bookCardMarkup(item, opts) {
+    const options = opts || {};
+    const meta = [item.author, item.year,
+      options.added && item.added ? item.added + ' 收藏' : ''].filter(Boolean).join(' · ');
+    const open = ' data-bopen="' + esc(item.id) + '" data-title="' + esc(item.title) + '"';
+    return '<article class="movie-card book-online-card">' +
+      '<button type="button" class="movie-poster' + (item.cover ? '' : ' is-plain') + '"' + open +
+      ' aria-label="查看《' + esc(item.title) + '》的详情">' +
+      (item.cover
+        ? '<img class="movie-poster-img" src="' + esc(item.cover) + '" alt="" loading="lazy" decoding="async">'
+        : '') +
+      '<span class="movie-poster-fallback">' + esc((item.title || '').slice(0, 4)) + '</span>' +
+      (item.rating ? '<span class="movie-score">' + item.rating.toFixed(1) + '</span>' : '') +
+      '</button>' +
+      '<div class="movie-body"><h3 class="movie-name">' +
+      '<button type="button" class="movie-name-btn"' + open + '>' + esc(item.title) + '</button></h3>' +
+      (meta ? '<p class="movie-meta">' + esc(meta) + '</p>' : '') +
+      (options.marks === false ? '' :
+        '<div class="movie-marks">' + bookMarkButton('wish', item, '想读') +
+        bookMarkButton('read', item, '读过') + '</div>') +
+      (options.remove ? '<button type="button" class="movie-remove" data-bremove="' + esc(item.id) +
+        '" aria-label="从清单移除《' + esc(item.title) + '》">移除</button>' : '') +
+      '</div></article>';
+  }
+
+  const BOOK_RATING_MIN = { '9分以上': 9, '8分以上': 8, '7分以上': 7 };
+  const BOOK_DECADES = [
+    { label: '全部' },
+    { label: '2020年代', from: 2020, to: 2029 },
+    { label: '2010年代', from: 2010, to: 2019 },
+    { label: '2000年代', from: 2000, to: 2009 },
+    { label: '1990年代', from: 1990, to: 1999 },
+    { label: '更早', from: 1000, to: 1989 }
+  ];
+  const BOOK_LIB_SORTS = [
+    { value: 'added', label: '收藏时间' },
+    { value: 'rating', label: '评分最高' },
+    { value: 'year', label: '出版年份' },
+    { value: 'title', label: '书名' }
+  ];
+
   function openBookModal(scope) {
     if (document.querySelector('.expense-modal')) return;
     if (!window.BookRecord || !window.BookLocal) return;
+    if (dedupeBookLibrary() || migrateShelfMarks()) markDirty();
 
+    const archiveMode = scope === 'month' || scope === 'year';
+    const route = parseRoute();
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal movie-modal book-modal';
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'book-title');
-    const archiveMode = scope === 'month' || scope === 'year';
-    const route = parseRoute();
     const heading = archiveMode
       ? (scope === 'month' ? '本月读过的书' : '本年读过的书')
-      : '书架';
+      : '今天想读点什么？';
     overlay.innerHTML =
       '<div class="expense-sheet movie-sheet book-sheet">' +
       '<div class="movie-head"><div class="movie-head-title">' +
@@ -13469,14 +13917,54 @@
       '<p class="sub"><span id="book-count-note"></span></p>' +
       '</div><div class="movie-head-actions">' +
       (archiveMode ? '' :
+        '<button type="button" class="collection-entry" data-blib="shelf" aria-pressed="false" ' +
+        'aria-label="书架"><span class="collection-text">书架</span>' +
+        '<span class="collection-short">书架</span> <b data-blib-count="shelf">0</b></button>' +
+        '<button type="button" class="collection-entry" data-blib="wish" aria-pressed="false" ' +
+        'aria-label="想读的书"><span class="collection-text">想读的书</span>' +
+        '<span class="collection-short">想读</span> <b data-blib-count="wish">0</b></button>' +
+        '<button type="button" class="collection-entry" data-blib="read" aria-pressed="false" ' +
+        'aria-label="读过的书"><span class="collection-text">读过的书</span>' +
+        '<span class="collection-short">读过</span> <b data-blib-count="read">0</b></button>') +
+      '<button type="button" class="expense-close book-close" aria-label="关闭读书">×</button>' +
+      '</div></div>' +
+      '<div class="movie-scroll book-scroll" id="book-scroll">' +
+      (archiveMode ? '<div class="movie-grid book-grid" id="book-archive-grid"></div>' :
+        '<div class="book-find" id="book-find">' +
+        '<div class="movie-controls book-controls" id="book-find-controls">' +
+        '<div class="movie-toolbar">' +
+        '<label class="movie-search"><svg viewBox="0 0 24 24" aria-hidden="true">' +
+        '<circle cx="11" cy="11" r="6.4"/><path d="m16 16 4 4"/></svg>' +
+        '<input id="book-find-search" type="search" placeholder="搜索书名、作者" autocomplete="off" ' +
+        'enterkeyhint="search" aria-label="搜索在线书目"></label>' +
+        '<label class="movie-sort"><span>排序</span><select id="book-sort" aria-label="排序方式"></select></label>' +
+        '<button type="button" class="movie-shuffle" id="book-shuffle" title="换一批图书">' +
+        '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.6"/>' +
+        '<path d="M20 5v6h-6"/></svg>换一批</button></div>' +
+        '<div class="movie-filters">' +
+        '<div class="filter-row"><span class="filter-label">分类</span>' +
+        '<div class="filter-chips" id="book-cat-chips"></div></div>' +
+        '<div class="filter-row"><span class="filter-label">评分</span>' +
+        '<div class="filter-chips" id="book-rating-chips"></div></div>' +
+        '<div class="filter-row" id="book-decade-row" hidden><span class="filter-label">年代</span>' +
+        '<div class="filter-chips" id="book-decade-chips"></div></div>' +
+        '</div></div>' +
+        '<p class="movie-count" id="book-find-count" role="status" aria-live="polite"></p>' +
+        '<div class="movie-grid" id="book-find-grid"></div>' +
+        '<div class="movie-foot"><button type="button" class="movie-more" id="book-more" hidden>加载更多</button></div>' +
+        '</div>' +
+        '<div class="book-library" id="book-library" hidden>' +
+        '<div class="book-lib-bar"><button type="button" class="btn btn-sm" data-bhome>‹ 返回推荐</button>' +
+        '<span id="book-lib-note"></span></div>' +
+        '<div class="movie-grid" id="book-lib-grid"></div>' +
+        '</div>' +
+        '<div class="book-shelf-view" id="book-shelf" hidden>' +
+        '<div class="book-lib-bar"><button type="button" class="btn btn-sm" data-bhome>‹ 返回推荐</button>' +
         '<button type="button" class="btn btn-sm" id="book-import-btn">导入书籍</button>' +
         '<button type="button" class="btn btn-sm" id="book-url-btn">直链下载</button>' +
         '<button type="button" class="btn btn-sm" id="book-sources-btn" aria-expanded="false">书源</button>' +
-        '<button type="button" class="btn btn-sm" id="book-pair-btn" aria-expanded="false">设备配对</button>') +
-      '<button type="button" class="expense-close book-close" aria-label="关闭书架">×</button>' +
-      '</div></div>' +
-      '<div class="movie-scroll book-scroll">' +
-      (archiveMode ? '' :
+        '<button type="button" class="btn btn-sm" id="book-pair-btn" aria-expanded="false">设备配对</button></div>' +
+        '<p class="book-shelf-note" id="book-shelf-note"></p>' +
         '<div class="book-urlpanel" id="book-urlpanel" hidden>' +
         '<p class="book-panel-title">直链下载</p>' +
         '<p class="book-panel-text">粘贴 EPUB/PDF/MOBI/AZW3/FB2/CBZ/TXT/MD 的直链。下载成功后链接会保存在该书的书目行里，' +
@@ -13519,32 +14007,369 @@
         '<div class="movie-toolbar">' +
         '<label class="movie-search"><svg viewBox="0 0 24 24" aria-hidden="true">' +
         '<circle cx="11" cy="11" r="6.4"/><path d="m16 16 4 4"/></svg>' +
-        '<input id="book-search" type="search" placeholder="搜索书名、作者" autocomplete="off" ' +
+        '<input id="book-search" type="search" placeholder="搜索书架书名、作者" autocomplete="off" ' +
         'enterkeyhint="search" aria-label="搜索书架"></label>' +
         '</div></div>' +
-        '<p class="book-import-status" id="book-import-status" role="status" aria-live="polite" hidden></p>') +
-      '<div class="movie-grid book-grid" id="book-grid"></div>' +
+        '<p class="book-import-status" id="book-import-status" role="status" aria-live="polite" hidden></p>' +
+        '<div class="movie-grid book-grid" id="book-grid"></div>' +
+        '</div>') +
       '</div>' +
+      BOOK_DETAIL_SHELL +
       '<input id="book-file-input" type="file" hidden multiple ' +
       'accept=".epub,.pdf,.mobi,.azw3,.fb2,.cbz,.txt,.md">' +
       '</div>';
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
 
-    const grid = overlay.querySelector('#book-grid');
+    const scrollEl = overlay.querySelector('#book-scroll');
     const countNote = overlay.querySelector('#book-count-note');
+    const closeButton = overlay.querySelector('.book-close');
+    let observer = null; // 归档模式提前 return，声明必须先于 close() 可能被调用的时点
+
+    /* ---- 视图切换：find 推荐首页 / shelf 书架 / wish·read 在线清单 ---- */
+    let view = archiveMode ? 'archive' : 'find';
+    const findEl = overlay.querySelector('#book-find');
+    const libraryEl = overlay.querySelector('#book-library');
+    const shelfEl = overlay.querySelector('#book-shelf');
+    const detailUi = setupBookDetail(overlay, function () {
+      renderLibButtons();
+      refreshBookEntry();
+      if (view === 'wish' || view === 'read') renderLibrary();
+      if (view === 'shelf') render();
+      if (view === 'find' && !filters.query.trim()) {
+        // 刚标记的书不再留在推荐流里（与找电影同口径）。
+        const id = detailUi.currentId;
+        if (id) {
+          const card = findGrid.querySelector('[data-bopen="' + id + '"]');
+          if (card) {
+            const article = card.closest('.movie-card');
+            if (article) article.remove();
+          }
+          feed.items = feed.items.filter(function (item) { return item.id !== id; });
+        }
+      }
+    }, archiveMode ? null : function (item) {
+      const shelfHit = bookList().filter(function (entry) {
+        return (item.id && entry.key === item.id) ||
+          (BookRecord.bookMarkTitleKey(entry) &&
+            BookRecord.bookMarkTitleKey(entry) === BookRecord.bookMarkTitleKey(item));
+      })[0];
+      detailUi.close();
+      openShelf();
+      if (shelfHit) {
+        openBookReader(shelfHit);
+        return;
+      }
+      // 引导到现有获取管线：打开直链面板并提示（微信读书不提供正文下载）。
+      const urlPanel = overlay.querySelector('#book-urlpanel');
+      const urlHint = overlay.querySelector('#book-url-hint');
+      if (urlPanel && urlPanel.hidden) overlay.querySelector('#book-url-btn').click();
+      if (urlHint) {
+        urlHint.textContent = '想读《' + item.title + '》：粘贴它的 EPUB/PDF 直链下载入架，' +
+          '或用「书源」浏览 OPDS 目录、本地导入；也可点详情页的「在微信读书打开」在线阅读。';
+      }
+    });
+    const originalOpen = detailUi.open;
+    detailUi.open = function (id, title) {
+      detailUi.currentId = id;
+      originalOpen(id, title);
+    };
+
+    function renderLibButtons() {
+      if (archiveMode) return;
+      const counts = bookCounts();
+      const values = { shelf: bookList().length, wish: counts.wish, read: counts.read };
+      Array.prototype.forEach.call(overlay.querySelectorAll('[data-blib]'), function (button) {
+        const kind = button.dataset.blib;
+        const on = view === kind;
+        button.classList.toggle('is-active', on);
+        button.setAttribute('aria-pressed', String(on));
+        const badge = button.querySelector('[data-blib-count]');
+        if (badge) badge.textContent = String(values[kind] || 0);
+      });
+    }
+
+    function showView(next) {
+      view = next;
+      if (findEl) findEl.hidden = next !== 'find';
+      if (libraryEl) libraryEl.hidden = next !== 'wish' && next !== 'read';
+      if (shelfEl) shelfEl.hidden = next !== 'shelf';
+      renderLibButtons();
+      if (scrollEl) scrollEl.scrollTop = 0;
+    }
+
+    function goHome() {
+      if (archiveMode) return;
+      showView('find');
+      applySortOptions();
+      if (!feed.items.length && !feed.loading && feed.online === true) resetFeed();
+      renderFindStatus();
+    }
+
+    function openShelf() {
+      showView('shelf');
+      render();
+      refreshPresence();
+    }
+
+    function openLibrary(kind) {
+      showView(kind);
+      applySortOptions();
+      renderLibrary();
+    }
+
+    /* ---- 推荐流（仿找电影：随机深页 + 已收藏/已展示排除 + 换一批） ---- */
+    const filters = { category: '全部', rating: '全部', decade: '全部', sort: 'default', query: '' };
+    const feed = {
+      online: null, items: [], shown: {}, page: 1, searchIdx: 0,
+      hasMore: true, loading: false, token: 0, error: '', note: ''
+    };
+    const findGrid = overlay.querySelector('#book-find-grid');
+    const findCount = overlay.querySelector('#book-find-count');
+    const moreButton = overlay.querySelector('#book-more');
+    const findSearch = overlay.querySelector('#book-find-search');
+    const sortSelect = overlay.querySelector('#book-sort');
+    const shuffleButton = overlay.querySelector('#book-shuffle');
+
+    function chipRow(attr, values, active) {
+      return values.map(function (value) {
+        const on = value === active;
+        return '<button type="button" class="filter-chip' + (on ? ' is-active' : '') +
+          '" data-' + attr + '="' + esc(value) + '" aria-pressed="' + on + '">' + esc(value) + '</button>';
+      }).join('');
+    }
+
+    function renderFilterChips() {
+      if (archiveMode) return;
+      const catEl = overlay.querySelector('#book-cat-chips');
+      const cats = ['全部'].concat(window.BookSource ? BookSource.categories() : []);
+      if (cats.indexOf(filters.category) < 0) filters.category = '全部';
+      catEl.innerHTML = chipRow('bcat', cats, filters.category);
+      overlay.querySelector('#book-rating-chips').innerHTML =
+        chipRow('brating', ['全部'].concat(Object.keys(BOOK_RATING_MIN)), filters.rating);
+      // 年代筛选只有 Open Library 有可靠的首版年份字段（微信读书不提供，如实不显示）。
+      const ol = window.BookSource && BookSource.state().provider === 'openlibrary';
+      overlay.querySelector('#book-decade-row').hidden = !ol;
+      overlay.querySelector('#book-decade-chips').innerHTML =
+        chipRow('bdecade', BOOK_DECADES.map(function (item) { return item.label; }), filters.decade);
+    }
+
+    function feedSortOptions() {
+      const ol = window.BookSource && BookSource.state().provider === 'openlibrary';
+      return [
+        { value: 'default', label: '综合排序' },
+        { value: 'rating', label: '评分最高' },
+        ol ? { value: 'new', label: '最新收录' } : { value: 'hot', label: '在读最多' }
+      ];
+    }
+
+    function applySortOptions() {
+      if (!sortSelect) return;
+      const list = view === 'wish' || view === 'read' ? BOOK_LIB_SORTS : feedSortOptions();
+      const values = list.map(function (item) { return item.value; });
+      if (values.indexOf(filters.sort) < 0) filters.sort = list[0].value;
+      sortSelect.innerHTML = list.map(function (item) {
+        return '<option value="' + esc(item.value) + '">' + esc(item.label) + '</option>';
+      }).join('');
+      sortSelect.value = filters.sort;
+      shuffleButton.hidden = view !== 'find';
+      const controls = overlay.querySelector('#book-find-controls');
+      // 清单页共用搜索与筛选条：把控制条挪进当前视图顶部。
+      if (view === 'wish' || view === 'read') libraryEl.insertBefore(controls, libraryEl.querySelector('.movie-grid'));
+      else findEl.insertBefore(controls, findEl.firstChild);
+    }
+
+    function requestPage() {
+      if (feed.online !== true || !window.BookSource) {
+        return Promise.resolve({ items: [], hasMore: false, offline: true });
+      }
+      const keyword = filters.query.trim();
+      const decade = BOOK_DECADES.filter(function (item) { return item.label === filters.decade; })[0] || {};
+      const payload = {
+        q: keyword,
+        category: filters.category === '全部' ? '' : filters.category,
+        minRating: BOOK_RATING_MIN[filters.rating] || 0,
+        sort: filters.sort,
+        from: decade.from,
+        to: decade.to,
+        page: feed.page,
+        idx: feed.searchIdx
+      };
+      return keyword ? BookSource.search(payload) : BookSource.discover(payload);
+    }
+
+    function renderFindStatus() {
+      if (view !== 'find' || !findCount) return;
+      let show = true;
+      if (feed.error) {
+        findCount.innerHTML = '<span class="movie-error">' + esc(feed.error) +
+          '</span><button type="button" class="movie-retry" data-bretry>重试</button>';
+      } else if (feed.loading && !feed.items.length) {
+        findCount.textContent = '正在加载书库…';
+      } else if (feed.online === null) {
+        findCount.textContent = '正在连接书源…';
+      } else if (feed.online !== true) {
+        const state = window.BookSource ? BookSource.state() : { error: '' };
+        findCount.innerHTML = '<span class="movie-offline">书源没连上：' +
+          esc(state.error || '网络异常') + '。书架 / 想读 / 读过仍可离线使用。</span>' +
+          '<button type="button" class="movie-retry" data-bstart>重新检测</button>';
+      } else if (!feed.items.length) {
+        findCount.textContent = feed.note || '没有符合条件的书，换个筛选条件或关键词试试。';
+      } else if (feed.note) {
+        findCount.innerHTML = '<span class="movie-note">' + esc(feed.note) + '</span>';
+      } else {
+        show = false;
+        findCount.innerHTML = '';
+      }
+      findCount.hidden = !show;
+      moreButton.hidden = !feed.hasMore || !!feed.error || feed.online !== true;
+      moreButton.disabled = feed.loading;
+      moreButton.textContent = feed.loading ? '加载中…' : '加载更多';
+    }
+
+    function skeleton() {
+      findGrid.innerHTML = new Array(9).join('<div class="movie-skeleton" aria-hidden="true"></div>');
+    }
+
+    function clearSkeleton() {
+      Array.prototype.forEach.call(findGrid.querySelectorAll('.movie-skeleton'), function (node) {
+        node.remove();
+      });
+    }
+
+    function fetchChunk(token, remaining) {
+      const used = {};
+      feed.items.forEach(function (item) { used[item.id] = true; });
+      return requestPage().then(function (page) {
+        if (token !== feed.token) return { items: [], hasMore: false };
+        const items = Array.isArray(page.items) ? page.items : [];
+        const hideSaved = !filters.query.trim();
+        const visible = items.filter(function (item) {
+          if (!item || !item.id || used[item.id] || feed.shown[item.id]) return false;
+          if (hideSaved && (isBookSaved(item) || bookSeen(item))) return false;
+          used[item.id] = true;
+          return true;
+        });
+        visible.forEach(function (item) {
+          feed.shown[item.id] = true;
+          rememberBook(item);
+        });
+        feed.page = page.nextIdx || feed.page + 1;
+        feed.searchIdx = page.nextIdx || feed.searchIdx + 20;
+        feed.hasMore = !!page.hasMore && items.length > 0;
+        feed.note = page.note || '';
+        if (!visible.length && remaining > 0 && feed.hasMore) {
+          return fetchChunk(token, remaining - 1);
+        }
+        return { items: visible, hasMore: feed.hasMore };
+      });
+    }
+
+    function loadMore() {
+      if (feed.loading || !feed.hasMore || feed.error || feed.online !== true) return;
+      const token = feed.token;
+      const isFirst = !feed.items.length;
+      feed.loading = true;
+      renderFindStatus();
+      fetchChunk(token, isFirst ? 6 : 3).then(function (result) {
+        if (token !== feed.token) return;
+        feed.loading = false;
+        feed.items = feed.items.concat(result.items);
+        clearSkeleton();
+        if (result.items.length) {
+          findGrid.insertAdjacentHTML('beforeend', result.items.map(function (item) {
+            return bookCardMarkup(item);
+          }).join(''));
+        }
+        renderFindStatus();
+      }).catch(function (error) {
+        if (token !== feed.token) return;
+        feed.loading = false;
+        feed.error = '加载失败：' + (error && error.message ? error.message : '网络异常');
+        renderFindStatus();
+      });
+    }
+
+    function resetFeed() {
+      feed.token += 1;
+      feed.items = [];
+      const keyword = filters.query.trim();
+      // 搜索从第 1 页 / idx 0 开始；推荐流随机取页（榜单页与各分类深页轮换）。
+      feed.page = keyword ? 1 : 1 + Math.floor(Math.random() *
+        Math.max(1, window.BookSource ? BookSource.maxPage() : 1));
+      feed.searchIdx = 0;
+      feed.hasMore = true;
+      feed.loading = false;
+      feed.error = '';
+      feed.note = '';
+      findGrid.innerHTML = '';
+      skeleton();
+      renderFindStatus();
+      scrollEl.scrollTop = 0;
+      loadMore();
+    }
+
+    // 换一批：不动用户选的筛选条件，随机换页并排除已展示 / 已收藏。
+    function shuffleFeed() {
+      if (feed.loading || feed.online !== true) return;
+      resetFeed();
+    }
+
+    /* ---- 想读 / 读过清单页 ---- */
+    const libGrid = overlay.querySelector('#book-lib-grid');
+    const libNote = overlay.querySelector('#book-lib-note');
+
+    function libraryFiltered() {
+      const needle = filters.query.trim().toLowerCase();
+      const minRating = BOOK_RATING_MIN[filters.rating] || 0;
+      let list = bookCollectionList(view).filter(function (item) {
+        if (filters.category !== '全部' && (item.genres || []).indexOf(filters.category) < 0) return false;
+        if (minRating && !((item.rating || 0) >= minRating)) return false;
+        if (needle && (item.title + ' ' + item.author).toLowerCase().indexOf(needle) < 0) return false;
+        return true;
+      });
+      const sort = filters.sort;
+      list = list.slice().sort(function (a, b) {
+        if (sort === 'rating') return (b.rating || 0) - (a.rating || 0);
+        if (sort === 'year') return String(b.year || '').localeCompare(String(a.year || ''));
+        if (sort === 'title') return String(a.title || '').localeCompare(String(b.title || ''), 'zh-Hans-CN');
+        return String(b.added || '').localeCompare(String(a.added || ''));
+      });
+      return list;
+    }
+
+    function renderLibrary() {
+      if (view !== 'wish' && view !== 'read') return;
+      if (dedupeBookLibrary()) {
+        markDirty();
+        renderLibButtons();
+        refreshBookEntry();
+      }
+      const all = bookCollectionList(view);
+      const list = libraryFiltered();
+      libNote.textContent = view === 'wish' ? '想读 ' + all.length + ' 本' : '读过 ' + all.length + ' 本';
+      libGrid.innerHTML = list.length
+        ? list.map(function (item) { return bookCardMarkup(item, { remove: true, added: true }); }).join('')
+        : '<p class="movie-empty">' + (all.length
+          ? '没有符合条件的书，换个关键词或筛选条件试试。'
+          : view === 'wish'
+            ? '还没有想读的书 · 在推荐流或详情里点「＋ 想读」把书存进来。'
+            : '还没有读过的书 · 在推荐流或详情里点「＋ 读过」记录一下。') + '</p>';
+    }
+
+    /* ---- 书架（原有全部功能：导入 / 直链 / 书源 / 配对 / 阅读进度） ---- */
+    const grid = overlay.querySelector('#book-grid');
+    const shelfNote = overlay.querySelector('#book-shelf-note');
     const searchInput = overlay.querySelector('#book-search');
     const feedEl = overlay.querySelector('#book-feed');
-    const controlsEl = overlay.querySelector('.book-controls');
+    const controlsEl = shelfEl ? shelfEl.querySelector('.book-controls') : null;
     const importStatus = overlay.querySelector('#book-import-status');
     let present = new Set();
 
     function currentList() {
-      let list = archiveMode
-        ? bookArchive(route.y, scope === 'month' ? route.m : 0)
-        : bookList().slice().sort(function (a, b) {
-          return String(b.added || '').localeCompare(String(a.added || ''));
-        });
+      let list = bookList().slice().sort(function (a, b) {
+        return String(b.added || '').localeCompare(String(a.added || ''));
+      });
       const needle = searchInput ? searchInput.value.trim().toLowerCase() : '';
       if (needle) {
         list = list.filter(function (item) {
@@ -13556,14 +14381,14 @@
 
     function cardHtml(item) {
       const missing = !present.has(item.hash + '.' + item.ext);
+      const status = bookStatusOf(item);
       const meta = [item.author, item.ext.toUpperCase(),
         item.progress ? '读到 ' + item.progress + '%' : ''].filter(Boolean).join(' · ');
       const actions =
         (missing && item.source ? '<button type="button" class="book-redl" data-book-redl="' + esc(item.hash) + '">重新下载</button>' : '') +
         (missing ? '<button type="button" class="book-redl" data-book-pull="' + esc(item.hash) + '">设备拉取</button>' : '') +
-        (archiveMode ? '' :
-          '<button type="button" class="movie-remove" data-book-remove="' + esc(item.hash) +
-          '" aria-label="从书架删除《' + esc(item.title) + '》">删除</button>');
+        '<button type="button" class="movie-remove" data-book-remove="' + esc(item.hash) +
+        '" aria-label="从书架删除《' + esc(item.title) + '》">删除</button>';
       return '<article class="movie-card book-card" data-book="' + esc(item.hash) + '">' +
         '<button type="button" class="movie-poster is-plain book-cover" data-book-open="' + esc(item.hash) +
         '" aria-label="阅读《' + esc(item.title) + '》">' +
@@ -13576,11 +14401,10 @@
         esc(item.title) + '</button></h3>' +
         (meta ? '<p class="movie-meta">' + esc(meta) + '</p>' : '') +
         '<div class="movie-marks book-marks">' +
-        (archiveMode ? '' :
-          '<button type="button" class="movie-mark' + (item.status === 'wish' ? ' is-on' : '') +
-          '" data-book-wish="' + esc(item.hash) + '" aria-pressed="' + (item.status === 'wish') + '">想读</button>' +
-          '<button type="button" class="movie-mark' + (item.status === 'read' ? ' is-on' : '') +
-          '" data-book-read="' + esc(item.hash) + '" aria-pressed="' + (item.status === 'read') + '">读过</button>') +
+        '<button type="button" class="movie-mark' + (status === 'wish' ? ' is-on' : '') +
+        '" data-book-wish="' + esc(item.hash) + '" aria-pressed="' + (status === 'wish') + '">想读</button>' +
+        '<button type="button" class="movie-mark' + (status === 'read' ? ' is-on' : '') +
+        '" data-book-read="' + esc(item.hash) + '" aria-pressed="' + (status === 'read') + '">读过</button>' +
         '</div>' +
         (actions ? '<div class="book-card-actions">' + actions + '</div>' : '') +
         '</div></article>';
@@ -13633,17 +14457,14 @@
     });
 
     function render() {
+      if (archiveMode || !grid) return;
       const list = currentList();
       const counts = bookCounts();
-      countNote.textContent = archiveMode
-        ? list.length + ' 本'
-        : '共 ' + counts.total + ' 本 · 想读 ' + counts.wish + ' · 读过 ' + counts.read +
-          ' · 书本体存本机 ' + BookLocal.dirName() + '/（书在 ebooks/、封面在 pictures/），元数据随 MD 同步';
+      shelfNote.textContent = '共 ' + counts.total + ' 本 · 想读 ' + counts.wish + ' · 读过 ' + counts.read +
+        ' · 书本体存本机 ' + BookLocal.dirName() + '/（书在 ebooks/、封面在 pictures/），元数据随 MD 同步';
       grid.innerHTML = list.length
         ? list.map(cardHtml).join('')
-        : '<p class="movie-empty">' + (archiveMode
-          ? '这个时间段还没有标记读过的书。'
-          : '书架还是空的 · 点「导入书籍」选本地文件，或把文件拖进本页，或用「直链下载」/「书源」获取。') + '</p>';
+        : '<p class="movie-empty">书架还是空的 · 点「导入书籍」选本地文件，或把文件拖进本页，或用「直链下载」/「书源」获取。</p>';
       // 封面异步补：不阻塞首屏渲染。
       list.forEach(function (item) {
         if (!item.cover) return;
@@ -13663,17 +14484,22 @@
       });
     }
     bookShelfRefresh = render;
-    bookShelfImport = archiveMode ? null : importBookFiles;
+    bookShelfImport = archiveMode ? null : function (files) {
+      openShelf();
+      importBookFiles(files);
+    };
 
     function refreshPresence() {
       BookLocal.listPresent(true).then(function (set) {
         present = set;
-        if (overlay.isConnected) render();
+        if (overlay.isConnected && view === 'shelf') render();
       }).catch(function () { /* 按缺失渲染 */ });
     }
 
+    /* ---- 关闭 / 返回层级：详情 → OPDS → 二级页 → 关闭模块 ---- */
     function close() {
       if (!overlay.isConnected) return;
+      if (observer) observer.disconnect();
       overlay.remove();
       document.body.classList.remove('modal-open');
       document.removeEventListener('keydown', onKey);
@@ -13684,19 +14510,24 @@
       const entry = app.querySelector('[data-books-open]');
       if (entry) entry.focus();
     }
+    function back() {
+      if (detailUi.isOpen()) { detailUi.close(); return; }
+      if (feedEl && !feedEl.hidden) { exitFeed(); return; }
+      if (!archiveMode && view !== 'find') { goHome(); return; }
+      close();
+    }
     function onKey(event) {
       if (event.key !== 'Escape') return;
       if (window.BookReader && BookReader.isOpen()) return; // 阅读器自己处理 Esc
       event.preventDefault();
-      if (feedEl && !feedEl.hidden) { exitFeed(); return; }
-      close();
+      back();
     }
     document.addEventListener('keydown', onKey);
     window.addEventListener('hashchange', close);
     overlay.addEventListener('click', function (event) {
       if (event.target === overlay) close();
     });
-    overlay.querySelector('.book-close').addEventListener('click', close);
+    closeButton.addEventListener('click', back);
     if (searchInput) searchInput.addEventListener('input', render);
 
     /* ---- 导入 / 直链 / 进度提示 ---- */
@@ -13719,7 +14550,7 @@
           showImportStatus(label ? '正在导入 ' + (done + 1) + '/' + total + '：' + label : '');
         });
         res.added.forEach(addBookItem);
-        if (res.added.length) { markDirty(); refreshBookEntry(); }
+        if (res.added.length) { markDirty(); refreshBookEntry(); renderLibButtons(); }
         refreshPresence();
         const bits = [];
         if (res.added.length) bits.push('入架 ' + res.added.length + ' 本');
@@ -13773,6 +14604,7 @@
         event.stopPropagation();
         dropDepth = 0;
         overlay.classList.remove('is-drop');
+        openShelf();
         importBookFiles(Array.from(event.dataTransfer.files || []));
       });
     }
@@ -13797,6 +14629,7 @@
       addBookItem(res.item);
       markDirty();
       refreshBookEntry();
+      renderLibButtons();
       refreshPresence();
       return '已入架：《' + res.item.title + '》';
     }
@@ -14051,18 +14884,18 @@
       }
     });
 
-    /* ---- 书卡交互 ---- */
-    grid.addEventListener('click', async function (event) {
+    /* ---- 书卡交互（书架） ---- */
+    if (grid) grid.addEventListener('click', async function (event) {
       const wish = event.target.closest('[data-book-wish]');
       if (wish) {
         const item = findBook(wish.dataset.bookWish);
-        if (item) { toggleBookStatus(item, 'wish'); render(); }
+        if (item) { toggleBookStatus(item, 'wish'); render(); renderLibButtons(); }
         return;
       }
       const read = event.target.closest('[data-book-read]');
       if (read) {
         const item = findBook(read.dataset.bookRead);
-        if (item) { toggleBookStatus(item, 'read'); render(); }
+        if (item) { toggleBookStatus(item, 'read'); render(); renderLibButtons(); }
         return;
       }
       const remove = event.target.closest('[data-book-remove]');
@@ -14072,6 +14905,7 @@
         if (!window.confirm('从书架删除《' + item.title + '》？书目行（含来源链接）与本机独占文件一并删除。')) return;
         await removeBook(item);
         render();
+        renderLibButtons();
         return;
       }
       const redl = event.target.closest('[data-book-redl]');
@@ -14130,10 +14964,189 @@
       }
     });
 
-    render();
-    refreshPresence();
-    const first = overlay.querySelector(archiveMode ? '.book-close' : '#book-import-btn');
-    if (first) first.focus();
+    /* ---- 归档模式（月 / 年入口）：极简列表 + 详情 ---- */
+    if (archiveMode) {
+      const archiveGrid = overlay.querySelector('#book-archive-grid');
+      const renderArchive = function () {
+        const list = bookArchive(route.y, scope === 'month' ? route.m : 0);
+        countNote.textContent = list.length + ' 本';
+        archiveGrid.innerHTML = list.length
+          ? list.map(function (item) { return bookCardMarkup(item, { marks: false }); }).join('')
+          : '<p class="movie-empty">这个时间段还没有标记读过的书。</p>';
+      };
+      archiveGrid.addEventListener('click', function (event) {
+        const open = event.target.closest('[data-bopen]');
+        if (open) detailUi.open(open.dataset.bopen, open.dataset.title);
+      });
+      renderArchive();
+      closeButton.focus();
+      return;
+    }
+
+    /* ---- 推荐流 / 清单交互 ---- */
+    overlay.addEventListener('click', function (event) {
+      const home = event.target.closest('[data-bhome]');
+      if (home) { goHome(); return; }
+      const lib = event.target.closest('[data-blib]');
+      if (lib) {
+        const kind = lib.dataset.blib;
+        if (view === kind) { goHome(); return; }
+        if (kind === 'shelf') openShelf();
+        else openLibrary(kind);
+        return;
+      }
+      const chip = event.target.closest('.filter-chip');
+      if (chip) {
+        const type = chip.dataset.bcat ? 'category'
+          : chip.dataset.brating ? 'rating' : 'decade';
+        filters[type] = chip.textContent;
+        const row = chip.parentNode;
+        Array.prototype.forEach.call(row.children, function (item) {
+          const on = item === chip;
+          item.classList.toggle('is-active', on);
+          item.setAttribute('aria-pressed', String(on));
+        });
+        if (view === 'wish' || view === 'read') renderLibrary();
+        else if (view === 'find') resetFeed();
+        return;
+      }
+      const retry = event.target.closest('[data-bretry]');
+      if (retry) {
+        feed.error = '';
+        loadMore();
+        return;
+      }
+      const start = event.target.closest('[data-bstart]');
+      if (start) {
+        start.disabled = true;
+        start.textContent = '正在检测…';
+        BookSource.retry().then(function (available) {
+          if (!overlay.isConnected) return;
+          feed.online = available;
+          renderFilterChips();
+          applySortOptions();
+          updateSourceNote();
+          if (available) resetFeed();
+          else {
+            start.disabled = false;
+            start.textContent = '仍然连不上，再试一次';
+            renderFindStatus();
+          }
+        });
+        return;
+      }
+      const mark = event.target.closest('[data-bmark]');
+      if (mark && !mark.closest('.book-detail')) {
+        const id = mark.dataset.id;
+        const item = (window.BookSource && BookSource.known(id)) ||
+          findBookMark({ id: id, title: mark.dataset.title || '' }) ||
+          { id: id, title: mark.dataset.title || '' };
+        const added = toggleBookMark(mark.dataset.bmark, item);
+        dedupeBookLibrary();
+        markDirty();
+        renderLibButtons();
+        refreshBookEntry();
+        if (view === 'wish' || view === 'read') renderLibrary();
+        else if (view === 'find') {
+          // 同步同一本书在所有卡片上的按钮状态。
+          Array.prototype.forEach.call(findGrid.querySelectorAll('[data-bmark][data-id="' + id + '"]'),
+            function (button) {
+              const on = isBookMarked(button.dataset.bmark, item);
+              button.classList.toggle('is-on', on);
+              button.setAttribute('aria-pressed', String(on));
+              button.textContent = (on ? '✓' : '＋') + ' ' +
+                (button.dataset.bmark === 'wish' ? '想读' : '读过');
+            });
+          if (added && !filters.query.trim()) {
+            const card = mark.closest('.movie-card');
+            if (card) card.remove();
+            feed.items = feed.items.filter(function (entry) { return entry.id !== id; });
+            renderFindStatus();
+          }
+        }
+        return;
+      }
+      const remove = event.target.closest('[data-bremove]');
+      if (remove) {
+        const item = findBookMark({ id: remove.dataset.bremove });
+        if (item) removeBookMark(item);
+        markDirty();
+        renderLibButtons();
+        renderLibrary();
+        refreshBookEntry();
+        return;
+      }
+      const open = event.target.closest('[data-bopen]');
+      if (open) detailUi.open(open.dataset.bopen, open.dataset.title);
+    });
+
+    let searchTimer = 0;
+    findSearch.addEventListener('input', function () {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(function () {
+        filters.query = findSearch.value;
+        if (view === 'wish' || view === 'read') renderLibrary();
+        else if (view === 'find') resetFeed();
+      }, 250);
+    });
+    sortSelect.addEventListener('change', function () {
+      filters.sort = sortSelect.value;
+      if (view === 'wish' || view === 'read') renderLibrary();
+      else if (view === 'find') resetFeed();
+    });
+    shuffleButton.addEventListener('click', function () {
+      if (view === 'find') shuffleFeed();
+    });
+    moreButton.addEventListener('click', loadMore);
+
+    // 封面外链失效时露出文字底图，不留破图。
+    overlay.addEventListener('error', function (event) {
+      const img = event.target;
+      if (!img || img.tagName !== 'IMG') return;
+      img.classList.add('is-broken');
+      const poster = img.closest('.movie-poster');
+      if (poster) poster.classList.add('is-plain');
+    }, true);
+
+    if ('IntersectionObserver' in window) {
+      observer = new IntersectionObserver(function (entries) {
+        if (entries.some(function (entry) { return entry.isIntersecting; })) {
+          if (view === 'find' && feed.hasMore && !feed.error) loadMore();
+        }
+      }, { root: scrollEl, rootMargin: '320px 0px' });
+      observer.observe(moreButton);
+    }
+
+    function updateSourceNote() {
+      const state = window.BookSource ? BookSource.state() : { source: '' };
+      countNote.textContent = state.source
+        ? '书源：' + state.source + (state.error ? ' · ' + state.error : '')
+        : '正在连接书源…';
+    }
+
+    renderLibButtons();
+    renderFilterChips();
+    applySortOptions();
+    updateSourceNote();
+    renderFindStatus();
+    if (window.BookSource) {
+      BookSource.online().then(function (available) {
+        if (!overlay.isConnected) return;
+        feed.online = available;
+        renderFilterChips();
+        applySortOptions();
+        updateSourceNote();
+        if (available && view === 'find') resetFeed();
+        else renderFindStatus();
+      });
+    } else {
+      feed.online = false;
+      renderFindStatus();
+    }
+    // 桌面打开就聚焦搜索框；手机不自动聚焦，避免一进页面就弹出键盘。
+    if (!window.matchMedia || window.matchMedia('(pointer: fine)').matches) {
+      findSearch.focus();
+    }
   }
 
   /* ---------------- 食谱详情 ---------------- */
@@ -14422,7 +15435,8 @@
         return;
       }
       if (event.target.closest('.movie-close')) {
-        close();
+        if (!detail.hidden) closeDetailView();
+        else close();
         return;
       }
       if (event.target.closest('[data-detail-close]')) {
@@ -15156,21 +16170,23 @@
       if (entry) entry.focus();
     }
 
+    // × / Esc / 返回同层级：详情 → 清单 → 关闭模块。
+    function back() {
+      if (!detail.hidden) { closeDetail(); return; }
+      if (libraryKind && !libraryEl.hidden) { closeLibrary(); return; }
+      close();
+    }
     function onKey(event) {
       if (event.key !== 'Escape') return;
       event.preventDefault();
       if (document.querySelector('.my-meal-editor') || document.querySelector('.my-meal-modal')) return;
-      if (!detail.hidden) {
-        closeDetail();
-        return;
-      }
-      close();
+      back();
     }
 
     overlay.addEventListener('click', function (event) {
       if (event.target === overlay) close();
     });
-    closeButton.addEventListener('click', close);
+    closeButton.addEventListener('click', back);
     moreButton.addEventListener('click', loadMore);
 
     // 悬停/聚焦就预取条目页，点击时直接命中缓存。
@@ -15510,7 +16526,11 @@
 
     overlay.addEventListener('click', function (event) {
       if (event.target === overlay) { close(); return; }
-      if (event.target.closest('.movie-close')) { close(); return; }
+      if (event.target.closest('.movie-close')) {
+        if (!detail.hidden) closeDetail();
+        else close();
+        return;
+      }
       if (event.target.closest('[data-detail-close]')) { closeDetail(); return; }
       if (event.target.closest('[data-my-create]')) {
         openMyRecipeEditor(null, function () { afterChange(); });
@@ -15923,6 +16943,7 @@
     mealWish: sliceCache(), mealCooked: sliceCache(),
     myRecipes: sliceCache(), localMusic: sliceCache(),
     books: sliceCache(), bookSources: sliceCache(),
+    bookWish: sliceCache(), bookRead: sliceCache(),
     plans: sliceCache(), lang: sliceCache(), notepaper: sliceCache(), passthrough: sliceCache(),
     years: new Map()   // year -> {months: Map<month, {days: Map<day, cache>}>}
   };
@@ -16054,7 +17075,9 @@
         // 书架 / 书源字段：粗进度、状态、来源直链、书源名称与类型都参与行输出。
         '\u0001' + (item.ext || '') + '\u0001' + (item.progress || '') + '\u0001' + (item.status || '') +
         '\u0001' + (item.source || '') + '\u0001' + (item.author || '') + '\u0001' + (item.name || '') +
-        '\u0001' + (item.url || '') + '\u0001' + (item.type || ''));
+        '\u0001' + (item.url || '') + '\u0001' + (item.type || '') +
+        // 在线书目键（想读/读过与书架打通）也参与行输出。
+        '\u0001' + (item.key || ''));
     }
     return bits.join('\u0002');
   }
@@ -16174,6 +17197,8 @@
       yield;
       if (window.BookRecord) {
         push(listSlice(mdSlices.books, state.books || [], '书架', BookRecord.bookRecordLine));
+        push(listSlice(mdSlices.bookWish, bookCollectionList('wish'), '想读的书', BookRecord.bookMarkLine));
+        push(listSlice(mdSlices.bookRead, bookCollectionList('read'), '读过的书', BookRecord.bookMarkLine));
         // 书源空时整章不写：删源/清空后文件里零残留。
         push(listSlice(mdSlices.bookSources, state.bookSources || [], '书源', BookRecord.bookSourceLine));
       }
@@ -16372,6 +17397,8 @@
     state.localMusic = [];
     const previousBooks = state.books;
     state.books = [];
+    const previousBookLibrary = state.bookLibrary;
+    state.bookLibrary = { wish: [], read: [] };
     // 解析期分类注册/删除清单进临时表：导入取消 / 失败不污染本机分类。
     const previousExpenseCats = state.expenseCats;
     const previousExpenseCatsRemoved = state.expenseCatsRemoved;
@@ -16404,6 +17431,7 @@
     let mealSection = null;
     let localSection = false;
     let bookSection = false;
+    let bookMarkSection = null; // 'wish' | 'read'：「## 想读的书 / 读过的书」
     // 「## 书源」章节原始行：null 表示文件里没有该章节（保留本机列表）。
     let bookSourceLines = null;
     let parsedBookSources = null;
@@ -16592,6 +17620,11 @@
             }
             return;
           }
+          if (bookMarkSection && /^\s*-/.test(line) && window.BookRecord) {
+            const item = BookRecord.parseBookMarkLine(line, '');
+            if (item) state.bookLibrary[bookMarkSection].push(item);
+            return;
+          }
           if (bookSourceLines) {
             bookSourceLines.push(line);
             return;
@@ -16604,6 +17637,7 @@
       // 任意结构标题都结束本地音乐章节（章节自己的标题在下方重新置位）。
       if (localSection && /^#{1,6}\s/.test(line)) localSection = false;
       if (bookSection && /^#{1,6}\s/.test(line)) bookSection = false;
+      if (bookMarkSection && /^#{1,6}\s/.test(line)) bookMarkSection = null;
       // 「## 书源」章节结束：任意结构标题终止收集（章节自己的标题在下方重新置位）。
       if (bookSourceLines) {
         if (/^#{1,6}\s/.test(line)) {
@@ -16805,7 +17839,7 @@
       }
 
       // 其他未识别的二级标题：进入原样保留模式（含子标题与正文）。
-      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|电影笔记|想听的音乐|听过的音乐|想做的食谱|做过的食谱|我的食谱|本地音乐|书架|书源|语言学习|花笺|年度\s*[·・])/.test(line)) {
+      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|电影笔记|想听的音乐|听过的音乐|想做的食谱|做过的食谱|我的食谱|本地音乐|书架|想读的书|读过的书|书源|语言学习|花笺|年度\s*[·・])/.test(line)) {
         flush();
         endOther();
         recognized = true;
@@ -16915,6 +17949,21 @@
         musicSection = null;
         mealSection = null;
         bookSection = true;
+        return;
+      }
+
+      match = /^##\s*(想读的书|读过的书)\s*$/.exec(line);
+      if (match) {
+        flush();
+        endOther();
+        recognized = true;
+        year = null;
+        month = null;
+        day = null;
+        movieSection = null;
+        musicSection = null;
+        mealSection = null;
+        bookMarkSection = match[1] === '想读的书' ? 'wish' : 'read';
         return;
       }
 
@@ -17153,6 +18202,8 @@
       state.localMusic = previousLocalMusic;
       const books = window.BookRecord ? BookRecord.uniqueBooks(state.books) : state.books;
       state.books = previousBooks;
+      const bookLibrary = state.bookLibrary;
+      state.bookLibrary = previousBookLibrary;
       // 头部行 + 正文旧分类的注册结果都保留；都没有则沿用本机列表。
       const parsedExpenseCats = (expenseCatsHeader || state.expenseCats.length)
         ? state.expenseCats.slice() : null;
@@ -17192,6 +18243,7 @@
         filmNotes: parsedFilmNotes,
         localMusic: localMusic,
         books: books,
+        bookLibrary: bookLibrary,
         bookSources: parsedBookSources,
         plans: parsedPlans,
         lang: parsedLang,
@@ -17659,9 +18711,9 @@
       const libraryEl = modal.querySelector('.movie-library');
       const libButton = modal.querySelector('.collection-entry.is-active');
       if (libraryEl && !libraryEl.hidden && libButton) { libButton.click(); return true; }
-      // 计划图谱二级页：图谱在最上层时先退图谱，再退计划页。
-      if (modal.classList.contains('plan-graph-modal')) {
-        if (modal.__planGraphBack) { modal.__planGraphBack(); return true; }
+      // 图谱二级页（计划 / 花笺共用引擎）：图谱在最上层时先退图谱，再退宿主模块页。
+      if (modal.classList.contains('graph-modal')) {
+        if (modal.__graphBack) { modal.__graphBack(); return true; }
         const graphClose = modal.querySelector('.expense-close');
         if (graphClose) { graphClose.click(); return true; }
       }

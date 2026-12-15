@@ -1814,6 +1814,8 @@
       if (item) pickSearchItem(item);
     });
     function onDocPointerDown(ev) {
+      // × 自己按层级退（click 里处理），不在 pointerdown 抢先收搜索列表，避免一次点击塌两层。
+      if (ev.target.closest('.world-close')) return;
       if (!overlay.contains(ev.target) || !ev.target.closest('.world-search')) searchList.hidden = true;
     }
     var onDocPointerDownGuarded = LifeOutside.guard(onDocPointerDown);
@@ -2124,7 +2126,12 @@
       else close();
     }
 
-    overlay.querySelector('.world-close').addEventListener('click', close);
+    // × 与 Esc / 返回同层级：搜索结果 → 国家详情 → 关闭地图。
+    overlay.querySelector('.world-close').addEventListener('click', function () {
+      if (!searchList.hidden) { searchList.hidden = true; return; }
+      if (!countryEl.hidden) { closeCountry(); return; }
+      close();
+    });
     document.addEventListener('keydown', onKey);
     window.addEventListener('hashchange', close);
 
@@ -2184,9 +2191,9 @@
       '</section>' +
       '<section class="settings-section">' +
       '<h3>高德地理编码兜底</h3>' +
-      '<label class="settings-toggle"><input type="checkbox" data-amap-on' +
-      (prefGet('life.world.amap', '0') === '1' ? ' checked' : '') +
-      '><span>Photon 无结果时用高德地理编码</span></label>' +
+      '<label class="np-set-row"><span><b>Photon 无结果时用高德地理编码</b><small>默认关闭 · 未开启或未填 Key 时仍走 Photon</small></span>' +
+      '<input type="checkbox" data-amap-on' +
+      (prefGet('life.world.amap', '0') === '1' ? ' checked' : '') + '></label>' +
       '<div class="movie-keyrow">' +
       '<input type="password" class="world-amap-key" data-amap-key placeholder="高德 Web 服务 Key（自行申请填写）" aria-label="高德 Web 服务 Key" autocomplete="off" value="' +
       esc(prefGet('life.world.amapKey', '')) + '">' +

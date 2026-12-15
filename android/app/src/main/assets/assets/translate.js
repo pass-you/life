@@ -781,11 +781,12 @@ window.LifeTranslate = (function () {
     container.innerHTML =
       '<section class="settings-section">' +
       '<h3>悬浮翻译快捷键</h3>' +
-      '<div class="tr-hotkey-row">' +
+      '<div class="np-set-row"><span><b>唤起快捷键</b><small>按下组合键唤起悬浮翻译卡片</small></span>' +
+      '<span class="tr-hotkey-row">' +
       '<kbd class="tr-hotkey-label"></kbd>' +
-      '<button type="button" class="btn btn-sm tr-hotkey-record">修改快捷键</button>' +
+      '<button type="button" class="btn btn-sm tr-hotkey-record">修改</button>' +
       '<button type="button" class="btn btn-sm tr-hotkey-reset">恢复默认</button>' +
-      '</div>' +
+      '</span></div>' +
       '<p class="tr-settings-hint">在任意输入框按下快捷键唤起悬浮翻译卡片；先选中文本再按，会直接翻译选中内容，' +
       '可一键替换回原文。读书时同样可用：选中正文按快捷键即译（书籍正文只读，不提供替换）。' +
       '手机上长按选中文本后点「译」气泡即可。快捷键随日历文件一起同步。</p>' +
