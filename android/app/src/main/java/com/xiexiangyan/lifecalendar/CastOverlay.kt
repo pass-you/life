@@ -46,8 +46,9 @@ object CastBridge {
  *
  * 手势借鉴 RustDesk 触屏模式：画面变换与鼠标操作分离——
  *   单指点按 = 左键；单指按住拖动 = 按住左键拖动；长按 = 右键；
- *   双指捏合 = 缩放画面、双指拖动 = 平移画面（放大后单指照常精准点击）；
- *   三指上下滑 = 滚轮。
+ *   双指捏合 = 缩放画面 + 平移（放大后单指照常精准点击）；
+ *   双指平行滑动 = 未放大时滚轮（竖滑上下滚、横滑左右滚），已放大时平移画面。
+ *   不用三指手势：会触发手机系统三指命令（截屏/分屏）造成冲突。
  * 显示：沉浸式全屏（隐藏状态栏/导航栏）+ 默认横屏铺满 16:9 画面，可切回竖屏；
  * 工具条可收起，提供 键盘/手势说明/缩放/适应/1:1/旋转/退出。
  * 凭配对码连接即可操作电脑（无需额外确认开关）。
@@ -225,8 +226,9 @@ object CastOverlay {
         help.text = "单指点按 = 左键单击    双击 = 双击左键\n" +
             "单指按住拖动 = 按住左键拖动（滚动页面 / 框选）\n" +
             "长按 = 右键\n" +
-            "双指捏合 = 缩放画面    双指拖动 = 平移画面\n" +
-            "三指上下滑 = 滚轮\n\n" +
+            "双指捏合 = 缩放画面 + 平移画面\n" +
+            "双指平行滑动 = 滚轮（竖滑上下滚、横滑左右滚）\n" +
+            "放大后双指滑动 = 平移画面看局部\n\n" +
             "放大画面后单指照常精准点击；点任意处关闭本说明"
         help.setTextColor(Color.WHITE)
         help.textSize = 14f
@@ -386,15 +388,18 @@ object CastOverlay {
 
         // ---- 手势状态机（RustDesk 触屏模式）----
         // 单指：按下即按住左键（点按=单击，拖动=按住拖动）；长按先抬起左键再发右键。
-        // 双指：捏合缩放 + 平移画面（进入前抬起左键，取消单击/长按）。
-        // 三指：上下滑 = 滚轮。多指结束后剩余手指不再触发点击，直到全部抬起。
+        // 双指：按起始动作分类锁定——捏合（指距先变）= 缩放 + 平移画面；
+        //       平行滑动（质心先动）= 已放大时平移画面，未放大时滚轮（竖滑上下滚、横滑左右滚）。
+        // 不用三指：三指手势会被手机系统三指命令（截屏/分屏等）拦截，产生冲突。
+        // 多指结束后剩余手指不再触发点击，直到全部抬起。
         var downX = 0f; var downY = 0f
         var moved = false; var longPressed = false
         var leftHeld = false
         var multi = false          // 双指及以上：画面变换 / 滚轮
         var suppressTap = false    // 多指收尾：忽略剩余单指
         var pinchDist = 0f; var pinchX = 0f; var pinchY = 0f
-        var wheelY = 0f; var wheelAcc = 0f
+        var gestureMode = 0        // 0=未分类 1=缩放/平移 2=滚轮
+        var scrollAccX = 0f; var scrollAccY = 0f
         val slop = dp(activity, 10)
         val longPress = Runnable {
             if (!moved && !multi && !suppressTap) {
@@ -420,11 +425,8 @@ object CastOverlay {
             pinchDist = hypot(event.getX(0) - event.getX(1), event.getY(0) - event.getY(1))
             pinchX = (event.getX(0) + event.getX(1)) / 2
             pinchY = (event.getY(0) + event.getY(1)) / 2
-        }
-        fun avgY(event: MotionEvent): Float {
-            var sum = 0f
-            for (i in 0 until event.pointerCount) sum += event.getY(i)
-            return sum / event.pointerCount
+            gestureMode = 0
+            scrollAccX = 0f; scrollAccY = 0f
         }
         screen.setOnTouchListener { _, event ->
             if (frameW <= 0 || frameH <= 0) return@setOnTouchListener true
@@ -445,35 +447,52 @@ object CastOverlay {
                     releaseLeft()
                     moved = true
                     multi = true
-                    if (event.pointerCount == 2) {
-                        pinchBaseline(event)
-                    } else {
-                        wheelY = avgY(event); wheelAcc = 0f
-                    }
+                    // 一律取前两指建立基线；第三指及以上忽略（避免触发系统三指命令后状态悬挂）。
+                    pinchBaseline(event)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (multi) {
-                        if (event.pointerCount >= 3) {
-                            // 三指滚轮：每 24px 折算一格（WHEEL_DELTA=120），
-                            // 手指下滑 = 内容向上滚（负 delta），与遥控页签一致。
-                            val y = avgY(event)
-                            wheelAcc += y - wheelY
-                            wheelY = y
-                            while (abs(wheelAcc) >= 24) {
-                                sendInput(JSONObject().put("kind", "wheel")
-                                    .put("dy", if (wheelAcc > 0) -120 else 120))
-                                wheelAcc += if (wheelAcc > 0) -24f else 24f
-                            }
-                        } else if (event.pointerCount == 2) {
+                        if (event.pointerCount >= 2) {
                             val dist = hypot(event.getX(0) - event.getX(1),
                                 event.getY(0) - event.getY(1))
                             val mx = (event.getX(0) + event.getX(1)) / 2
                             val my = (event.getY(0) + event.getY(1)) / 2
-                            if (pinchDist > 0 && dist > 0) zoomAt(mx, my, dist / pinchDist)
-                            panX += mx - pinchX
-                            panY += my - pinchY
-                            pinchDist = dist; pinchX = mx; pinchY = my
-                            refreshTransform()
+                            if (gestureMode == 0) {
+                                // 起始动作分类：指距先变 = 捏合；质心先动 = 平行滑动。
+                                // 平行滑动在已放大时平移画面（看局部），未放大时滚轮（滚页面）。
+                                if (abs(dist - pinchDist) > slop) {
+                                    gestureMode = 1
+                                } else if (abs(mx - pinchX) + abs(my - pinchY) > slop) {
+                                    gestureMode = if (zoom > 1.01f) 1 else 2
+                                }
+                                if (gestureMode != 0) {
+                                    // 分类成立即以当前值重建基线，避免首段位移跳变。
+                                    pinchDist = dist; pinchX = mx; pinchY = my
+                                }
+                            }
+                            if (gestureMode == 1) {
+                                if (pinchDist > 0 && dist > 0) zoomAt(mx, my, dist / pinchDist)
+                                panX += mx - pinchX
+                                panY += my - pinchY
+                                pinchDist = dist; pinchX = mx; pinchY = my
+                                refreshTransform()
+                            } else if (gestureMode == 2) {
+                                // 双指平行滑动 = 滚轮：每 24px 折算一格（WHEEL_DELTA=120）。
+                                // 手指下滑 = 内容向上滚（负 delta）、右滑 = 内容向左滚，与遥控页签一致。
+                                scrollAccX += mx - pinchX
+                                scrollAccY += my - pinchY
+                                pinchX = mx; pinchY = my
+                                while (abs(scrollAccY) >= 24) {
+                                    sendInput(JSONObject().put("kind", "wheel")
+                                        .put("dy", if (scrollAccY > 0) -120 else 120))
+                                    scrollAccY += if (scrollAccY > 0) -24f else 24f
+                                }
+                                while (abs(scrollAccX) >= 24) {
+                                    sendInput(JSONObject().put("kind", "wheel")
+                                        .put("dx", if (scrollAccX > 0) -120 else 120))
+                                    scrollAccX += if (scrollAccX > 0) -24f else 24f
+                                }
+                            }
                         }
                     } else if (!suppressTap) {
                         if (abs(event.x - downX) + abs(event.y - downY) > slop) {
@@ -491,16 +510,20 @@ object CastOverlay {
                 }
                 MotionEvent.ACTION_POINTER_UP -> {
                     val remaining = event.pointerCount - 1
-                    if (remaining == 2) {
-                        // 三指 → 双指：重建捏合基线（抬起的手指可能参与均值）。
-                        wheelAcc = 0f
-                        val i = event.actionIndex
-                        val a = if (i == 0) 1 else 0
-                        val b = if (i <= 1) 2 else 1
+                    if (remaining >= 2) {
+                        // 多指 → 双指：取剩余前两指（跳过刚抬起的 actionIndex）重建基线并重新分类。
+                        val up = event.actionIndex
+                        var a = -1; var b = -1
+                        for (p in 0 until event.pointerCount) {
+                            if (p == up) continue
+                            if (a < 0) a = p else if (b < 0) b = p
+                        }
                         pinchDist = hypot(event.getX(a) - event.getX(b),
                             event.getY(a) - event.getY(b))
                         pinchX = (event.getX(a) + event.getX(b)) / 2
                         pinchY = (event.getY(a) + event.getY(b)) / 2
+                        gestureMode = 0
+                        scrollAccX = 0f; scrollAccY = 0f
                     } else if (remaining == 1) {
                         // 双指 → 单指：剩余手指只收尾，不再触发点击/拖动。
                         multi = false

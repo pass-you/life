@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import mimetypes
 import os
@@ -930,8 +931,12 @@ class Bridge:
         latest = str(manifest.get("version", "0"))
         has_update = compare_version(latest, VERSION) > 0
         win = manifest.get("windows") or {}
+        delta = win.get("delta") or {}
+        size = win.get("size", 0)
+        if delta.get("url") and str(delta.get("base")) == VERSION:
+            size = delta.get("size", size)  # 提示里显示实际要下载的增量包大小
         return result(hasUpdate=has_update, current=VERSION, latest=latest,
-                      notes=manifest.get("notes", ""), size=win.get("size", 0))
+                      notes=manifest.get("notes", ""), size=size)
 
     def op_apply_update(self, args) -> str:
         try:
@@ -945,8 +950,6 @@ class Bridge:
         url = win.get("url")
         if not url:
             raise RuntimeError("版本清单缺少 Windows 安装包地址")
-        url = self._release_url(url)
-        expected = win.get("sha256", "")
         latest = str(manifest.get("version") or "?")
 
         current_exe = Path(sys.executable).resolve()
@@ -954,30 +957,50 @@ class Bridge:
         work_root = Path(tempfile.gettempdir()) / "LifeCalendar-update"
         shutil.rmtree(work_root, ignore_errors=True)
         work_root.mkdir(parents=True, exist_ok=True)
+        cache_dir = CONFIG_DIR / "update-cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
         log_line("开始更新：%s -> %s，安装目录 %s" % (VERSION, latest, install_dir))
-        zip_path = work_root / "update.zip"
-        try:
-            digest = download(url, zip_path, expected, expected_size=int(win.get("size") or 0))
-        except Exception:
-            shutil.rmtree(work_root, ignore_errors=True)
-            raise
 
-        # 解压到系统临时目录：安装目录旁永远不产生暂存 / 备份 / 嵌套文件夹。
-        new_root = work_root / "new"
-        try:
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(new_root)
-        except Exception:
-            shutil.rmtree(work_root, ignore_errors=True)
-            raise
+        # 单级增量：本地版本 == 基底版本才尝试；基底哈希不符 / 下载校验失败一律回退全量，
+        # 永不产生半新半旧状态。
+        delta = win.get("delta") or {}
+        new_app = None
+        via_delta = False
+        if delta.get("url") and str(delta.get("base")) == VERSION:
+            try:
+                new_app = self._stage_delta(delta, install_dir, current_exe.name, work_root, cache_dir)
+                via_delta = True
+            except Exception as exc:  # noqa: BLE001 增量不可用不算错误，回退全量
+                log_line("增量更新回退全量：%s" % exc)
+                shutil.rmtree(work_root / "new", ignore_errors=True)
+        if new_app is None:
+            zip_path = cache_dir / "update.zip"
+            try:
+                download(self._release_url(url), zip_path, win.get("sha256", ""),
+                         expected_size=int(win.get("size") or 0))
+            except Exception:
+                shutil.rmtree(work_root, ignore_errors=True)
+                raise
+            # 解压到系统临时目录：安装目录旁永远不产生暂存 / 备份 / 嵌套文件夹。
+            new_root = work_root / "new"
+            try:
+                with zipfile.ZipFile(zip_path, "r") as zf:
+                    zf.extractall(new_root)
+                # 兼容两种安装包结构：根级直铺与「人生日历/」包装包（旧版更新器兼容）。
+                new_app = locate_new_app(new_root, current_exe.name)
+            except Exception:
+                shutil.rmtree(work_root, ignore_errors=True)
+                raise
 
-        # 兼容两种安装包结构：根级直铺（手动解压一层直接项目文件）与「人生日历/」包装包（旧版更新器兼容）。
-        try:
-            new_app = locate_new_app(new_root, current_exe.name)
-        except RuntimeError:
-            shutil.rmtree(work_root, ignore_errors=True)
-            raise
+        # 下载缓存只留本次要用的包；旧版本包与中断的 .partial 一并清掉。
+        keep_name = "delta.zip" if via_delta else "update.zip"
+        for p in cache_dir.iterdir():
+            if p.is_file() and p.name != keep_name:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
 
         script = _updater_script(
             os.getpid(), install_dir, hoist_target(install_dir), new_app,
@@ -987,8 +1010,58 @@ class Bridge:
         # 给前端留出显示「正在更新」的时间，随后退出，由更新脚本等待本进程结束后替换文件。
         threading.Timer(1.2, quit_app, args=(self.window_holder,)).start()
         return result(message="正在更新到 " + latest +
-                      ("（安装包校验通过）" if digest else "，即将自动重启"),
+                      ("（增量包校验通过）" if via_delta else "（安装包校验通过）") +
+                      "，即将自动重启",
                       version=latest)
+
+    def _stage_delta(self, delta: dict, install_dir: Path, exe_name: str,
+                     work_root: Path, cache_dir: Path) -> Path:
+        """下载增量包并在临时目录拼出完整新版本；任何不符抛异常，由调用方回退全量。
+
+        本地基底逐文件核对 sha256：缺失或被改动的文件（含用户误删）都回退全量。
+        未变文件从安装目录复制，变更文件从增量包解压并校验，删除清单里的文件不进拼装目录，
+        由镜像脚本的 /MIR 清掉。用户笔记与媒体库不参与拼装（镜像脚本 /XF /XD 保护）。
+        """
+        zip_path = cache_dir / "delta.zip"
+        download(self._release_url(delta["url"]), zip_path, delta.get("sha256", ""),
+                 expected_size=int(delta.get("size") or 0))
+        with zipfile.ZipFile(zip_path) as zf:
+            meta = json.loads(zf.read("delta.json").decode("utf-8"))
+            if str(meta.get("base")) != VERSION:
+                raise RuntimeError("增量包基底版本不符")
+            base_files = meta.get("baseFiles") or {}
+            changed = meta.get("files") or {}
+            deleted = set(meta.get("deleted") or [])
+            if not base_files:
+                raise RuntimeError("增量包缺少基底清单")
+            staging = work_root / "new" / APP_NAME
+
+            def safe_rel(name: str) -> Path:
+                rel = Path(name)
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise RuntimeError("增量包路径非法：" + name)
+                return rel
+
+            for name, want in base_files.items():
+                rel = safe_rel(name)
+                src = install_dir / rel
+                if file_sha256(src) != want:
+                    raise RuntimeError("本地文件与基底不符：" + name)
+                if name not in changed and name not in deleted:
+                    dst = staging / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+            for name, want in changed.items():
+                rel = safe_rel(name)
+                data = zf.read("人生日历/" + name)
+                if hashlib.sha256(data).hexdigest() != want:
+                    raise RuntimeError("增量文件校验失败：" + name)
+                dst = staging / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
+        if not (staging / exe_name).is_file():
+            raise RuntimeError("增量拼装结果缺少 " + exe_name)
+        return staging
 
 
 def locate_new_app(new_root: Path, exe_name: str) -> Path:
@@ -1386,17 +1459,24 @@ New-Item -ItemType Directory -Force -Path $Target | Out-Null
 # 旧运行目录里的用户笔记先并入主文件夹，镜像 / 清理都不会丢。
 if ($Install -ne $Target) { Protect-UserFiles $Install $Target }
 
+# 替换前备份：将被覆盖 / 删除的旧文件先移入临时备份（用户笔记与媒体库除外），
+# 镜像失败时原样移回，绝不留下半新半旧的混合目录。
+$Backup = Join-Path $Work 'backup'
+New-Item -ItemType Directory -Force -Path $Backup | Out-Null
+& robocopy.exe $Target $Backup /E /MOV /XF *.md *.markdown *.crswap *.tmp /XD *.assets *.music *.ebooks /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+
 # 原地镜像新版本：覆盖旧文件、补齐新文件、清掉新版本不再包含的旧文件。
 # *.md / *.markdown / *.crswap / *.tmp 除外；用户媒体库目录（*.assets / *.music / *.ebooks）
 # 用 /XD 免拷免删，/MIR 不会清掉安装目录里的附件与音频书籍；旧进程句柄偶发未释放，最多重试 4 轮。
+$mirrorOk = $false
 for ($i = 0; $i -lt 4; $i++) {
     & robocopy.exe $NewDir $Target /MIR /XF *.md *.markdown *.crswap *.tmp /XD *.assets *.music *.ebooks /R:2 /W:1 /NFL /NDL /NJH /NJS | Out-Null
-    if ($LASTEXITCODE -lt 8) { break }
+    if ($LASTEXITCODE -lt 8) { $mirrorOk = $true; break }
     Start-Sleep -Seconds 2
 }
 
 $ok = $false
-if (Test-Path -LiteralPath (Join-Path $Target $ExeName)) { $ok = $true }
+if ($mirrorOk -and (Test-Path -LiteralPath (Join-Path $Target $ExeName))) { $ok = $true }
 
 if ($ok) {
     # 清理旧版残留：旧运行目录（嵌套 / 暂存目录）及其外层残留文件夹。
@@ -1446,9 +1526,24 @@ if ($ok) {
     Log 'new version in place, restarting'
     Start-Process -FilePath (Join-Path $Launch $ExeName) -ArgumentList '--skip-fixup' -WorkingDirectory $Launch
 } else {
-    Log 'update failed: exe missing after mirror copy'
-    if ($Install -ne $Target -and (Test-Path -LiteralPath (Join-Path $Install $ExeName))) {
+    Log 'update failed: mirror incomplete'
+    # 回滚：备份原样移回（/MIR 清掉本次镜像写入的新文件），恢复旧版完整目录。
+    $hasBackup = @(Get-ChildItem -LiteralPath $Backup -Recurse -File -Force -ErrorAction SilentlyContinue).Count -gt 0
+    if ($hasBackup) {
+        for ($i = 0; $i -lt 3; $i++) {
+            & robocopy.exe $Backup $Target /MIR /XF *.md *.markdown *.crswap *.tmp /XD *.assets *.music *.ebooks /R:2 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+            if ($LASTEXITCODE -lt 8) { break }
+            Start-Sleep -Seconds 2
+        }
+        Log 'rolled back to previous version'
+    }
+    if (Test-Path -LiteralPath (Join-Path $Target $ExeName)) {
+        Log 'restarting previous version'
+        Start-Process -FilePath (Join-Path $Target $ExeName) -ArgumentList '--skip-fixup' -WorkingDirectory $Target
+    } elseif ($Install -ne $Target -and (Test-Path -LiteralPath (Join-Path $Install $ExeName))) {
         Start-Process -FilePath (Join-Path $Install $ExeName) -ArgumentList '--skip-fixup' -WorkingDirectory $Install
+    } else {
+        Log 'update failed: exe missing after rollback'
     }
 }
 
@@ -1500,18 +1595,49 @@ def re_split(v: str):
     return out or ["0"]
 
 
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError:
+        return ""
+    return digest.hexdigest()
+
+
 def download(url: str, target: Path, expected_sha256: str, expected_size: int = 0) -> str:
+    """流式下载到 .partial，大小 + sha256 校验通过才转正；已存在且校验通过的包直接复用。"""
+    if target.is_file():
+        digest = file_sha256(target)
+        if digest and (not expected_size or target.stat().st_size == expected_size) \
+                and (not expected_sha256 or digest == expected_sha256.lower()):
+            return digest
+    partial = target.with_name(target.name + ".partial")
     request = urllib.request.Request(url, headers={"User-Agent": "LifeCalendar/" + VERSION})
-    with urllib.request.urlopen(request, timeout=180) as response:
-        data = response.read()
-    if expected_size and len(data) != expected_size:
-        raise RuntimeError("安装包大小校验失败")
-    import hashlib
-    digest = hashlib.sha256(data).hexdigest()
-    if expected_sha256 and digest.lower() != expected_sha256.lower():
-        raise RuntimeError("安装包校验失败")
-    target.write_bytes(data)
-    return digest
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response, open(partial, "wb") as fh:
+            while True:
+                chunk = response.read(1 << 20)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+        if expected_size and size != expected_size:
+            raise RuntimeError("安装包大小校验失败")
+        if expected_sha256 and digest.hexdigest() != expected_sha256.lower():
+            raise RuntimeError("安装包校验失败")
+    except BaseException:
+        try:
+            partial.unlink()
+        except OSError:
+            pass
+        raise
+    partial.replace(target)
+    return digest.hexdigest()
 
 
 def quit_app(window_holder: dict) -> None:

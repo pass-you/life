@@ -41,6 +41,8 @@ FRAME_MAGIC = b"LCF1"
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 # 1920：手机浮层捏合放大 / 1:1 查看时小字仍清晰（1280 在 2K 屏上放大即糊）；
 # 静止画面跳发 + 帧 latest-wins，带宽只在画面变化时增加。
+# GDI StretchBlt 优先整数倍降采样直出（2880→1440、3840→1920，高 DPI 下即逻辑像素无损），
+# 非整数倍才 HALFTONE 面积平均到 ≤1920 宽。
 CAPTURE_MAX_WIDTH = 1920
 CAPTURE_FPS = 20
 CAPTURE_QUALITY = 70
@@ -493,8 +495,10 @@ def inject_event(ev: dict) -> None:
         flags = _MOUSE_DOWN_UP.get(int(ev.get("button", 0)), _MOUSE_DOWN_UP[0])
         _send_input(_mouse(flags[0]), _mouse(flags[1]), _mouse(flags[0]), _mouse(flags[1]))
     elif kind == "wheel":
+        # 双指横滑只带 dx：dy=0 时不再注入空 VSCROLL（部分应用把 0 滚轮当事件处理）。
         delta = int(ev.get("dy", 0))
-        _send_input(_mouse(0x0800, data=delta))
+        if delta:
+            _send_input(_mouse(0x0800, data=delta))
         if ev.get("dx"):
             _send_input(_mouse(0x1000, data=int(ev["dx"])))  # HWHEEL
     elif kind == "key":
@@ -586,9 +590,13 @@ class _BITMAPINFOHEADER(ctypes.Structure):
                 ("biClrImportant", ctypes.c_uint32)]
 
 
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
 class _CURSORINFO(ctypes.Structure):
     _fields_ = [("cbSize", ctypes.c_uint32), ("flags", ctypes.c_uint32),
-                ("hCursor", ctypes.c_void_p), ("ptScreenPos", wintypes.POINT)]
+                ("hCursor", ctypes.c_void_p), ("ptScreenPos", _POINT)]
 
 
 _SRCCOPY = 0x00CC0020
@@ -597,11 +605,13 @@ _DI_NORMAL = 0x0003
 
 
 class _GdiScreen:
-    """持久 GDI 采集：BitBlt 主屏到 DIB（含鼠标光标），零拷贝交 Pillow 缩放/编码。
+    """持久 GDI 采集：StretchBlt 直出目标尺寸 DIB（含鼠标光标），零拷贝交 Pillow 编码。
 
-    比 ImageGrab 快约一倍且带光标（ImageGrab 不含光标，远程操作看不到指针）；
-    DC/DIB 复用，分辨率变化才重建。整数倍 box 降采样（reduce）画质优于双三次且更快，
-    JPEG 用 4:2:0 子采样（编码耗时约为 4:4:4 的 1/10）。GDI 失败回退 ImageGrab。
+    旧路径 ImageGrab 全分辨率 + 双三次缩放 + 4:4:4 JPEG ≈ 200ms/帧（~5fps）；
+    这里 GDI 侧一步缩到 ≤1920 宽 + 4:2:0 JPEG ≈ 45ms/帧（~20fps），且带光标
+    （ImageGrab 不含光标，远程操作看不到指针）。DC/DIB 复用，分辨率变化才重建。
+    整数倍缩放用 COLORONCOLOR（200% DPI 下即逻辑像素网格，无损且最快），
+    非整数倍用 HALFTONE（面积平均，文字不糊）。GDI 失败回退 ImageGrab。
     每个采集会话独占一个实例（DPI 感知按线程生效），close() 释放全部 GDI 句柄。
     """
 
@@ -612,7 +622,8 @@ class _GdiScreen:
         self._g = ctypes.windll.gdi32
         self._hdc = self._mem = self._dib = None
         self._buf = None
-        self._w = self._h = 0
+        self._sw = self._sh = 0   # 屏幕物理尺寸
+        self._w = self._h = 0     # DIB（输出）尺寸
         self._gdi_ok = True
         self._bind()
 
@@ -636,10 +647,13 @@ class _GdiScreen:
                                        ctypes.c_void_p, ctypes.c_uint]
         g.SelectObject.restype = ctypes.c_void_p
         g.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        g.BitBlt.restype = ctypes.c_int
-        g.BitBlt.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                             ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-                             ctypes.c_uint]
+        g.StretchBlt.restype = ctypes.c_int
+        g.StretchBlt.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        g.SetStretchBltMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        g.SetBrushOrgEx.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_void_p]
         g.DeleteObject.argtypes = [ctypes.c_void_p]
         g.DeleteDC.argtypes = [ctypes.c_void_p]
         u.GetCursorInfo.argtypes = [ctypes.POINTER(_CURSORINFO)]
@@ -657,19 +671,28 @@ class _GdiScreen:
             self._g.DeleteDC(self._hdc)
         self._dib = self._mem = self._hdc = None
         self._buf = None
-        self._w = self._h = 0
+        self._sw = self._sh = self._w = self._h = 0
 
     def _ensure(self, w, h):
-        if self._dib and w == self._w and h == self._h:
+        if self._dib and w == self._sw and h == self._sh:
             return
         self._release()
         g = self._g
+        if w <= CAPTURE_MAX_WIDTH:
+            tw, th = w, h
+        else:
+            f = -(-w // CAPTURE_MAX_WIDTH)   # ceil：保证输出宽 ≤1920
+            if w % f == 0 and h % f == 0:
+                tw, th = w // f, h // f      # 整数倍：COLORONCOLOR 抽点无损且最快
+            else:
+                tw = CAPTURE_MAX_WIDTH
+                th = max(1, round(h * tw / w))
         self._hdc = g.CreateDCW("DISPLAY", None, None, None)
         self._mem = g.CreateCompatibleDC(self._hdc)
         bmi = _BITMAPINFOHEADER()
         bmi.biSize = ctypes.sizeof(bmi)
-        bmi.biWidth = w
-        bmi.biHeight = -h          # 负高度：自顶向下，行序与 Pillow 一致
+        bmi.biWidth = tw
+        bmi.biHeight = -th         # 负高度：自顶向下，行序与 Pillow 一致
         bmi.biPlanes = 1
         bmi.biBitCount = 32
         bmi.biCompression = 0      # BI_RGB
@@ -679,8 +702,14 @@ class _GdiScreen:
         if not self._dib or not bits.value:
             raise OSError("CreateDIBSection 失败")
         g.SelectObject(self._mem, self._dib)
-        self._buf = (ctypes.c_char * (w * h * 4)).from_address(bits.value)
-        self._w, self._h = w, h
+        # 整数倍：COLORONCOLOR(3) 抽点最快；非整数：HALFTONE(4) 面积平均防文字发糊。
+        mode = 3 if (w % tw == 0 and h % th == 0) else 4
+        g.SetStretchBltMode(self._mem, mode)
+        if mode == 4:
+            g.SetBrushOrgEx(self._mem, 0, 0, None)
+        self._buf = (ctypes.c_char * (tw * th * 4)).from_address(bits.value)
+        self._sw, self._sh = w, h
+        self._w, self._h = tw, th
 
     def _draw_cursor(self):
         ci = _CURSORINFO()
@@ -688,35 +717,40 @@ class _GdiScreen:
         if not self._u.GetCursorInfo(ctypes.byref(ci)):
             return
         if ci.flags == _CURSOR_SHOWING and ci.hCursor:
-            self._u.DrawIconEx(self._mem, ci.ptScreenPos.x, ci.ptScreenPos.y,
-                               ci.hCursor, 0, 0, 0, None, _DI_NORMAL)
+            cx = ci.ptScreenPos.x * self._w // self._sw
+            cy = ci.ptScreenPos.y * self._h // self._sh
+            self._u.DrawIconEx(self._mem, cx, cy, ci.hCursor, 0, 0, 0, None, _DI_NORMAL)
 
     def grab(self) -> tuple[bytes, int, int, bytes]:
-        """返回 (JPEG, 宽, 高, 缩放后RGB像素)：像素供静止画面判定，免二次采集。"""
+        """返回 (JPEG, 宽, 高, 原始BGRA像素)：像素供静止画面判定，免二次采集。"""
         Image = self._Image
         img = None
+        raw = None
         if self._gdi_ok:
             try:
                 w = self._u.GetSystemMetrics(0)
                 h = self._u.GetSystemMetrics(1)
                 if w > 0 and h > 0:
                     self._ensure(w, h)
-                    self._g.BitBlt(self._mem, 0, 0, w, h, self._hdc, 0, 0, _SRCCOPY)
-                    self._draw_cursor()
-                    img = Image.frombuffer("RGB", (w, h), self._buf, "raw", "BGRX", 0, 1)
+                    if self._g.StretchBlt(self._mem, 0, 0, self._w, self._h,
+                                          self._hdc, 0, 0, w, h, _SRCCOPY):
+                        self._draw_cursor()
+                        img = Image.frombuffer("RGB", (self._w, self._h), self._buf,
+                                               "raw", "BGRX", 0, 1)
+                        raw = self._buf.raw   # 含光标：指针移动也产帧
+                    # 本帧失败（锁屏/UAC 安全桌面）：回退 ImageGrab 再试
             except Exception:
                 self._gdi_ok = False   # GDI 不可用：本会话永久回退 ImageGrab
                 img = None
         if img is None:
             from PIL import ImageGrab
             img = ImageGrab.grab().convert("RGB")
-        if img.width > CAPTURE_MAX_WIDTH:
-            # 整数倍 box 降采样：2880→1440(f=2)、3840→1920(f=2)，画质优于双三次且 ~6ms。
-            factor = -(-img.width // CAPTURE_MAX_WIDTH)   # ceil
-            img = img.reduce(factor)
+            if img.width > CAPTURE_MAX_WIDTH:
+                img = img.reduce(-(-img.width // CAPTURE_MAX_WIDTH))
+            raw = img.tobytes()
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=CAPTURE_QUALITY, subsampling=2)
-        return buf.getvalue(), img.width, img.height, img.tobytes()
+        return buf.getvalue(), img.width, img.height, raw
 
     def close(self):
         self._release()
@@ -1441,47 +1475,51 @@ class CastHub:
         interval = 1.0 / CAPTURE_FPS
         me = threading.current_thread()
         keep_awake(True)   # 有人观看电脑屏幕：防息屏/休眠，否则手机端冻结在最后一帧
+        screen = _GdiScreen()   # 本会话独占：DPI 感知按线程生效，DC/DIB 复用
         prev_raw: bytes | None = None
         last_frame: bytes | None = None
         static_ticks = 0
-        while not stop.is_set():
-            started = time.time()
-            watchers = self._pc_watchers()
-            # 退出判定与 _pc_needed 同口径：意图已开但浮层尚未连上时不提前自杀。
-            if not watchers and not self._pc_needed():
-                break
-            try:
-                jpeg, w, h, raw = grab_jpeg()
-            except Exception:
-                if stop.wait(0.5):
+        try:
+            while not stop.is_set():
+                started = time.time()
+                watchers = self._pc_watchers()
+                # 退出判定与 _pc_needed 同口径：意图已开但浮层尚未连上时不提前自杀。
+                if not watchers and not self._pc_needed():
                     break
-                continue
-            frame = None
-            if prev_raw is None or raw != prev_raw:
-                prev_raw = raw
-                static_ticks = 0
-                frame = pack_frame(jpeg, w, h)
-                last_frame = frame
-                with self.lock:
-                    self._last_pc_frame = frame
-            else:
-                static_ticks += 1
-                # 画面静止：跳过发送省带宽；每秒仍补发一帧兜底（新观看者立即可见）。
-                if static_ticks >= CAPTURE_FPS and last_frame is not None:
-                    frame = last_frame
+                try:
+                    jpeg, w, h, raw = screen.grab()
+                except Exception:
+                    if stop.wait(0.5):
+                        break
+                    continue
+                frame = None
+                if prev_raw is None or raw != prev_raw:
+                    prev_raw = raw
                     static_ticks = 0
-            if frame is not None and watchers:
-                # 与手机帧同一条 latest-wins 派发线程：慢观看者不再把采屏线程
-                # 阻塞在 send_binary 上（此前一个停滞 TCP 能让所有人 45s 无帧）。
-                # 手机浮层以 role=ui watch pc 收帧；stream 通道 onBinary 为空实现，不再下发。
-                with self._video_cond:
-                    for c in watchers:
-                        c.video_out = frame
-                        self._video_pending.add(c)
-                    self._video_cond.notify()
-            elapsed = time.time() - started
-            stop.wait(max(0.005, interval - elapsed))
-        keep_awake(False)  # 与 keep_awake(True) 同线程：撤销持续请求，恢复电源策略
+                    frame = pack_frame(jpeg, w, h)
+                    last_frame = frame
+                    with self.lock:
+                        self._last_pc_frame = frame
+                else:
+                    static_ticks += 1
+                    # 画面静止：跳过发送省带宽；每秒仍补发一帧兜底（新观看者立即可见）。
+                    if static_ticks >= CAPTURE_FPS and last_frame is not None:
+                        frame = last_frame
+                        static_ticks = 0
+                if frame is not None and watchers:
+                    # 与手机帧同一条 latest-wins 派发线程：慢观看者不再把采屏线程
+                    # 阻塞在 send_binary 上（此前一个停滞 TCP 能让所有人 45s 无帧）。
+                    # 手机浮层以 role=ui watch pc 收帧；stream 通道 onBinary 为空实现，不再下发。
+                    with self._video_cond:
+                        for c in watchers:
+                            c.video_out = frame
+                            self._video_pending.add(c)
+                        self._video_cond.notify()
+                elapsed = time.time() - started
+                stop.wait(max(0.005, interval - elapsed))
+        finally:
+            screen.close()
+            keep_awake(False)  # 与 keep_awake(True) 同线程：撤销持续请求，恢复电源策略
         with self.lock:
             if self.capture_thread is me:
                 self.capture_thread = None

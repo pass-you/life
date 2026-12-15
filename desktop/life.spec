@@ -30,7 +30,9 @@ a = Analysis(
     hiddenimports=["webview.platforms.edgechromium", "webview.platforms.winforms", "PIL.ImageGrab"],
     hookspath=[],
     runtime_hooks=[],
-    excludes=[],
+    # numpy：全项目无 import，仅被 Pillow 钩子连带收集（openblas DLL ~20MB）；
+    # AvifImagePlugin：投屏只用 JPEG 编码 + GDI/ImageGrab 采集，AVIF 解码器 _avif.pyd ~8MB 用不到。
+    excludes=["numpy", "PIL.AvifImagePlugin"],
     cipher=block_cipher,
 )
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
