@@ -312,6 +312,7 @@ class MainActivity : AppCompatActivity() {
         }
         // 系统分组摘要可能以启动器 intent 拉回（extras 丢失）：回前台时消费持久化的未决邀请。
         consumeSavedInvite()
+        consumeControlSetup()
         // 从「安装未知应用」设置页返回时，权限已放开就直接安装，省掉二次下载与二次点击。
         val apk = pendingInstallApk ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -338,6 +339,7 @@ class MainActivity : AppCompatActivity() {
                 pendingInvite = null
                 startCastFromInvite(it.first, it.second)
             }
+            consumeControlSetup()
         }
     }
 
@@ -759,6 +761,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingCastCode = ""
     /** 通知拉回/冷启动携带的电脑邀请：等 onResume（前台）再弹采集授权。 */
     private var pendingInvite: Pair<String, String>? = null
+    /** 「开启手机操控」通知拉回：前台就绪后打开无障碍设置。 */
+    private var pendingControlSetup = false
 
     private fun castInfo(): String {
         val svc = CastService.running
@@ -885,12 +889,24 @@ class MainActivity : AppCompatActivity() {
 
     /** 通知拉回 / 冷启动携带邀请：onCreate 与 onNewIntent 共用。 */
     private fun consumeCastInvite(intent: Intent?) {
+        if (intent?.getBooleanExtra("castControlSetup", false) == true) {
+            intent.removeExtra("castControlSetup")
+            pendingControlSetup = true
+            return
+        }
         val address = intent?.getStringExtra("castInviteAddress") ?: return
         val code = intent.getStringExtra("castInviteCode") ?: return
         intent.removeExtra("castInviteAddress")
         intent.removeExtra("castInviteCode")
         // 只暂存：onResume / onNewIntent（前台）消费，避免冷启动时误发二次通知。
         pendingInvite = address to code
+    }
+
+    /** 消费「开启手机操控」拉回：直接打开系统无障碍设置。 */
+    private fun consumeControlSetup() {
+        if (!pendingControlSetup) return
+        pendingControlSetup = false
+        castOpenControl()
     }
 
     private fun castStart(): String {

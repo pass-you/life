@@ -1090,6 +1090,9 @@ class CastHub:
             self._broadcast_state()
         elif t == "input":
             self._handle_input(client, msg)
+        elif t == "input-denied" and client.role == "phone":
+            # 手机无障碍服务未启用：转发本机页面显示「开启手机操控」引导。
+            self._broadcast_ui({"t": "input-denied", "id": client.id})
         elif t == "rename" and client.role == "phone":
             with self.lock:
                 client.name = str(msg.get("name") or client.name)[:40]

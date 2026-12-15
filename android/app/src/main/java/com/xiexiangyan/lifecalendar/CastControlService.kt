@@ -21,10 +21,13 @@ class CastControlService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        // 无障碍启停即时上报 caps.controlReady：电脑端据此显示/收起「开启手机操控」。
+        CastService.running?.refreshCaps()
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         instance = null
+        CastService.running?.refreshCaps()
         return super.onUnbind(intent)
     }
 

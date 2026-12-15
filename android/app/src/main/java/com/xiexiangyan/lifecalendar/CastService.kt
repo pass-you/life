@@ -250,7 +250,18 @@ class CastService : Service() {
                 if (wantCast) openStream()
             }
             "error" -> notifyStatus(msg.optString("error", "连接失败"))
-            "input" -> CastControlService.instance?.handleInput(msg)
+            "input" -> {
+                val ctl = CastControlService.instance
+                if (ctl != null) ctl.handleInput(msg)
+                else {
+                    // 无障碍未启用（或被系统自动关闭）：回执电脑显示开启引导，不再静默丢弃。
+                    val now = System.currentTimeMillis()
+                    if (now - lastInputDeniedAt >= 1000) {
+                        lastInputDeniedAt = now
+                        controlWs?.sendJson(JSONObject().put("t", "input-denied"))
+                    }
+                }
+            }
             "watching-pc" -> {
                 // 电脑页面「把电脑投给手机」：自动开/关本机的电脑画面浮层。
                 val on = msg.optBoolean("on")
@@ -545,6 +556,8 @@ class CastService : Service() {
             Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
                 ?.contains(packageName) == true
 
+    @Volatile private var lastInputDeniedAt = 0L
+
     private fun buildCaps(): JSONObject = JSONObject()
         .put("notify", flag("notify")).put("sms", flag("sms"))
         .put("call", flag("call")).put("clip", flag("clip"))
@@ -553,6 +566,7 @@ class CastService : Service() {
         .put("smsReady", granted(Manifest.permission.RECEIVE_SMS))
         .put("callReady", granted(Manifest.permission.READ_PHONE_STATE))
         .put("photosReady", granted(photosPerm()))
+        .put("controlReady", controlReady())
 
     /** 权限/监听器就绪状态变化（含系统设置侧启用通知使用权）时刷新 caps。 */
     fun refreshCaps() = sendCaps()
@@ -750,6 +764,7 @@ class CastService : Service() {
         val method = msg.optString("method")
         val args = msg.optJSONObject("args") ?: JSONObject()
         if (method == "set-flags") { applyFlags(req, args); return }
+        if (method == "control-setup") { controlSetup(req); return }
         // 照片查询/文件打开等磁盘与网络 IO 不占 WS 读线程。
         rpcExec.execute {
             try {
@@ -766,6 +781,45 @@ class CastService : Service() {
             } catch (e: Exception) {
                 rpcResult(req, false, error = "执行失败：${e.message}")
             }
+        }
+    }
+
+    /** 电脑端「开启手机操控」引导：前台直接打开无障碍设置；后台发通知拉回再打开。 */
+    private fun controlSetup(req: String) {
+        if (controlReady()) { rpcResult(req, true); return }
+        mainHandler.post {
+            if (MainActivity.foreground) {
+                try {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: Exception) {
+                    rpcResult(req, false, error = "无法打开无障碍设置：${e.message}")
+                    return@post
+                }
+            } else {
+                val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                if (Build.VERSION.SDK_INT >= 26) {
+                    mgr.createNotificationChannel(NotificationChannel(
+                        "cast-invite", "互联邀请", NotificationManager.IMPORTANCE_HIGH))
+                }
+                val intent = Intent(this, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    putExtra("castControlSetup", true)
+                }
+                val pi = PendingIntent.getActivity(this, 2, intent,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                val builder = if (Build.VERSION.SDK_INT >= 26)
+                    Notification.Builder(this, "cast-invite")
+                else @Suppress("DEPRECATION") Notification.Builder(this)
+                mgr.notify(46, builder
+                    .setContentTitle("电脑请求操作手机")
+                    .setContentText("点按启用「人生日历」无障碍服务，启用后电脑即可操作手机")
+                    .setSmallIcon(android.R.drawable.stat_notify_sync)
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .build())
+            }
+            rpcResult(req, true)
         }
     }
 

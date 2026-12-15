@@ -1916,7 +1916,7 @@
       '<div class="cast-actions">' +
       '<button type="button" class="btn btn-primary cast-watch-phone">看手机屏幕</button>' +
       '<button type="button" class="btn cast-watch-pc">把电脑投给手机</button>' +
-      '<p class="cast-hint cast-control-hint">手机连接后即可互相投屏与操作，无需额外确认；电脑操作手机需手机启用无障碍服务。</p>' +
+      '<p class="cast-hint cast-control-hint">手机连接后即可互相投屏与操作，无需额外确认；电脑操作手机需手机启用无障碍服务。若开关置灰，先在「设置→应用→人生日历→右上角⋮」里「允许受限制的设置」。</p>' +
       '</div>' +
       '</section>' +
       '</aside>' +
@@ -1929,6 +1929,7 @@
       '<span class="cast-view-label"></span>' +
       '<label class="cast-control-toggle"><input type="checkbox" class="cast-control-input" checked>' +
       '<span>操作手机</span></label>' +
+      '<button type="button" class="btn cast-setup-control-btn" hidden>开启手机操控</button>' +
       '<button type="button" class="btn cast-key-btn">键盘</button>' +
       '<button type="button" class="btn cast-back-btn">返回</button>' +
       '<button type="button" class="btn cast-home-btn">主页</button>' +
@@ -1954,6 +1955,7 @@
     var barEl = overlay.querySelector('.cast-view-bar');
     var viewLabel = overlay.querySelector('.cast-view-label');
     var controlInput = overlay.querySelector('.cast-control-input');
+    var setupBtn = overlay.querySelector('.cast-setup-control-btn');
     var keyInput = overlay.querySelector('.cast-key-input');
     var watchPhoneBtn = overlay.querySelector('.cast-watch-phone');
     var watchPcBtn = overlay.querySelector('.cast-watch-pc');
@@ -1978,6 +1980,41 @@
     session = { overlay: overlay };
 
     function setStatus(text) { statusEl.textContent = text; }
+    // 手机无障碍就绪状态：true/false/null（旧版 App 不上报 controlReady）。
+    var controlReadyState = null;
+    function phoneControlReady() {
+      var c = state && (state.clients || []).find(function (x) { return x.id === watchPhoneId; });
+      if (!c || !c.caps || !('controlReady' in c.caps)) return null;
+      return !!c.caps.controlReady;
+    }
+    function updateControlUI(announce) {
+      var ready = watching === 'phone' ? phoneControlReady() : null;
+      var changed = ready !== controlReadyState;
+      controlReadyState = ready;
+      setupBtn.hidden = !(watching === 'phone' && ready === false);
+      if (!changed || !announce || watching !== 'phone') return;
+      if (ready === false) {
+        setStatus('手机未启用无障碍服务：当前只能观看。点「开启手机操控」，在手机上启用「人生日历」无障碍服务');
+      } else if (ready === true) {
+        setStatus('可以操作手机：在画面上点按 / 拖动 / 滚轮即可');
+      }
+    }
+    setupBtn.addEventListener('click', function () {
+      setStatus('正在向手机发送开启请求…');
+      rpc('control-setup').then(function (res) {
+        setStatus(res.ok
+          ? '请在手机上启用「人生日历」无障碍服务（手机在后台时先点通知）；启用后即可操作'
+          : (res.error || '发送开启请求失败'));
+      });
+    });
+    // 手机回执：无障碍未启用，输入被拒（旧版 App 不发此消息，靠 caps 判定）。
+    hubMsgHandlers.push(function (msg) {
+      if (msg.t !== 'input-denied') return;
+      if (watching !== 'phone' || (msg.id && watchPhoneId && msg.id !== watchPhoneId)) return;
+      controlReadyState = false;
+      setupBtn.hidden = false;
+      setStatus('手机未启用无障碍服务：当前只能观看。点「开启手机操控」，在手机上启用「人生日历」无障碍服务');
+    });
     // 页面 WS 重连后枢纽按新连接的 watching 路由帧（watching=None → 画面静默冻结）：
     // hello-ack 时若仍在观看则补发 watch 订阅（同安卓直连 joined 重订阅模式）。
     hubMsgHandlers.push(function (msg) {
@@ -2174,6 +2211,7 @@
         if (!still) { stopWatch(); setStatus('手机已断开，已停止观看'); }
         else if (!alive) { stopWatch(); setStatus('手机已停止投屏'); }
       }
+      updateControlUI(true);
       if (msg.code) codeEl.textContent = msg.code;
       if (msg.lan && msg.lan.length) {
         addrEl.textContent = msg.lan[0];
@@ -2196,6 +2234,7 @@
       wireViewerControl();
       sendHub({ t: 'watch', target: 'phone', id: watchPhoneId });
       setStatus('正在观看手机画面');
+      updateControlUI(true);
     }
 
     function stopWatch() {
@@ -2210,6 +2249,8 @@
       barEl.hidden = true;
       keyInput.hidden = true;
       emptyEl.hidden = false;
+      controlReadyState = null;
+      setupBtn.hidden = true;
       sendHub({ t: 'watch', target: null });
       setStatus('已停止观看');
     }
@@ -2406,7 +2447,7 @@
         '<button type="button" class="btn cast-android-watch-pc">看电脑屏幕</button>' +
         '<button type="button" class="btn cast-control-setup">开启「电脑操作手机」</button>' +
         '</div>' +
-        '<p class="cast-hint">「电脑操作手机」需要在系统设置里启用人生日历的无障碍服务；投屏本身不需要。</p>' +
+        '<p class="cast-hint">「电脑操作手机」需要在系统设置里启用人生日历的无障碍服务；投屏本身不需要。若开关置灰（Android 13+ 侧载安装常见），先到「设置→应用→人生日历→右上角⋮」点「允许受限制的设置」再回来启用。</p>' +
         '<div class="cast-form-btns">' +
         '<button type="button" class="btn cast-perms-btn">授予照片/短信/电话权限</button>' +
         '<button type="button" class="btn cast-notify-access-btn">启用通知同步</button>' +
@@ -2434,7 +2475,7 @@
       });
       card.querySelector('.cast-control-setup').addEventListener('click', async function () {
         await bridgeCall('cast_open_control', {});
-        setStatus('请在系统设置中启用「人生日历」无障碍服务后返回');
+        setStatus('请在系统设置中启用「人生日历」无障碍服务后返回；若开关置灰，先在应用信息页右上角⋮「允许受限制的设置」');
       });
       card.querySelector('.cast-perms-btn').addEventListener('click', async function () {
         var res = await bridgeCall('cast_request_perms',
