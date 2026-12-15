@@ -11,8 +11,8 @@ android {
         applicationId "com.xiexiangyan.lifecalendar"
         minSdk 24
         targetSdk 34
-        versionCode 1002048
-        versionName "1.2.48"
+        versionCode 1002049
+        versionName "1.2.49"
     }
 
     signingConfigs {
