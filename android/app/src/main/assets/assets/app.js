@@ -12480,6 +12480,13 @@
         feed.page = (page.page || feed.page) + 1;
         feed.totalPages = page.totalPages || 0;
         feed.hasMore = !!page.hasMore && items.length > 0;
+        // 池尾自动换批：iTunes 榜单池实际只有约 3 页，随机起始页落在池尾时
+        // hasMore=false 会让首屏滚动无法续页；推荐流取到最后一页就换一个流派池接着取。
+        if (!feed.hasMore && items.length && !filters.query.trim()) {
+          feed.pool = MusicSource.pickPool(filters.genre, filters.region);
+          feed.page = pickFreshPage(feed.totalPages, true);
+          feed.hasMore = true;
+        }
         feed.note = page.note || '';
         if (!visible.length && remaining > 0) {
           if (feed.hasMore) return fetchChunk(token, remaining - 1, used);
@@ -12603,6 +12610,10 @@
           items.forEach(function (item) { feed.known[item.id] = item; });
           feed.totalPages = page.totalPages || feed.totalPages;
           feed.hasMore = !!page.hasMore && items.length > 0;
+          if (!feed.hasMore && items.length && !filters.query.trim()) {
+            feed.pool = MusicSource.pickPool(filters.genre, filters.region);
+            feed.hasMore = true;
+          }
           const hideSeen = !filters.query.trim();
           const fresh = items.filter(function (item) {
             return !feed.shown[item.id] && !isSaved(item) &&
