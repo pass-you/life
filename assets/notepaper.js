@@ -671,7 +671,7 @@ window.LifeNotepaper = (function () {
       (textColor ? ' style="color:' + textColor + '"' : '') + '></div>' +
       '<footer class="np-card-meta"' + (ink ? ' style="color:' + ink.faint + '"' : '') + '>' +
       '<span>' + R.countChars(note.content) + ' 字</span>' +
-      (note.category ? '<span>' + esc(note.category) + '</span>' : '') +
+      (note.category ? '<span class="np-card-cat">' + esc(note.category) + '</span>' : '') +
       '<span>' + esc(shortStamp(note.updatedAt)) + '</span>' +
       '<button type="button" class="np-card-more" aria-label="更多操作">⋯</button>' +
       '</footer>' +
