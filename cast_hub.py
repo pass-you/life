@@ -535,6 +535,38 @@ def inject_event(ev: dict) -> None:
             _send_input(*inputs)
 
 
+# ---------------- 电源：远程会话期间防息屏/休眠 ----------------
+
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+_ES_DISPLAY_REQUIRED = 0x00000002
+
+
+def keep_awake(on: bool) -> None:
+    """投屏/被远程操作期间阻止系统息屏与自动休眠；会话结束恢复电源策略。
+
+    在采集线程上调用：ES_CONTINUOUS 请求按线程记账，线程退出时系统自动撤销，
+    异常退出也不会把电脑永久留在不休眠状态。DISPLAY_REQUIRED 同时能把已息屏
+    的显示器重新点亮（未锁屏时手机立即恢复实时画面）。
+    """
+    try:
+        flags = _ES_CONTINUOUS
+        if on:
+            flags |= _ES_SYSTEM_REQUIRED | _ES_DISPLAY_REQUIRED
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+def wake_display() -> None:
+    """输入注入前重置空闲计时器：纯操作（无观看）时也不让电脑睡着。"""
+    try:
+        ctypes.windll.kernel32.SetThreadExecutionState(
+            _ES_SYSTEM_REQUIRED | _ES_DISPLAY_REQUIRED)
+    except Exception:
+        pass
+
+
 # ---------------- 屏幕采集（Pillow，可选依赖） ----------------
 
 def capture_available() -> bool:
@@ -1131,6 +1163,7 @@ class CastHub:
         elif target == "pc" and client.paired:
             # 凭配对码认证的手机控制连接 / 观看浮层可注入（浮层经 adb 转发也是回环，
             # 不能按地址区分）；本机页面 hello/ui 未配对，不允许。连接即可操作。
+            wake_display()
             try:
                 inject_event(msg)
             except Exception:
@@ -1265,6 +1298,7 @@ class CastHub:
     def _capture_loop(self, stop: threading.Event) -> None:
         interval = 1.0 / CAPTURE_FPS
         me = threading.current_thread()
+        keep_awake(True)   # 有人观看电脑屏幕：防息屏/休眠，否则手机端冻结在最后一帧
         prev_raw: bytes | None = None
         last_frame: bytes | None = None
         static_ticks = 0
@@ -1305,6 +1339,7 @@ class CastHub:
                     self._video_cond.notify()
             elapsed = time.time() - started
             stop.wait(max(0.005, interval - elapsed))
+        keep_awake(False)  # 与 keep_awake(True) 同线程：撤销持续请求，恢复电源策略
         with self.lock:
             if self.capture_thread is me:
                 self.capture_thread = None

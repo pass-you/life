@@ -413,19 +413,6 @@ window.LangStudy = (function () {
       '  <div class="lang-stat"><b>' + totalLearned + '</b><span>累计学会（词）</span></div>' +
       '</div>' +
       '<div class="lang-heat" aria-label="最近 30 天打卡记录">' + heatStrip(days) + '</div>' +
-      '<div class="lang-prefs">' +
-      '  <span class="lang-pref-group" role="group" aria-label="英语发音口音">' +
-      '    <button type="button" class="lang-pill' + (prefs.accent === 'us' ? ' is-on' : '') + '" data-accent="us" aria-pressed="' + (prefs.accent === 'us') + '">美音</button>' +
-      '    <button type="button" class="lang-pill' + (prefs.accent === 'uk' ? ' is-on' : '') + '" data-accent="uk" aria-pressed="' + (prefs.accent === 'uk') + '">英音</button>' +
-      '  </span>' +
-      '  <span class="lang-pref-group" role="group" aria-label="每组词数">' +
-      [10, 15, 20].map(function (n) {
-        return '<button type="button" class="lang-pill' + (prefs.groupSize === n ? ' is-on' : '') + '" data-gsize="' + n + '" aria-pressed="' + (prefs.groupSize === n) + '">每组 ' + n + ' 词</button>';
-      }).join('') +
-      '  </span>' +
-      '  <label class="lang-pref-check"><input type="checkbox" data-auto' + (prefs.auto ? ' checked' : '') + '> 自动发音</label>' +
-      '  <label class="lang-pref-check"><input type="checkbox" data-spell' + (prefs.spell ? ' checked' : '') + '> 组末拼写测试</label>' +
-      '</div>' +
       '<div class="lang-books">';
     BOOKS.forEach(function (book) {
       html +=
@@ -436,8 +423,6 @@ window.LangStudy = (function () {
         '  </div>' +
         '  <div class="lang-book-meta" data-book-meta>正在读取词书…</div>' +
         '  <div class="lang-book-actions">' +
-        '    <label class="lang-daily">每日新词 <input type="number" min="0" max="200" step="5" data-daily value="' +
-             (data.daily[book.id] != null ? data.daily[book.id] : root.LangRecord.DEFAULT_DAILY[book.id]) + '"></label>' +
         '    <span class="lang-book-btns">' +
         '      <button type="button" class="btn lang-listen-btn" data-listen-open title="随身听：循环播放单词">♪ 随身听</button>' +
         '      <button type="button" class="btn lang-start" data-start>开始学习</button>' +
@@ -453,46 +438,9 @@ window.LangStudy = (function () {
     body().dataset.view = 'home';
     body().innerHTML = html;
 
-    body().querySelectorAll('[data-accent]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        prefs.accent = btn.dataset.accent;
-        savePrefs();
-        body().querySelectorAll('[data-accent]').forEach(function (b) {
-          var on = b.dataset.accent === prefs.accent;
-          b.classList.toggle('is-on', on);
-          b.setAttribute('aria-pressed', String(on));
-        });
-      });
-    });
-    body().querySelectorAll('[data-gsize]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        prefs.groupSize = Number(btn.dataset.gsize);
-        savePrefs();
-        body().querySelectorAll('[data-gsize]').forEach(function (b) {
-          var on = Number(b.dataset.gsize) === prefs.groupSize;
-          b.classList.toggle('is-on', on);
-          b.setAttribute('aria-pressed', String(on));
-        });
-      });
-    });
-    body().querySelector('[data-auto]').addEventListener('change', function (ev) {
-      prefs.auto = ev.target.checked;
-      savePrefs();
-    });
-    body().querySelector('[data-spell]').addEventListener('change', function (ev) {
-      prefs.spell = ev.target.checked;
-      savePrefs();
-    });
 
     body().querySelectorAll('.lang-book').forEach(function (el) {
       var book = bookById(el.dataset.book);
-      var dailyInput = el.querySelector('[data-daily]');
-      dailyInput.addEventListener('change', function () {
-        var value = Math.min(200, Math.max(0, Math.round(Number(dailyInput.value) || 0)));
-        dailyInput.value = value;
-        getData().daily[book.id] = value;
-        if (onChange) onChange();
-      });
       el.querySelector('[data-start]').addEventListener('click', function () { startBook(book); });
       el.querySelector('[data-listen-open]').addEventListener('click', function () { openListen(book); });
       refreshBookRow(book, el);
@@ -1776,11 +1724,86 @@ window.LangStudy = (function () {
     restartListenWord();
   }
 
+  /* ---------------- 设置（渲染进全站设置页「语言学习」栏目） ---------------- */
+
+  function renderSettingsPanel(container) {
+    var data = getData();
+    var html =
+      '<section class="settings-section">' +
+      '<h3>发音与学习</h3>' +
+      '<div class="lang-prefs">' +
+      '  <span class="lang-pref-group" role="group" aria-label="英语发音口音">' +
+      '    <button type="button" class="lang-pill' + (prefs.accent === 'us' ? ' is-on' : '') + '" data-accent="us" aria-pressed="' + (prefs.accent === 'us') + '">美音</button>' +
+      '    <button type="button" class="lang-pill' + (prefs.accent === 'uk' ? ' is-on' : '') + '" data-accent="uk" aria-pressed="' + (prefs.accent === 'uk') + '">英音</button>' +
+      '  </span>' +
+      '  <span class="lang-pref-group" role="group" aria-label="每组词数">' +
+      [10, 15, 20].map(function (n) {
+        return '<button type="button" class="lang-pill' + (prefs.groupSize === n ? ' is-on' : '') + '" data-gsize="' + n + '" aria-pressed="' + (prefs.groupSize === n) + '">每组 ' + n + ' 词</button>';
+      }).join('') +
+      '  </span>' +
+      '  <label class="lang-pref-check"><input type="checkbox" data-auto' + (prefs.auto ? ' checked' : '') + '> 自动发音</label>' +
+      '  <label class="lang-pref-check"><input type="checkbox" data-spell' + (prefs.spell ? ' checked' : '') + '> 组末拼写测试</label>' +
+      '</div>' +
+      '<p class="settings-hint">口音与发音开关影响学习卡片和随身听；每组词数与拼写测试在下一组学习开始时生效。偏好存本机。</p>' +
+      '</section>' +
+      '<section class="settings-section">' +
+      '<h3>每日新词配额</h3>';
+    BOOKS.forEach(function (book) {
+      html += '<label class="lang-daily">' + esc(book.name) +
+        ' <input type="number" min="0" max="200" step="5" data-daily="' + book.id + '" value="' +
+        (data.daily[book.id] != null ? data.daily[book.id] : root.LangRecord.DEFAULT_DAILY[book.id]) + '"></label>';
+    });
+    html += '<p class="settings-hint">每天安排的新词数量上限（0 表示只复习不学新词）；配额随日历 MD 文件保存并同步。</p>' +
+      '</section>';
+    container.innerHTML = html;
+
+    container.querySelectorAll('[data-accent]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        prefs.accent = btn.dataset.accent;
+        savePrefs();
+        container.querySelectorAll('[data-accent]').forEach(function (b) {
+          var on = b.dataset.accent === prefs.accent;
+          b.classList.toggle('is-on', on);
+          b.setAttribute('aria-pressed', String(on));
+        });
+      });
+    });
+    container.querySelectorAll('[data-gsize]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        prefs.groupSize = Number(btn.dataset.gsize);
+        savePrefs();
+        container.querySelectorAll('[data-gsize]').forEach(function (b) {
+          var on = Number(b.dataset.gsize) === prefs.groupSize;
+          b.classList.toggle('is-on', on);
+          b.setAttribute('aria-pressed', String(on));
+        });
+      });
+    });
+    container.querySelector('[data-auto]').addEventListener('change', function (ev) {
+      prefs.auto = ev.target.checked;
+      savePrefs();
+    });
+    container.querySelector('[data-spell]').addEventListener('change', function (ev) {
+      prefs.spell = ev.target.checked;
+      savePrefs();
+    });
+    container.querySelectorAll('[data-daily]').forEach(function (input) {
+      input.addEventListener('change', function () {
+        var value = Math.min(200, Math.max(0, Math.round(Number(input.value) || 0)));
+        input.value = value;
+        getData().daily[input.dataset.daily] = value;
+        if (onChange) onChange();
+      });
+    });
+    return null;
+  }
+
   return {
     init: init,
     open: open,
     close: close,
     back: back,
-    isOpen: function () { return !!overlay; }
+    isOpen: function () { return !!overlay; },
+    renderSettingsPanel: renderSettingsPanel
   };
 })();

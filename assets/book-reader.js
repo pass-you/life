@@ -129,11 +129,7 @@
       (item.author ? '<span>' + esc(item.author) + '</span>' : '') + '</p>' +
       '<div class="book-reader-actions">' +
       (isText ? '' :
-        '<button type="button" class="book-reader-btn" data-book-toc aria-expanded="false" aria-label="目录">目录</button>' +
-        '<button type="button" class="book-reader-btn" data-book-flow aria-label="切换翻页/滚动">' +
-        (state.flow === 'scrolled' ? '翻页' : '滚动') + '</button>') +
-      '<button type="button" class="book-reader-btn" data-book-font-down aria-label="减小字号">A−</button>' +
-      '<button type="button" class="book-reader-btn" data-book-font-up aria-label="增大字号">A＋</button>' +
+        '<button type="button" class="book-reader-btn" data-book-toc aria-expanded="false" aria-label="目录">目录</button>') +
       '</div></div>' +
       '<div class="book-reader-stage">' +
       '<div class="book-reader-loading" role="status">正在打开…</div>' +
@@ -156,7 +152,6 @@
     const pctEl = layer.querySelector('.book-reader-pct');
     const tocPanel = layer.querySelector('.book-reader-toc');
     const tocButton = layer.querySelector('[data-book-toc]');
-    const flowButton = layer.querySelector('[data-book-flow]');
     const prevButton = layer.querySelector('.book-reader-nav-prev');
     const nextButton = layer.querySelector('.book-reader-nav-next');
 
@@ -300,6 +295,20 @@
       if (hooks.onClose) hooks.onClose();
     }
     state.close = closeReader;
+    // 全站设置页「读书」栏目改字号 / 翻页模式时即时应用到打开中的书。
+    state.setFontSize = function (value) {
+      state.fontSize = Math.min(32, Math.max(12, Math.round(Number(value) || 18)));
+      savePrefs({ fontSize: state.fontSize });
+      restyle();
+    };
+    state.setFlow = function (value) {
+      state.flow = value === 'scrolled' ? 'scrolled' : 'paginated';
+      savePrefs({ flow: state.flow });
+      if (state.view && state.view.renderer) {
+        state.view.renderer.setAttribute('flow', state.flow);
+      }
+      tuneLayout();
+    };
     current = state;
 
     // 安卓返回手势与 Esc 共用：翻译卡 / 气泡 → 目录 → 阅读器本体。
@@ -339,25 +348,6 @@
     if (tocButton) tocButton.addEventListener('click', function () { toggleToc(); });
     if (prevButton) prevButton.addEventListener('click', function () { if (state.view) state.view.goLeft(); });
     if (nextButton) nextButton.addEventListener('click', function () { if (state.view) state.view.goRight(); });
-    if (flowButton) flowButton.addEventListener('click', function () {
-      state.flow = state.flow === 'scrolled' ? 'paginated' : 'scrolled';
-      savePrefs({ flow: state.flow });
-      flowButton.textContent = state.flow === 'scrolled' ? '翻页' : '滚动';
-      if (state.view && state.view.renderer) {
-        state.view.renderer.setAttribute('flow', state.flow);
-      }
-      tuneLayout();
-    });
-    layer.querySelector('[data-book-font-down]').addEventListener('click', function () {
-      state.fontSize = Math.max(12, state.fontSize - 1);
-      savePrefs({ fontSize: state.fontSize });
-      restyle();
-    });
-    layer.querySelector('[data-book-font-up]').addEventListener('click', function () {
-      state.fontSize = Math.min(32, state.fontSize + 1);
-      savePrefs({ fontSize: state.fontSize });
-      restyle();
-    });
     if (tocPanel) tocPanel.addEventListener('click', function (event) {
       const btn = event.target.closest('[data-toc-href]');
       if (!btn || !state.view) return;
@@ -477,11 +467,47 @@
     }
   }
 
+  /* ---------------- 设置（渲染进全站设置页「读书」栏目） ---------------- */
+
+  function renderSettingsPanel(container) {
+    const saved = prefs();
+    const fontSize = Number(saved.fontSize) >= 12 && Number(saved.fontSize) <= 32 ? Number(saved.fontSize) : 18;
+    const flow = saved.flow === 'scrolled' ? 'scrolled' : 'paginated';
+    container.innerHTML =
+      '<section class="settings-section">' +
+      '<h3>正文字号</h3>' +
+      '<div class="np-set-row"><span><b>字号</b><small>EPUB / TXT / MD 正文的字号（12–32px）</small></span>' +
+      '<span class="np-set-font"><input type="range" min="12" max="32" step="1" value="' + fontSize + '" data-book-fontsize aria-label="正文字号">' +
+      '<output data-book-fontsize-out>' + fontSize + 'px</output></span></div>' +
+      '</section>' +
+      '<section class="settings-section">' +
+      '<h3>翻页模式</h3>' +
+      '<label class="np-set-row"><span><b>默认排版</b><small>EPUB / PDF 等分页书籍的阅读方式</small></span>' +
+      '<select data-book-flow aria-label="翻页模式">' +
+      '<option value="paginated"' + (flow === 'paginated' ? ' selected' : '') + '>翻页</option>' +
+      '<option value="scrolled"' + (flow === 'scrolled' ? ' selected' : '') + '>滚动</option>' +
+      '</select></label>' +
+      '<p class="settings-hint">偏好存本机；书打开时修改立即生效。字体与主题色跟随全站「外观」设置。</p>' +
+      '</section>';
+    const sizeInput = container.querySelector('[data-book-fontsize]');
+    sizeInput.addEventListener('input', function () {
+      container.querySelector('[data-book-fontsize-out]').textContent = sizeInput.value + 'px';
+      if (current && current.setFontSize) current.setFontSize(sizeInput.value);
+      else savePrefs({ fontSize: Number(sizeInput.value) });
+    });
+    container.querySelector('[data-book-flow]').addEventListener('change', function (event) {
+      if (current && current.setFlow) current.setFlow(event.target.value);
+      else savePrefs({ flow: event.target.value });
+    });
+    return null;
+  }
+
   return {
     open: open,
     close: close,
     back: function () { if (current && current.back) current.back(); else close(); },
     isOpen: isOpen,
-    clearPos: clearPos
+    clearPos: clearPos,
+    renderSettingsPanel: renderSettingsPanel
   };
 });

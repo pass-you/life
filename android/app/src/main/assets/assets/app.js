@@ -2863,7 +2863,7 @@
       'placeholder="' + (tokenSaved ? '已保存，留空继续使用' : 'github_pat_… 或 ghp_…') + '"></label>' +
       '</div>' +
       '<p class="cloud-hint">token 会随日历 md 文件一起保存（明文），换浏览器或换设备导入同一个文件即可自动恢复，不会经过任何第三方服务器；' +
-      '分享或公开该文件前，请先点「断开」清除 token，并清除文件里的 TMDB Key（找电影「Key」面板）、高德 Key（世界地图图源面板）与天行 Key（食谱「中餐源」面板）。' +
+      '分享或公开该文件前，请先点「断开」清除 token，并在「设置」对应栏目清除 TMDB Key（找电影）、高德 Key（世界地图）与天行 Key（食谱）。' +
       '建议在 GitHub → Settings → Developer settings → Fine-grained tokens 生成：' +
       '只勾这个仓库，权限只给 <b>Contents: Read and write</b>。' +
       '<a href="https://github.com/settings/tokens?type=fine-grained" target="_blank" rel="noopener">创建 token</a>' +
@@ -3082,6 +3082,171 @@
     if (updCheck) updCheck.disabled = UPDATE.checking || UPDATE.busy;
   }
 
+  /* ---------------- 设置面板（全站唯一入口：日/月/年顶栏齿轮） ----------------
+   * 二级栏目分类：通用 / 外观 + 每个模块一个栏目。模块栏目内容由各模块的
+   * renderSettingsPanel(container) 渲染（返回清理函数），模块内部不再有设置页。 */
+
+  const SETTINGS_TABS = [
+    { id: 'general', label: '通用' },
+    { id: 'appearance', label: '外观' },
+    { id: 'notepaper', label: '花笺' },
+    { id: 'translate', label: '翻译' },
+    { id: 'lang', label: '语言学习' },
+    { id: 'movie', label: '找电影' },
+    { id: 'meal', label: '食谱' },
+    { id: 'world', label: '世界地图' },
+    { id: 'book', label: '读书' },
+    { id: 'cast', label: '互联' }
+  ];
+
+  // 找电影栏目：片源切换 + TMDB Key（原电影面板内的 Key 面板迁到这里）。
+  function renderMovieSettings(box) {
+    box.innerHTML =
+      '<section class="settings-section">' +
+      '<h3>片源</h3>' +
+      '<div class="settings-actions" role="group" aria-label="选择片源">' +
+      '<button type="button" class="btn btn-sm settings-choice" data-mprovider="cinemeta">Cinemeta 英文片库（免 Key）</button>' +
+      '<button type="button" class="btn btn-sm settings-choice" data-mprovider="tmdb">TMDB 中文片库</button>' +
+      '</div>' +
+      '<p class="settings-status" id="movie-set-status" role="status" aria-live="polite"></p>' +
+      '<p class="settings-hint">不填 Key 也能用——Cinemeta 是英文全量片库。填一个免费的 TMDB ' +
+      '<b>API Key (v3 auth)</b> 后可切到中文片库：片名、简介、类型都是中文，筛选也更精确。</p>' +
+      '</section>' +
+      '<section class="settings-section">' +
+      '<h3>TMDB API Key</h3>' +
+      '<div class="movie-keyrow">' +
+      '<input id="movie-set-key" type="text" spellcheck="false" autocomplete="off" enterkeyhint="go" ' +
+      'aria-label="TMDB API Key" placeholder="粘贴 TMDB API Key">' +
+      '<button type="button" class="btn btn-sm btn-primary" id="movie-set-save">保存并切换</button>' +
+      '<button type="button" class="btn btn-sm" id="movie-set-clear" hidden>清除 Key</button>' +
+      '<a class="btn btn-sm" href="https://www.themoviedb.org/settings/api" target="_blank" ' +
+      'rel="noopener noreferrer">去申请 Key</a>' +
+      '</div>' +
+      '<p class="settings-hint">Key 会随日历 MD 文件一起保存，换浏览器导入同一个文件即可恢复；分享文件前请先清除。</p>' +
+      '</section>';
+    const status = box.querySelector('#movie-set-status');
+    const keyInput = box.querySelector('#movie-set-key');
+    const clearBtn = box.querySelector('#movie-set-clear');
+    function refresh() {
+      const st = MovieSource.state();
+      Array.prototype.forEach.call(box.querySelectorAll('[data-mprovider]'), function (btn) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.mprovider === st.provider));
+      });
+      clearBtn.hidden = !st.hasKey;
+      keyInput.placeholder = st.hasKey
+        ? '已保存（末尾 ' + st.keyTail + '），粘贴新 Key 可替换'
+        : '粘贴 TMDB API Key（API Key (v3 auth)）';
+      status.textContent = '当前片源：' + st.source +
+        (st.hasKey ? '（Key 末 ' + st.keyTail + '）' : '') +
+        (st.error ? ' · ' + st.error : '');
+    }
+    function saveKey() {
+      const value = keyInput.value.trim();
+      if (!value) { status.textContent = '先把 Key 粘进来。'; keyInput.focus(); return; }
+      MovieSource.setKey(value);
+      markDirty();
+      window.dispatchEvent(new Event('life:movie-source-change'));
+      keyInput.value = '';
+      status.textContent = '正在验证…';
+      refresh();
+      MovieSource.online().then(function (ok) {
+        if (!box.isConnected) return;
+        refresh();
+        status.textContent = ok && MovieSource.provider() === 'tmdb'
+          ? 'Key 有效，已切到 TMDB 中文片库。'
+          : ok
+            ? 'Key 没通过验证：' + (MovieSource.state().error || '网络异常') +
+              '。已继续使用 Cinemeta 英文片库，确认复制的是「API Key (v3 auth)」那一串。'
+            : '片源没连上：' + (MovieSource.state().error || '网络异常') + '。检查网络后再试。';
+      });
+    }
+    box.querySelector('#movie-set-save').addEventListener('click', saveKey);
+    keyInput.addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      saveKey();
+    });
+    clearBtn.addEventListener('click', function () {
+      MovieSource.setKey('');
+      markDirty();
+      window.dispatchEvent(new Event('life:movie-source-change'));
+      refresh();
+      status.textContent = '已清除 Key，回到 Cinemeta 英文片库。';
+    });
+    Array.prototype.forEach.call(box.querySelectorAll('[data-mprovider]'), function (btn) {
+      btn.addEventListener('click', function () {
+        if (btn.dataset.mprovider === 'tmdb' && !MovieSource.hasKey()) {
+          status.textContent = 'TMDB 中文片库需要 API Key：先在下栏填写并保存。';
+          keyInput.focus();
+          return;
+        }
+        MovieSource.setProvider(btn.dataset.mprovider);
+        refresh();
+        window.dispatchEvent(new Event('life:movie-source-change'));
+      });
+    });
+    refresh();
+    return null;
+  }
+
+  // 食谱栏目：天聚中餐源开关 + Key（原食谱面板内的「中餐源」面板迁到这里）。
+  function renderMealSettings(box) {
+    box.innerHTML =
+      '<section class="settings-section">' +
+      '<h3>天聚数行中餐源</h3>' +
+      '<label class="settings-toggle"><input type="checkbox" id="meal-set-on">' +
+      '<span>启用中餐源（「中国」筛选 / 中文搜索）</span></label>' +
+      '<div class="movie-keyrow">' +
+      '<input id="meal-set-key" type="password" spellcheck="false" autocomplete="off" ' +
+      'aria-label="天聚数行 API Key" placeholder="粘贴天聚数行 API Key（填完点别处或回车生效）">' +
+      '<button type="button" class="btn btn-sm" id="meal-set-clear" hidden>清除</button>' +
+      '<a class="btn btn-sm" href="https://www.tianapi.com/apiview/23" target="_blank" ' +
+      'rel="noopener noreferrer">去申请 Key</a>' +
+      '</div>' +
+      '<p class="settings-status" id="meal-set-status" role="status" aria-live="polite"></p>' +
+      '<p class="settings-hint">默认关闭——TheMealDB 国际库免 Key，中餐条目较少。开启并填入天聚数行' +
+      '「菜谱查询」接口的 Key 后，「中国」筛选与中文搜索改用中餐源：菜名、食材用量、做法、小贴士全中文' +
+      '（官方接口无成品图，卡片用文字占位）。免费 100 次/天，额度用尽或 Key 失效时自动回落 TheMealDB。' +
+      'Key 与开关随日历 MD 文件一起保存（明文），换设备导入即恢复；分享或公开文件前请先清除。</p>' +
+      '</section>';
+    const onInput = box.querySelector('#meal-set-on');
+    const keyInput = box.querySelector('#meal-set-key');
+    const clearBtn = box.querySelector('#meal-set-clear');
+    const status = box.querySelector('#meal-set-status');
+    function refresh() {
+      const cfg = MealSource.getTian();
+      onInput.checked = cfg.on;
+      if (keyInput.value !== cfg.key) keyInput.value = cfg.key;
+      clearBtn.hidden = !cfg.key;
+      const st = MealSource.state().tian;
+      status.textContent = st.blocked
+        ? '中餐源暂不可用：' + st.blocked + '（已回落 TheMealDB）'
+        : cfg.on && st.configured
+          ? '中餐源已启用：「中国」筛选与中文搜索走天聚中餐源。'
+          : cfg.on && cfg.key
+            ? 'Key 格式不对：应为 16–64 位十六进制字符，请核对后重填。'
+            : '';
+    }
+    // Key 输入在 change（失焦 / 回车）时才提交：避免半截 Key 就发请求白耗额度。
+    function apply() {
+      const changed = MealSource.setTian({ key: keyInput.value.trim(), on: onInput.checked });
+      refresh();
+      if (changed) {
+        markDirty();
+        window.dispatchEvent(new Event('life:meal-source-change'));
+      }
+    }
+    onInput.addEventListener('change', apply);
+    keyInput.addEventListener('change', apply);
+    clearBtn.addEventListener('click', function () {
+      keyInput.value = '';
+      onInput.checked = false;
+      apply();
+    });
+    refresh();
+    return null;
+  }
+
   function openSettings() {
     if (document.querySelector('.settings-modal')) return;
     const overlay = document.createElement('div');
@@ -3094,8 +3259,16 @@
       '<div class="expense-head"><div>' +
       '<p class="eyebrow">人生日历</p>' +
       '<h2 id="settings-title">设置</h2>' +
-      '<p class="sub">生日、文件保存与云端同步，都在这里管理</p>' +
+      '<p class="sub">全站所有设置都在这里，按栏目分类管理</p>' +
       '</div><button type="button" class="expense-close" aria-label="关闭设置">×</button></div>' +
+      '<div class="settings-tabs" role="tablist" aria-label="设置分类">' +
+      SETTINGS_TABS.map(function (tab) {
+        return '<button type="button" class="settings-tab" role="tab" id="settings-tab-' + tab.id +
+          '" data-tab="' + tab.id + '" aria-selected="' + (tab.id === 'general') +
+          '" aria-controls="settings-panel-' + tab.id + '">' + tab.label + '</button>';
+      }).join('') +
+      '</div>' +
+      '<div class="settings-tabpanel" role="tabpanel" id="settings-panel-general" data-tabpanel="general" aria-labelledby="settings-tab-general">' +
       '<section class="settings-section">' +
       '<h3>数据文件</h3>' +
       '<p class="settings-status" id="settings-file-status" role="status" aria-live="polite"></p>' +
@@ -3115,18 +3288,6 @@
       '<button type="button" class="btn btn-sm" id="settings-assets-migrate">外置内嵌图片</button>' +
       '</div>' +
       '<p class="settings-hint">新插入的图片自动压缩后存进「' + esc(assetsDirName()) + '」附件文件夹，MD 里只留引用；旧文件里的大内嵌图可一键外置瘦身。导出副本仍是自包含单文件。</p>' +
-      '</section>' +
-      '<section class="settings-section">' +
-      '<h3>界面字体</h3>' +
-      '<div class="settings-actions font-options" role="group" aria-label="选择界面字体">' +
-      fontOptionsHtml() +
-      '</div>' +
-      '<div class="settings-actions">' +
-      '<button type="button" class="btn btn-sm" id="settings-font-import">导入字体文件</button>' +
-      '<input type="file" id="settings-font-file" accept=".ttf,.otf,.woff,.woff2" multiple hidden>' +
-      '</div>' +
-      '<p class="settings-status" id="settings-font-status" hidden></p>' +
-      '<p class="settings-hint">整站正文与标题跟随所选字体，按钮文字即实际效果。内置字体全部系统自带，零下载零联网；也可以导入自己的 ttf / otf / woff / woff2 字体文件（只存本机，点字体右侧 × 删除）。选择随 MD 文件保存；自定义字体的文件本身不随 MD 同步，换设备需重新导入字体文件。</p>' +
       '</section>' +
       '<section class="settings-section">' +
       '<h3>生日与日历范围</h3>' +
@@ -3161,32 +3322,129 @@
         '</div>' +
         '<p class="settings-hint">运行期间会自动检查新版本，无需重启；发现后可立即更新，也可以稍后在这里更新。</p>' +
         '</section>' : '') +
+      '</div>' +
+      '<div class="settings-tabpanel" role="tabpanel" id="settings-panel-appearance" data-tabpanel="appearance" aria-labelledby="settings-tab-appearance" hidden>' +
+      '<section class="settings-section">' +
+      '<h3>主题色</h3>' +
+      '<div id="settings-theme-mount"></div>' +
+      '<p class="settings-hint">点色块即全站换色；「+」取色器选任意颜色，自动收进颜色圈（右键 / 长按删除）。主题色与自定义色板随日历 MD 文件保存并同步。</p>' +
+      '</section>' +
+      '<section class="settings-section">' +
+      '<h3>界面字体</h3>' +
+      '<div class="settings-actions font-options" role="group" aria-label="选择界面字体">' +
+      fontOptionsHtml() +
+      '</div>' +
+      '<div class="settings-actions">' +
+      '<button type="button" class="btn btn-sm" id="settings-font-import">导入字体文件</button>' +
+      '<input type="file" id="settings-font-file" accept=".ttf,.otf,.woff,.woff2" multiple hidden>' +
+      '</div>' +
+      '<p class="settings-status" id="settings-font-status" hidden></p>' +
+      '<p class="settings-hint">整站正文与标题跟随所选字体，按钮文字即实际效果。内置字体全部系统自带，零下载零联网；也可以导入自己的 ttf / otf / woff / woff2 字体文件（只存本机，点字体右侧 × 删除）。选择随 MD 文件保存；自定义字体的文件本身不随 MD 同步，换设备需重新导入字体文件。</p>' +
+      '</section>' +
+      '</div>' +
+      SETTINGS_TABS.slice(2).map(function (tab) {
+        return '<div class="settings-tabpanel" role="tabpanel" id="settings-panel-' + tab.id +
+          '" data-tabpanel="' + tab.id + '" aria-labelledby="settings-tab-' + tab.id + '" hidden>' +
+          '<div class="settings-module" data-module="' + tab.id + '"></div></div>';
+      }).join('') +
       '</div>';
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
     refreshSettingsStatus();
 
+    // 模块栏目渲染器：返回清理函数（切栏目 / 关设置时调用，收尾录制等全局监听）。
+    const moduleRenderers = {
+      notepaper: function (box) { return window.LifeNotepaper ? LifeNotepaper.renderSettingsPanel(box) : null; },
+      translate: function (box) { return window.LifeTranslate ? LifeTranslate.renderSettingsPanel(box) : null; },
+      lang: function (box) { return window.LangStudy ? LangStudy.renderSettingsPanel(box) : null; },
+      movie: renderMovieSettings,
+      meal: renderMealSettings,
+      world: function (box) { return window.WorldMap ? WorldMap.renderSettingsPanel(box) : null; },
+      book: function (box) { return window.BookReader ? BookReader.renderSettingsPanel(box) : null; },
+      cast: function (box) { return window.Cast ? Cast.renderSettingsPanel(box) : null; }
+    };
+    const themePark = document.getElementById('themePark');
+    const themeNode = themePark.querySelector('.theme');
+    const themeMount = overlay.querySelector('#settings-theme-mount');
+    let moduleCleanup = null;
+
+    function showTab(id) {
+      if (moduleCleanup) { moduleCleanup(); moduleCleanup = null; }
+      Array.prototype.forEach.call(overlay.querySelectorAll('[data-tab]'), function (btn) {
+        const on = btn.dataset.tab === id;
+        btn.setAttribute('aria-selected', String(on));
+        btn.tabIndex = on ? 0 : -1;
+      });
+      Array.prototype.forEach.call(overlay.querySelectorAll('[data-tabpanel]'), function (panel) {
+        panel.hidden = panel.dataset.tabpanel !== id;
+      });
+      // 主题色控件整体挂进「外观」栏目（事件绑定不变）；离开时收回停靠区。
+      if (id === 'appearance') {
+        themeMount.appendChild(themeNode);
+      } else if (themeNode.parentNode === themeMount) {
+        closeColorPanel();
+        themePark.appendChild(themeNode);
+      }
+      const renderer = moduleRenderers[id];
+      if (renderer) {
+        const box = overlay.querySelector('[data-module="' + id + '"]');
+        box.innerHTML = '';
+        moduleCleanup = renderer(box) || null;
+      }
+      refreshSettingsStatus();
+    }
+
     function close() {
       if (!overlay.isConnected) return;
+      if (moduleCleanup) { moduleCleanup(); moduleCleanup = null; }
+      if (themeNode.parentNode === themeMount) {
+        closeColorPanel();
+        themePark.appendChild(themeNode);
+      }
       overlay.remove();
       fontGroupRefresh = null;
       if (!document.querySelector('.expense-modal')) {
         document.body.classList.remove('modal-open');
       }
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('hashchange', close);
     }
 
     function onKey(event) {
-      if (event.key === 'Escape') close();
+      if (event.key !== 'Escape') return;
+      // 模块快捷键录制中（花笺 / 翻译）：Esc 只取消录制，不关设置页。
+      // 本监听先于模块录制监听注册，须放行让录制方收尾。
+      if (overlay.querySelector('.is-recording')) return;
+      // capture 抢在全局返回键之前：颜色面板开着先收面板，否则关设置。
+      event.preventDefault();
+      event.stopPropagation();
+      if (!colorPanel.hidden) { closeColorPanel(); return; }
+      close();
     }
 
     overlay.querySelector('.expense-close').addEventListener('click', close);
     overlay.addEventListener('click', function (event) {
       if (event.target === overlay) close();
     });
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
     window.addEventListener('hashchange', close);
+
+    const tabButtons = Array.prototype.slice.call(overlay.querySelectorAll('[data-tab]'));
+    tabButtons.forEach(function (btn, index) {
+      btn.tabIndex = btn.dataset.tab === 'general' ? 0 : -1;
+      btn.addEventListener('click', function () { showTab(btn.dataset.tab); });
+      btn.addEventListener('keydown', function (event) {
+        let next = null;
+        if (event.key === 'ArrowRight') next = (index + 1) % tabButtons.length;
+        else if (event.key === 'ArrowLeft') next = (index - 1 + tabButtons.length) % tabButtons.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = tabButtons.length - 1;
+        if (next === null) return;
+        event.preventDefault();
+        tabButtons[next].focus();
+        showTab(tabButtons[next].dataset.tab);
+      });
+    });
 
     // 文件操作会弹系统对话框 / 触发下载：先关设置，结果提示显示在顶栏状态行。
     function run(action) {
@@ -8560,7 +8818,7 @@
   }
 
   // 翻译入口与记账同款小圆按钮：打开在线互译面板（中 / 英 / 日），
-  // 全局快捷键唤起悬浮卡片的逻辑在 translate.js，快捷键设置也在翻译面板里。
+  // 全局快捷键唤起悬浮卡片的逻辑在 translate.js，快捷键设置在全站设置页「翻译」栏目。
   const TRANSLATE_ICON =
     '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
     '<path d="M4 5.5h8M8 3.5v2M6.3 5.5c.8 3.4 3.1 6.2 6.2 8"/>' +
@@ -8607,10 +8865,12 @@
   // 列表 / 分类 / 分栏编辑 / 磁贴 / 回收站）；全局快捷键悬浮卡片在 notepaper.js。
   const NOTEPAPER_ICON =
     '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
-    '<path d="M6 3.5h9.5L19 7v13.5H6z"/>' +
-    '<path d="M15.5 3.5V7H19"/>' +
-    '<path d="M9 12.2c1.8-1.7 4.2-1.7 6 0-1.8 1.7-4.2 1.7-6 0Z"/>' +
-    '<path d="M12 10.3v3.8M9.5 17h5"/>' +
+    '<circle cx="12" cy="12" r="2.1"/>' +
+    '<path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z"/>' +
+    '<path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(72 12 12)"/>' +
+    '<path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(144 12 12)"/>' +
+    '<path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(216 12 12)"/>' +
+    '<path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(288 12 12)"/>' +
     '</svg>';
 
   function notepaperEntryMarkup() {
@@ -9889,51 +10149,15 @@
       '<p class="sub">' + year + ' 年 ' + month + ' 月 ' + day + ' 日 · ' +
       '<span id="movie-source-note">正在连接片库…</span></p>' +
       '</div><div class="movie-head-actions">' +
-      '<div class="movie-source-switch" role="group" aria-label="选择片源">' +
-      '<button type="button" class="movie-source-btn" data-src="tmdb" aria-pressed="false" ' +
-      'aria-label="TMDB 中文片库（需要 API Key）" title="TMDB 中文片库（需要 API Key）">' +
-      '<svg class="source-logo source-logo-tmdb" viewBox="0 0 26 18" aria-hidden="true" focusable="false">' +
-      '<defs><linearGradient id="source-tmdb-grad" x1="0" y1="0" x2="1" y2="1">' +
-      '<stop offset="0" stop-color="#90cea1"/><stop offset="1" stop-color="#01b4e4"/>' +
-      '</linearGradient></defs>' +
-      '<rect x="0" y="0" width="26" height="18" rx="4" fill="url(#source-tmdb-grad)"/>' +
-      '<text x="13" y="12.4" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" ' +
-      'font-size="7.6" font-weight="700" letter-spacing="-.2" fill="#0d253f">TMDB</text>' +
-      '</svg></button>' +
-      '<button type="button" class="movie-source-btn" data-src="cinemeta" aria-pressed="false" ' +
-      'aria-label="Cinemeta 英文片库（免 Key）" title="Cinemeta 英文片库（免 Key）">' +
-      '<svg class="source-logo source-logo-cine" viewBox="0 0 26 18" aria-hidden="true" focusable="false">' +
-      '<rect x="1.2" y="1.8" width="23.6" height="14.4" rx="3.4" fill="none" ' +
-      'stroke="currentColor" stroke-width="1.5"/>' +
-      '<path d="M6 1.8v14.4M20 1.8v14.4" stroke="currentColor" stroke-width="1.1" opacity=".45"/>' +
-      '<path d="M11 6.4l5 2.6-5 2.6z" fill="currentColor"/>' +
-      '</svg></button>' +
-      '</div>' +
       '<button type="button" class="collection-entry" data-lib="wish" aria-pressed="false" ' +
       'aria-label="想看的电影"><span class="collection-text">想看的电影</span>' +
       '<span class="collection-short">想看</span> <b data-lib-count="wish">0</b></button>' +
       '<button type="button" class="collection-entry" data-lib="watched" aria-pressed="false" ' +
       'aria-label="看过的电影"><span class="collection-text">看过的电影</span>' +
       '<span class="collection-short">看过</span> <b data-lib-count="watched">0</b></button>' +
-      '<button type="button" class="movie-key-open" id="movie-key-open" aria-label="TMDB Key 设置">Key</button>' +
       '<button type="button" class="expense-close movie-close" aria-label="关闭找电影">×</button>' +
       '</div></div>' +
       '<div class="movie-scroll" id="movie-scroll">' +
-      '<div class="movie-keypanel" id="movie-keypanel" tabindex="-1" hidden>' +
-      '<p class="movie-keytitle" id="movie-key-title">可选：用 TMDB Key 切到中文片库</p>' +
-      '<p class="movie-keytext" id="movie-key-text">不填也能用——当前是 Cinemeta 的英文全量片库（免 Key）。填一个免费的 TMDB ' +
-      '<b>API Key (v3 auth)</b> 后，片名、简介、类型都会变成中文，筛选也更精确。' +
-      'Key 会随日历 MD 文件一起保存，换浏览器导入同一个文件即可恢复；分享文件前请先清除 Key。</p>' +
-      '<div class="movie-keyrow">' +
-      '<input id="movie-key-input" type="text" spellcheck="false" autocomplete="off" enterkeyhint="go" ' +
-      'aria-label="TMDB API Key" placeholder="粘贴 TMDB API Key">' +
-      '<button type="button" class="btn btn-sm btn-primary" id="movie-key-save">保存并切换</button>' +
-      '<button type="button" class="btn btn-sm" id="movie-key-clear" hidden>清除 Key</button>' +
-      '<a class="btn btn-sm" href="https://www.themoviedb.org/settings/api" target="_blank" ' +
-      'rel="noopener noreferrer">去申请 Key</a>' +
-      '</div>' +
-      '<p class="movie-keyhint" id="movie-key-hint" role="status" aria-live="polite"></p>' +
-      '</div>' +
       '<div class="movie-controls">' +
       '<div class="movie-toolbar">' +
       '<label class="movie-search"><svg viewBox="0 0 24 24" aria-hidden="true">' +
@@ -9984,13 +10208,6 @@
     const closeButton = overlay.querySelector('.movie-close');
     const detail = overlay.querySelector('#movie-detail');
     const detailBody = overlay.querySelector('#movie-detail-body');
-    const keyPanel = overlay.querySelector('#movie-keypanel');
-    const keyInput = overlay.querySelector('#movie-key-input');
-    const keyHint = overlay.querySelector('#movie-key-hint');
-    const keyOpen = overlay.querySelector('#movie-key-open');
-    const keyTitle = overlay.querySelector('#movie-key-title');
-    const keyText = overlay.querySelector('#movie-key-text');
-    const keyClear = overlay.querySelector('#movie-key-clear');
     let libraryKind = null;
     const detailUi = {
       overlay: overlay,
@@ -10035,160 +10252,14 @@
           sourceNote.textContent += ' · ' + state.error;
         }
       }
-      syncSourceButtons();
-    }
-
-    // 图标选中态、搜索框提示与 Key 面板一起反映当前片源。
-    // 独立成函数，是为了打开弹层时立刻点亮对应图标，不必等片源探测回来。
-    function syncSourceButtons() {
-      const state = MovieSource.state();
-      const tail = state.keyTail ? '（Key 末 ' + state.keyTail + '）' : '';
-      Array.prototype.forEach.call(overlay.querySelectorAll('[data-src]'), function (button) {
-        const on = button.dataset.src === state.provider;
-        button.classList.toggle('is-active', on);
-        button.setAttribute('aria-pressed', String(on));
-        if (button.dataset.src === 'tmdb') {
-          button.title = state.hasKey
-            ? 'TMDB 中文片库 · 已保存 Key' + tail
-            : 'TMDB 中文片库（需要 API Key）';
-        }
-      });
       // Cinemeta 只能按英文片名搜；TMDB 的中文检索能命中更多字段。
       if (searchInput) {
         searchInput.placeholder = state.provider === 'tmdb'
           ? '搜索片名、导演、演员、类型'
           : '搜索片名（英文）';
       }
-      renderKeyPanel();
     }
 
-    function renderKeyPanel() {
-      const state = MovieSource.state();
-      keyClear.hidden = !state.hasKey;
-      keyTitle.textContent = state.hasKey ? 'TMDB Key 已保存' : '可选：用 TMDB Key 切到中文片库';
-      if (state.hasKey) {
-        keyText.innerHTML = '已保存 Key（末尾 <b>' + esc(state.keyTail) + '</b>），当前片源是 <b>' +
-          (state.provider === 'tmdb' ? 'TMDB 中文库' : 'Cinemeta 英文片库（免 Key）') + '</b>。' +
-          '可以在上面的两个按钮之间随时切换；Key 会随日历 MD 文件一起保存，换浏览器导入即可恢复，分享文件前请先清除。';
-        keyInput.placeholder = '已保存（末尾 ' + state.keyTail + '），粘贴新 Key 可替换';
-      } else {
-        keyText.innerHTML = '不填也能用——当前是 Cinemeta 的英文全量片库（免 Key）。填一个免费的 TMDB ' +
-          '<b>API Key (v3 auth)</b> 后，片名、简介、类型都会变成中文，筛选也更精确。' +
-          'Key 会随日历 MD 文件一起保存，换浏览器导入同一个文件即可恢复。';
-        keyInput.placeholder = '粘贴 TMDB API Key（API Key (v3 auth)）';
-      }
-    }
-
-    // 片源只需要一个 API Key（可选）：填一次就存在浏览器里，
-    // 之后不管换筛选、翻多少页、点多少次「换一批」都不会再被限流。
-    function showKeyPanel(show) {
-      keyPanel.hidden = !show;
-      if (!show) return;
-      keyHint.textContent = '';
-      renderKeyPanel();
-      if (MovieSource.hasKey()) {
-        // 已经有 Key 时不再把光标丢进输入框，避免看起来像「还让你重填」。
-        keyPanel.focus();
-      } else {
-        keyInput.focus();
-        keyInput.select();
-      }
-    }
-
-    function saveKey() {
-      const value = keyInput.value.trim();
-      if (!value) {
-        keyHint.textContent = '先把 Key 粘进来。';
-        keyInput.focus();
-        return;
-      }
-      MovieSource.setKey(value);
-      // Key 也是日历文件内容的一部分，立即排一次同步。
-      markDirty();
-      keyInput.value = '';
-      keyHint.textContent = '正在验证…';
-      feed.online = null;
-      feed.error = '';
-      feed.unavailable = '';
-      updateSourceNote();
-      renderStatus();
-      MovieSource.online().then(function (ok) {
-        if (!overlay.isConnected) return;
-        updateSourceNote();
-        if (ok && MovieSource.provider() === 'tmdb') {
-          keyHint.textContent = 'Key 有效，已切到 TMDB 中文片库。';
-          feed.online = true;
-          keyPanel.hidden = true;
-          resetFeed(randomStartPage(0));
-          return;
-        }
-        if (ok) {
-          // TMDB 不通、但免 Key 片库还能用：不要谎称 Key 验证通过。
-          keyHint.textContent = 'Key 没通过验证：' + (MovieSource.state().error || '网络异常') +
-            '。已继续使用 Cinemeta 英文片库，确认复制的是「API Key (v3 auth)」那一串。';
-          feed.online = true;
-          resetFeed(randomStartPage(0));
-          return;
-        }
-        keyHint.textContent = '片源没连上：' + (MovieSource.state().error || '网络异常') +
-          '。检查网络后再试。';
-        feed.online = false;
-        renderStatus();
-      });
-    }
-
-    function switchSource(name) {
-      if (name === 'tmdb' && !MovieSource.hasKey()) {
-        showKeyPanel(true);
-        keyHint.textContent = 'TMDB 中文片库需要 API Key；也可以先用 Cinemeta 英文片库（免 Key）。';
-        return false;
-      }
-      if (!MovieSource.setProvider(name)) return false;
-      // 真的切走了片源，Key 面板就没有存在理由：否则点了 Cinemeta 之后
-      // 那块「粘贴 TMDB API Key」还钉在页面顶部，看起来像没生效。
-      keyPanel.hidden = true;
-      keyHint.textContent = '';
-      // 换片源不清空「已展示」记录：用户要的是换座片库继续发现新片，
-      // 而不是把刚才那一批从头再推一遍。页号也重新随机。
-      updateSourceNote();
-      feed.online = null;
-      feed.error = '';
-      feed.unavailable = '';
-      feed.note = '';
-      renderStatus();
-      MovieSource.online().then(function (ok) {
-        if (!overlay.isConnected) return;
-        feed.online = ok;
-        updateSourceNote();
-        if (ok) resetFeed(randomStartPage(0));
-        else renderStatus();
-      });
-      return true;
-    }
-
-    keyOpen.addEventListener('click', function () { showKeyPanel(keyPanel.hidden); });
-    overlay.querySelector('#movie-key-save').addEventListener('click', saveKey);
-    keyClear.addEventListener('click', function () {
-      MovieSource.setKey('');
-      // 文件头部同步去掉 Key 行。
-      markDirty();
-      keyHint.textContent = '已清除 Key，回到 Cinemeta 英文片库。';
-      feed.online = null;
-      updateSourceNote();
-      renderStatus();
-      MovieSource.online().then(function (ok) {
-        if (!overlay.isConnected) return;
-        feed.online = ok;
-        updateSourceNote();
-        if (ok) resetFeed(randomStartPage(0));
-        else renderStatus();
-      });
-    });
-    keyInput.addEventListener('keydown', function (event) {
-      if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
-      event.preventDefault();
-      saveKey();
-    });
 
     function libraryPoster(item) {
       if (!item || !item.cover || LEGACY_POSTER.test(item.cover)) return '';
@@ -10444,15 +10515,13 @@
       });
     }
 
-    // 两个片源都连不上时才出现：给一次重试与填 Key 的机会。
-    // 平时无 Key 也能用（Cinemeta 英文片库），所以这里不再提示"必须填 Key"。
+    // 两个片源都连不上时才出现：给一次重试的机会；Key 在全站设置页「找电影」栏目。
     function sourceNotice() {
       const state = MovieSource.state();
       return '<span class="movie-offline">片源没连上：' +
         esc(state.error || '网络异常') + '。' +
-        (state.hasKey ? '' : '也可以填一个 TMDB Key 切到中文片库。') +
+        (state.hasKey ? '' : '也可以在「设置 → 找电影」里填 TMDB Key 切到中文片库。') +
         '</span>' +
-        '<button type="button" class="movie-retry" data-key>填写 Key</button>' +
         '<button type="button" class="movie-retry" data-start>重新检测</button>';
     }
 
@@ -10736,6 +10805,7 @@
       document.body.classList.remove('modal-open');
       document.removeEventListener('keydown', onKey);
       window.removeEventListener('hashchange', close);
+      window.removeEventListener('life:movie-source-change', onSourceChange);
       movieLibraryRefresh = null;
       refreshEntry();
       const entry = app.querySelector('[data-movies-open]');
@@ -10793,12 +10863,6 @@
       if (retry) {
         feed.error = '';
         loadMore();
-        return;
-      }
-
-      const keyButton = event.target.closest('[data-key]');
-      if (keyButton) {
-        showKeyPanel(true);
         return;
       }
 
@@ -10930,20 +10994,6 @@
       if (id) posterFailed(id);
     }, true);
 
-    // 顶部两个按钮就是片源开关：点哪个用哪个，选中状态一眼可见。
-    Array.prototype.forEach.call(overlay.querySelectorAll('[data-src]'), function (button) {
-      button.addEventListener('click', function () {
-        if (button.dataset.src === MovieSource.provider()) {
-          // 已经是这个片源：不必重新加载，但点 TMDB（无 Key）时自动弹出的
-          // Key 面板要能靠点回来收掉，否则这块面板会一直挡在顶部。
-          keyPanel.hidden = true;
-          keyHint.textContent = '';
-          return;
-        }
-        switchSource(button.dataset.src);
-      });
-    });
-
     if ('IntersectionObserver' in window) {
       observer = new IntersectionObserver(function (entries) {
         if (entries.some(function (entry) { return entry.isIntersecting; })) {
@@ -10954,9 +11004,8 @@
     }
 
     applySortOptions();
-    syncSourceButtons();
-    // 没有 Key 也能直接用（Cinemeta 英文片库），所以这里总是先探测再加载；
-    // 只有两个源都失败时才把 Key 面板露出来。
+    updateSourceNote();
+    // 没有 Key 也能直接用（Cinemeta 英文片库），所以这里总是先探测再加载。
     MovieSource.online().then(function (available) {
       if (!overlay.isConnected) return;
       feed.online = available;
@@ -10970,9 +11019,26 @@
         bridgeLibraryIds(6);
       } else {
         renderStatus();
-        showKeyPanel(true);
       }
     });
+    // 全站设置页改片源 / Key 时，打开中的面板即时刷新推荐流。
+    function onSourceChange() {
+      if (!overlay.isConnected) return;
+      feed.online = null;
+      feed.error = '';
+      feed.unavailable = '';
+      feed.note = '';
+      updateSourceNote();
+      renderStatus();
+      MovieSource.online().then(function (ok) {
+        if (!overlay.isConnected) return;
+        feed.online = ok;
+        updateSourceNote();
+        if (ok && !libraryKind) resetFeed(randomStartPage(0));
+        else renderStatus();
+      });
+    }
+    window.addEventListener('life:movie-source-change', onSourceChange);
     // 桌面打开就聚焦搜索框；手机不自动聚焦，避免一进页面就弹出键盘挡住列表。
     if (!window.matchMedia || window.matchMedia('(pointer: fine)').matches) {
       searchInput.focus();
@@ -14553,28 +14619,9 @@
       '<button type="button" class="collection-entry" data-my-open aria-haspopup="dialog" ' +
       'aria-label="我的食谱"><span class="collection-text">我的食谱</span>' +
       '<span class="collection-short">我的</span> <b data-my-count>0</b></button>' +
-      '<button type="button" class="movie-key-open" id="meal-tian-open" aria-label="中餐源设置">中餐源</button>' +
       '<button type="button" class="expense-close movie-close" aria-label="关闭食谱">×</button>' +
       '</div></div>' +
       '<div class="movie-scroll" id="meal-scroll">' +
-      '<div class="movie-keypanel" id="meal-tianpanel" tabindex="-1" hidden>' +
-      '<p class="movie-keytitle">可选：天聚数行中餐源（全中文菜谱）</p>' +
-      '<p class="movie-keytext">默认关闭——当前是 TheMealDB 国际库（免 Key，中餐条目较少）。' +
-      '开启并填入天聚数行「菜谱查询」接口的 Key 后，「中国」筛选与中文搜索改用中餐源：' +
-      '菜名、食材用量、做法、小贴士全中文（官方接口无成品图，卡片用文字占位）。' +
-      '免费 100 次/天，额度用尽或 Key 失效时自动回落 TheMealDB。' +
-      'Key 与开关随日历 MD 文件一起保存（明文），换设备导入即恢复；分享或公开文件前请先清除。</p>' +
-      '<label class="meal-tian-toggle"><input type="checkbox" id="meal-tian-on">' +
-      '启用中餐源（「中国」筛选 / 中文搜索）</label>' +
-      '<div class="movie-keyrow">' +
-      '<input id="meal-tian-key" type="password" spellcheck="false" autocomplete="off" ' +
-      'aria-label="天聚数行 API Key" placeholder="粘贴天聚数行 API Key（填完点别处或回车生效）">' +
-      '<button type="button" class="btn btn-sm" id="meal-tian-clear" hidden>清除</button>' +
-      '<a class="btn btn-sm" href="https://www.tianapi.com/apiview/23" target="_blank" ' +
-      'rel="noopener noreferrer">去申请 Key</a>' +
-      '</div>' +
-      '<p class="movie-keyhint" id="meal-tian-hint" role="status" aria-live="polite"></p>' +
-      '</div>' +
       '<div class="movie-controls">' +
       '<div class="movie-toolbar">' +
       '<label class="movie-search"><svg viewBox="0 0 24 24" aria-hidden="true">' +
@@ -14621,53 +14668,6 @@
     const closeButton = overlay.querySelector('.movie-close');
     const detail = overlay.querySelector('#meal-detail');
     const detailBody = overlay.querySelector('#meal-detail-body');
-    const tianPanel = overlay.querySelector('#meal-tianpanel');
-    const tianOpen = overlay.querySelector('#meal-tian-open');
-    const tianOn = overlay.querySelector('#meal-tian-on');
-    const tianKeyInput = overlay.querySelector('#meal-tian-key');
-    const tianClear = overlay.querySelector('#meal-tian-clear');
-    const tianHint = overlay.querySelector('#meal-tian-hint');
-
-    function syncTianPanel() {
-      const cfg = MealSource.getTian();
-      tianOn.checked = cfg.on;
-      if (tianKeyInput.value !== cfg.key) tianKeyInput.value = cfg.key;
-      tianClear.hidden = !cfg.key;
-      const st = MealSource.state().tian;
-      tianHint.textContent = st.blocked
-        ? '中餐源暂不可用：' + st.blocked + '（已回落 TheMealDB）'
-        : cfg.on && st.configured
-          ? '中餐源已启用：「中国」筛选与中文搜索走天聚中餐源。'
-          : cfg.on && cfg.key
-            ? 'Key 格式不对：应为 16–64 位十六进制字符，请核对后重填。'
-            : '';
-    }
-
-    // Key 输入在 change（失焦 / 回车）时才提交：避免半截 Key 就发请求白耗额度。
-    function applyTianChange() {
-      const changed = MealSource.setTian({ key: tianKeyInput.value.trim(), on: tianOn.checked });
-      syncTianPanel();
-      updateSourceNote();
-      if (!changed) return;
-      markDirty();
-      if (!libraryKind) resetFeed();
-    }
-    tianOn.addEventListener('change', applyTianChange);
-    tianKeyInput.addEventListener('change', applyTianChange);
-    tianOpen.addEventListener('click', function () {
-      tianPanel.hidden = !tianPanel.hidden;
-      if (!tianPanel.hidden) {
-        syncTianPanel();
-        tianPanel.focus();
-      }
-    });
-    tianClear.addEventListener('click', function () {
-      // 清除链路：本机 Key 与开关一并移除，置脏后下一次落盘 / 推送
-      // 会删掉 MD 头部的「天行 Key / 中餐源」两行。
-      tianKeyInput.value = '';
-      tianOn.checked = false;
-      applyTianChange();
-    });
     let libraryKind = null;
     const detailUi = {
       overlay: overlay,
@@ -15149,6 +15149,7 @@
       document.body.classList.remove('modal-open');
       document.removeEventListener('keydown', onKey);
       window.removeEventListener('hashchange', close);
+      window.removeEventListener('life:meal-source-change', onMealSourceChange);
       mealLibraryRefresh = null;
       refreshRecipeEntry();
       const entry = app.querySelector('[data-meals-open]');
@@ -15161,11 +15162,6 @@
       if (document.querySelector('.my-meal-editor') || document.querySelector('.my-meal-modal')) return;
       if (!detail.hidden) {
         closeDetail();
-        return;
-      }
-      if (!tianPanel.hidden) {
-        tianPanel.hidden = true;
-        tianOpen.focus();
         return;
       }
       close();
@@ -15354,7 +15350,13 @@
 
     applySortOptions();
     updateSourceNote();
-    syncTianPanel();
+    // 全站设置页改中餐源开关 / Key 时，打开中的面板即时刷新推荐流。
+    function onMealSourceChange() {
+      if (!overlay.isConnected) return;
+      updateSourceNote();
+      if (!libraryKind) resetFeed();
+    }
+    window.addEventListener('life:meal-source-change', onMealSourceChange);
     MealSource.online().then(function (available) {
       if (!overlay.isConnected) return;
       feed.online = available;
@@ -17657,20 +17659,6 @@
       const libraryEl = modal.querySelector('.movie-library');
       const libButton = modal.querySelector('.collection-entry.is-active');
       if (libraryEl && !libraryEl.hidden && libButton) { libButton.click(); return true; }
-      const keyPanel = modal.querySelector('#movie-keypanel');
-      if (keyPanel && !keyPanel.hidden) {
-        const keyOpen = modal.querySelector('#movie-key-open');
-        if (keyOpen) keyOpen.click();
-        else keyPanel.hidden = true;
-        return true;
-      }
-      const tianPanelEl = modal.querySelector('#meal-tianpanel');
-      if (tianPanelEl && !tianPanelEl.hidden) {
-        const tianOpenEl = modal.querySelector('#meal-tian-open');
-        if (tianOpenEl) tianOpenEl.click();
-        else tianPanelEl.hidden = true;
-        return true;
-      }
       // 计划图谱二级页：图谱在最上层时先退图谱，再退计划页。
       if (modal.classList.contains('plan-graph-modal')) {
         if (modal.__planGraphBack) { modal.__planGraphBack(); return true; }
@@ -17891,12 +17879,12 @@
     if (!CLOUD.cfg) return;
     markCloudFailure({ offline: true, error: '网络已断开' });
   });
-  // 高德 Key / 开关变更（世界地图图源面板）：置脏后随既有通道落盘与云同步，
+  // 高德 Key / 开关变更（设置页「世界地图」栏目）：置脏后随既有通道落盘与云同步，
   // buildMarkdown 会把头部两行一并写入或删除。
   window.addEventListener('life:amap-change', markDirty);
-  // 翻译快捷键变更（翻译面板）：置脏后随既有通道落盘与云同步。
+  // 翻译快捷键变更（设置页「翻译」栏目）：置脏后随既有通道落盘与云同步。
   window.addEventListener('life:translate-change', markDirty);
-  // 花笺快捷键变更（花笺设置页）：置脏后随既有通道落盘与云同步。
+  // 花笺快捷键变更（设置页「花笺」栏目）：置脏后随既有通道落盘与云同步。
   window.addEventListener('life:notepaper-change', markDirty);
   render();
   if (window.MusicPlayerUI) MusicPlayerUI.mountMiniBar();

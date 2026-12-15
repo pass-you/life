@@ -32,7 +32,7 @@ window.LifeNotepaper = (function () {
   var hooks = {};          // renderMd / decorate / ingestImage / notice
 
   var overlay = null;
-  var view = 'list';       // list | editor | trash | settings
+  var view = 'list';       // list | editor | trash（设置在全站设置页「花笺」栏目）
   var activeCat = '';      // '' 全部；'\u0000' 未分类
   var UNCATEGORIZED = '\u0000';
   var search = '';
@@ -41,7 +41,7 @@ window.LifeNotepaper = (function () {
   var saveTimer = null;
   var lastFocus = null;
   var listObserver = null; // 磁贴 Markdown 懒渲染
-  var recording = false;
+  var recording = false;   // 全站设置页正在录制花笺快捷键
 
   // 编辑器运行时
   var ed = null;           // { textarea, preview, body, divider, epoch, renderEpoch, map, mapRev, syncSource, ratio }
@@ -148,6 +148,14 @@ window.LifeNotepaper = (function () {
 
   function eventMatch(event, hk) {
     var key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
+    if (key !== hk.key && event.code) {
+      // 真实硬件键盘上 Alt+字母可能被系统字符表改写成死键 / 组合字符（event.key 不再是字母），
+      // 回退按物理键位 code 匹配。code 为空（如安卓虚拟按键注入）时不猜测，避免误触发。
+      var m = /^Key([A-Z])$/.exec(event.code);
+      if (m) key = m[1];
+      else if (/^Digit[0-9]$/.test(event.code)) key = event.code.slice(5);
+      else if (/^F([1-9]|1[0-2])$/.test(event.code)) key = event.code;
+    }
     return key === hk.key && !!event.ctrlKey === hk.ctrl && !!event.altKey === hk.alt &&
       !!event.shiftKey === hk.shift && !!event.metaKey === hk.meta;
   }
@@ -414,7 +422,6 @@ window.LifeNotepaper = (function () {
       '      <button type="button" class="btn btn-sm btn-primary" data-np-new>＋ 新笺</button>' +
       '      <button type="button" class="btn btn-sm" data-np-import>导入</button>' +
       '      <button type="button" class="btn btn-sm" data-np-trash>回收站</button>' +
-      '      <button type="button" class="btn btn-sm" data-np-settings>设置</button>' +
       '      <button type="button" class="np-close" data-np-close aria-label="关闭花笺">×</button>' +
       '    </div>' +
       '  </header>' +
@@ -429,7 +436,6 @@ window.LifeNotepaper = (function () {
     });
     overlay.querySelector('[data-np-import]').addEventListener('click', importFiles);
     overlay.querySelector('[data-np-trash]').addEventListener('click', function () { showView('trash'); });
-    overlay.querySelector('[data-np-settings]').addEventListener('click', function () { showView('settings'); });
     document.addEventListener('keydown', onKey);
     window.addEventListener('hashchange', close);
     view = 'list';
@@ -462,11 +468,11 @@ window.LifeNotepaper = (function () {
     back();
   }
 
-  // 安卓返回手势 / Esc 同层级：编辑 → 列表；回收站 / 设置 → 列表；列表 → 关闭。
+  // 安卓返回手势 / Esc 同层级：编辑 → 列表；回收站 → 列表；列表 → 关闭。
   function back() {
     if (!overlay) return false;
     if (view === 'editor') { showView('list'); return true; }
-    if (view === 'trash' || view === 'settings') { showView('list'); return true; }
+    if (view === 'trash') { showView('list'); return true; }
     close();
     return false;
   }
@@ -484,7 +490,6 @@ window.LifeNotepaper = (function () {
     view = next;
     if (next === 'list') renderList();
     else if (next === 'trash') renderTrash();
-    else if (next === 'settings') renderSettings();
   }
 
   /* ---------------- 列表视图 ---------------- */
@@ -852,19 +857,26 @@ window.LifeNotepaper = (function () {
     });
   }
 
-  /* ---------------- 设置 ---------------- */
+  /* ---------------- 设置（渲染进全站设置页「花笺」栏目） ---------------- */
 
-  function renderSettings() {
-    var box = main();
-    if (!box) return;
+  var stopHotkeyRecord = null; // 录制中的收尾函数：设置页关闭时调用，防监听器泄漏
+
+  // 偏好变更后同步已打开的花笺界面：字号即时生效，磁贴开关重渲染列表。
+  function applyPrefsLive() {
+    if (!overlay) return;
+    if (ed && ed.body) ed.body.style.setProperty('--np-font', data().prefs.fontSize + 'px');
+    if (view === 'list') renderNoteCards();
+    if (ed && ed.mode === 'split') scheduleMeasure();
+  }
+
+  // container 由全站设置页提供；返回清理函数（设置页关闭 / 切栏目时调用）。
+  function renderSettingsPanel(container) {
     var prefs = data().prefs;
     function toggleRow(key, label, hint) {
       return '<label class="np-set-row"><span><b>' + label + '</b><small>' + hint + '</small></span>' +
         '<input type="checkbox" data-pref="' + key + '"' + (prefs[key] ? ' checked' : '') + '></label>';
     }
-    box.innerHTML =
-      '<div class="np-subpage np-settings">' +
-      '<div class="np-subpage-head"><button type="button" class="btn btn-sm" data-np-back>‹ 返回</button><h3>设置</h3></div>' +
+    container.innerHTML =
       '<label class="np-set-row"><span><b>编辑器字号</b><small>编辑与预览正文的字号</small></span>' +
       '<span class="np-set-font"><input type="range" min="12" max="24" step="1" value="' + prefs.fontSize + '" data-np-font aria-label="编辑器字号">' +
       '<output data-np-font-out>' + prefs.fontSize + 'px</output></span></label>' +
@@ -879,26 +891,26 @@ window.LifeNotepaper = (function () {
       toggleRow('tileMd', '磁贴渲染 Markdown', '列表卡片渲染 Markdown（进视口才渲染）') +
       '<div class="np-set-row"><span><b>快捷卡片快捷键</b><small>任意页面唤起悬浮花笺；选中文本时自动带入</small></span>' +
       '<button type="button" class="btn btn-sm np-hotkey" data-np-hotkey>' + esc(hotkeyLabel(hotkey)) + '</button></div>' +
-      '<p class="np-set-note">偏好与便签随日历文件保存并同步；快捷键同时存本机。主题色跟随全站设置。</p>' +
-      '</div>';
-    box.querySelector('[data-np-back]').addEventListener('click', function () { showView('list'); });
-    var fontInput = box.querySelector('[data-np-font]');
+      '<p class="np-set-note">偏好与便签随日历文件保存并同步；快捷键同时存本机。主题色跟随全站设置。</p>';
+    var fontInput = container.querySelector('[data-np-font]');
     fontInput.addEventListener('input', function () {
-      box.querySelector('[data-np-font-out]').textContent = fontInput.value + 'px';
+      container.querySelector('[data-np-font-out]').textContent = fontInput.value + 'px';
       data().prefs.fontSize = Number(fontInput.value);
       touch();
+      applyPrefsLive();
     });
-    box.querySelector('[data-np-viewmode]').addEventListener('change', function (event) {
+    container.querySelector('[data-np-viewmode]').addEventListener('change', function (event) {
       data().prefs.viewMode = event.target.value;
       touch();
     });
-    box.querySelectorAll('[data-pref]').forEach(function (input) {
+    container.querySelectorAll('[data-pref]').forEach(function (input) {
       input.addEventListener('change', function () {
         data().prefs[input.getAttribute('data-pref')] = input.checked;
         touch();
+        applyPrefsLive();
       });
     });
-    var hotkeyBtn = box.querySelector('[data-np-hotkey]');
+    var hotkeyBtn = container.querySelector('[data-np-hotkey]');
     hotkeyBtn.addEventListener('click', function () {
       if (recording) return;
       recording = true;
@@ -906,6 +918,7 @@ window.LifeNotepaper = (function () {
       hotkeyBtn.classList.add('is-recording');
       function finish() {
         recording = false;
+        stopHotkeyRecord = null;
         hotkeyBtn.classList.remove('is-recording');
         hotkeyBtn.textContent = hotkeyLabel(hotkey);
         document.removeEventListener('keydown', onRecord, true);
@@ -925,8 +938,10 @@ window.LifeNotepaper = (function () {
         if (!combo) { notice('需要 Ctrl / Alt / ⌘ 修饰键，或 F1–F12', true); return; }
         if (setHotkey(combo)) finish();
       }
+      stopHotkeyRecord = finish;
       document.addEventListener('keydown', onRecord, true);
     });
+    return function () { if (stopHotkeyRecord) stopHotkeyRecord(); };
   }
 
   /* ---------------- 编辑器 ---------------- */
@@ -1806,6 +1821,11 @@ window.LifeNotepaper = (function () {
 
   function onGlobalKey(event) {
     if (recording || event.isComposing || event.repeat) return;
+    // 设置页正在录制快捷键（花笺 / 翻译按钮，或互联组合键录制框）：
+    // 按键归录制方，不抢去弹悬浮卡，否则对方收不到按键、冲突检测失效。
+    var act = document.activeElement;
+    if (document.querySelector('.settings-modal .is-recording') ||
+        (act && act.classList && act.classList.contains('cast-custom-rec'))) return;
     var hk = parseHotkey(hotkey);
     if (!hk || !eventMatch(event, hk)) return;
     event.preventDefault();
@@ -1849,6 +1869,7 @@ window.LifeNotepaper = (function () {
     back: back,
     isOpen: function () { return !!overlay; },
     refresh: refresh,
+    renderSettingsPanel: renderSettingsPanel,
     getHotkey: function () { return hotkey; },
     setHotkey: setHotkey,
     restoreHotkey: restoreHotkey,

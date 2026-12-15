@@ -687,6 +687,10 @@ window.LifeTranslate = (function () {
 
   function onGlobalKey(event) {
     if (recording || event.isComposing || event.repeat) return;
+    // 设置页正在录制快捷键（花笺 / 翻译按钮，或互联组合键录制框）：按键归录制方。
+    const act = document.activeElement;
+    if (document.querySelector('.settings-modal .is-recording') ||
+        (act && act.classList && act.classList.contains('cast-custom-rec'))) return;
     const hk = parseHotkey(hotkey);
     if (!hk || !eventMatch(event, hk)) return;
     event.preventDefault();
@@ -744,8 +748,39 @@ window.LifeTranslate = (function () {
       '<p class="sub">中英 · 中日 · 日英，单词与句子都可以</p>' +
       '</div><button type="button" class="expense-close" aria-label="关闭翻译">×</button></div>' +
       '<div class="tr-panel-body"></div>' +
-      '<section class="tr-settings">' +
-      '<h3>快捷键</h3>' +
+      '</div>';
+    document.body.appendChild(overlay);
+    document.body.classList.add('modal-open');
+
+    mountTranslator(overlay.querySelector('.tr-panel-body'), { pair: lastPair, reverse: lastReverse });
+
+    function close() {
+      if (!overlay.isConnected) return;
+      overlay.remove();
+      document.body.classList.remove('modal-open');
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('hashchange', close);
+      const entry = document.querySelector('[data-translate-open]');
+      if (entry) entry.focus();
+    }
+    function onKey(event) {
+      if (event.key === 'Escape' && !recording) {
+        event.preventDefault();
+        close();
+      }
+    }
+    overlay.querySelector('.expense-close').addEventListener('click', close);
+    overlay.addEventListener('click', function (event) { if (event.target === overlay) close(); });
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('hashchange', close);
+  }
+
+  /* ---------------- 设置（渲染进全站设置页「翻译」栏目） ---------------- */
+
+  function renderSettingsPanel(container) {
+    container.innerHTML =
+      '<section class="settings-section">' +
+      '<h3>悬浮翻译快捷键</h3>' +
       '<div class="tr-hotkey-row">' +
       '<kbd class="tr-hotkey-label"></kbd>' +
       '<button type="button" class="btn btn-sm tr-hotkey-record">修改快捷键</button>' +
@@ -754,17 +789,11 @@ window.LifeTranslate = (function () {
       '<p class="tr-settings-hint">在任意输入框按下快捷键唤起悬浮翻译卡片；先选中文本再按，会直接翻译选中内容，' +
       '可一键替换回原文。读书时同样可用：选中正文按快捷键即译（书籍正文只读，不提供替换）。' +
       '手机上长按选中文本后点「译」气泡即可。快捷键随日历文件一起同步。</p>' +
-      '</section>' +
-      '</div>';
-    document.body.appendChild(overlay);
-    document.body.classList.add('modal-open');
-
-    mountTranslator(overlay.querySelector('.tr-panel-body'), { pair: lastPair, reverse: lastReverse });
-
-    const label = overlay.querySelector('.tr-hotkey-label');
-    const recordBtn = overlay.querySelector('.tr-hotkey-record');
-    const resetBtn = overlay.querySelector('.tr-hotkey-reset');
-    const hint = overlay.querySelector('.tr-settings-hint');
+      '</section>';
+    const label = container.querySelector('.tr-hotkey-label');
+    const recordBtn = container.querySelector('.tr-hotkey-record');
+    const resetBtn = container.querySelector('.tr-hotkey-reset');
+    const hint = container.querySelector('.tr-settings-hint');
     const hintText = hint.textContent;
 
     function refreshHotkey() { label.textContent = hotkeyLabel(hotkey); }
@@ -787,6 +816,10 @@ window.LifeTranslate = (function () {
       if (event.shiftKey) parts.push('Shift');
       if (event.metaKey) parts.push('Meta');
       parts.push(event.key.length === 1 ? event.key.toUpperCase() : event.key);
+      if (window.LifeNotepaper && LifeNotepaper.getHotkey && LifeNotepaper.getHotkey() === normalizeHotkey(parts.join('+'))) {
+        hint.textContent = '与花笺快捷键冲突，请换一个组合。';
+        return;
+      }
       if (setHotkey(parts.join('+'))) {
         stopRecord();
         refreshHotkey();
@@ -807,27 +840,7 @@ window.LifeTranslate = (function () {
       setHotkey(DEFAULT_HOTKEY);
       refreshHotkey();
     });
-
-    function close() {
-      if (!overlay.isConnected) return;
-      stopRecord();
-      overlay.remove();
-      document.body.classList.remove('modal-open');
-      document.removeEventListener('keydown', onKey);
-      window.removeEventListener('hashchange', close);
-      const entry = document.querySelector('[data-translate-open]');
-      if (entry) entry.focus();
-    }
-    function onKey(event) {
-      if (event.key === 'Escape' && !recording) {
-        event.preventDefault();
-        close();
-      }
-    }
-    overlay.querySelector('.expense-close').addEventListener('click', close);
-    overlay.addEventListener('click', function (event) { if (event.target === overlay) close(); });
-    document.addEventListener('keydown', onKey);
-    window.addEventListener('hashchange', close);
+    return function () { if (recording) stopRecord(); };
   }
 
   return {
@@ -840,6 +853,7 @@ window.LifeTranslate = (function () {
     restoreHotkey: restoreHotkey,
     normalizeHotkey: normalizeHotkey,
     isDefaultHotkey: function (str) { return normalizeHotkey(str) === DEFAULT_HOTKEY; },
-    translate: translate
+    translate: translate,
+    renderSettingsPanel: renderSettingsPanel
   };
 })();

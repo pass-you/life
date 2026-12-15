@@ -741,7 +741,6 @@
     prefSet('life.world.amapKey', key);
     prefSet('life.world.amap', on);
     geoCache = {}; // 配置变了，旧结果（含空结果）作废
-    if (session && session.syncAmap) session.syncAmap();
     return true;
   }
 
@@ -859,7 +858,6 @@
       '<div class="world-search-list" hidden></div>' +
       '</div></div>' +
       '<div class="world-tools">' +
-      '<div class="world-source-panel" hidden></div>' +
       '<div class="world-ctrl">' +
       '<button type="button" class="world-zoom-btn" data-zoom="1" aria-label="放大">＋</button>' +
       '<span class="world-zoom-level" aria-hidden="true"></span>' +
@@ -869,7 +867,6 @@
       '<button type="button" data-layer="normal" aria-pressed="false">地图</button>' +
       '<button type="button" data-layer="sate" aria-pressed="false">卫星</button>' +
       '</div>' +
-      '<button type="button" class="world-source-btn" data-source-btn aria-haspopup="true" aria-expanded="false">图源</button>' +
       '</div>' +
       '<button type="button" class="world-home-btn" data-home aria-label="回到世界视图" title="回到世界视图">⌂</button>' +
       '<div class="world-scale"><span class="world-scale-bar"></span><span class="world-scale-text"></span></div>' +
@@ -889,8 +886,6 @@
     var scaleBar = overlay.querySelector('.world-scale-bar');
     var scaleText = overlay.querySelector('.world-scale-text');
     var copyEl = overlay.querySelector('.world-copy');
-    var sourceBtn = overlay.querySelector('[data-source-btn]');
-    var sourcePanel = overlay.querySelector('.world-source-panel');
     var layerBtns = overlay.querySelectorAll('[data-layer]');
     var searchInput = overlay.querySelector('.world-search-input');
     var searchList = overlay.querySelector('.world-search-list');
@@ -1640,36 +1635,6 @@
       });
     }
 
-    function renderSourcePanel() {
-      sourcePanel.innerHTML =
-        '<p class="world-source-title">选择图源（全球同一来源）</p>' +
-        SOURCE_ORDER.map(function (id) {
-          var s = SOURCES[id];
-          return '<button type="button" class="world-source-item' + (id === sourceId ? ' is-on' : '') +
-            '" data-source="' + id + '" aria-pressed="' + (id === sourceId ? 'true' : 'false') + '">' +
-            '<strong>' + esc(s.name) + (id === sourceId ? ' ✓' : '') + '</strong>' +
-            '<span>' + esc(s.brief) + '</span><em>' + esc(s.fresh) + '</em></button>';
-        }).join('') +
-        '<button type="button" class="world-source-refresh" data-refresh>强制刷新地图（绕过缓存取最新）</button>' +
-        '<div class="world-amap-box">' +
-        '<label class="world-amap-toggle"><input type="checkbox" data-amap-on' +
-        (prefGet('life.world.amap', '0') === '1' ? ' checked' : '') +
-        '>Photon 无结果时用高德地理编码</label>' +
-        '<div class="world-amap-row">' +
-        '<input type="password" class="world-amap-key" data-amap-key placeholder="高德 Web 服务 Key（自行申请填写）" aria-label="高德 Web 服务 Key" autocomplete="off" value="' +
-        esc(prefGet('life.world.amapKey', '')) + '">' +
-        '<button type="button" class="world-amap-clear" data-amap-clear' +
-        (prefGet('life.world.amapKey', '') ? '' : ' hidden') + '>清除</button>' +
-        '</div>' +
-        '<p class="world-amap-note">默认关闭；未开启或未填 Key 时仍走 Photon 兜底。Key 与开关会随日历 MD 文件一起保存（明文），换设备导入即恢复；分享或公开文件前请先清除。</p>' +
-        '</div>';
-    }
-
-    function closeSourcePanel() {
-      sourcePanel.hidden = true;
-      sourceBtn.setAttribute('aria-expanded', 'false');
-      sourceBtn.classList.remove('is-on');
-    }
 
     function applySource(id) {
       if (!SOURCES[id] || id === sourceId) return;
@@ -1693,7 +1658,6 @@
       stopAnims();
       esriDateText = '';
       updateCopy();
-      renderSourcePanel();
       scheduleIdentify();
       requestRender();
     }
@@ -1715,55 +1679,6 @@
       b.addEventListener('click', function () { setLayer(b.dataset.layer); });
     });
 
-    sourceBtn.addEventListener('click', function () {
-      var open = sourcePanel.hidden;
-      sourcePanel.hidden = !open;
-      sourceBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-      sourceBtn.classList.toggle('is-on', open);
-      if (open) renderSourcePanel();
-    });
-
-    var amapSig = amapKeySig();
-    function amapChanged() {
-      if (amapKeySig() === amapSig) return false;
-      amapSig = amapKeySig();
-      geoCache = {}; // 配置变更后旧结果（含空结果）作废，重输即按新配置搜索
-      // 输入时不重建面板（会丢焦点），只切换清除按钮的可见性
-      var clearBtn = sourcePanel.querySelector('[data-amap-clear]');
-      if (clearBtn) clearBtn.hidden = !prefGet('life.world.amapKey', '');
-      return true;
-    }
-    sourcePanel.addEventListener('change', function (ev) {
-      if (!ev.target.matches('[data-amap-on]')) return;
-      prefSet('life.world.amap', ev.target.checked ? '1' : '0');
-      if (amapChanged()) amapNotify();
-    });
-    sourcePanel.addEventListener('input', function (ev) {
-      if (!ev.target.matches('[data-amap-key]')) return;
-      prefSet('life.world.amapKey', ev.target.value.trim());
-      if (amapChanged()) amapNotify();
-    });
-
-    sourcePanel.addEventListener('click', function (ev) {
-      var item = ev.target.closest('[data-source]');
-      if (ev.target.closest('[data-amap-clear]')) {
-        // 清除链路：本机 Key 与开关一并移除，置脏后下一次落盘/推送
-        // 会删掉 MD 头部的「高德 Key / 高德地理编码」两行。
-        prefSet('life.world.amapKey', '');
-        prefSet('life.world.amap', '0');
-        if (amapChanged()) amapNotify();
-        renderSourcePanel();
-        return;
-      }
-      if (item) { applySource(item.dataset.source); closeSourcePanel(); return; }
-      if (ev.target.closest('[data-refresh]')) {
-        cacheBust = Date.now();
-        stashUnderlay();
-        closeSourcePanel();
-        requestRender();
-        tileAlert.hidden = true;
-      }
-    });
 
     tileAlert.querySelector('[data-tile-retry]').addEventListener('click', function () {
       tileAlert.hidden = true;
@@ -1900,7 +1815,6 @@
     });
     function onDocPointerDown(ev) {
       if (!overlay.contains(ev.target) || !ev.target.closest('.world-search')) searchList.hidden = true;
-      if (!ev.target.closest || !ev.target.closest('.world-tools')) closeSourcePanel();
     }
     var onDocPointerDownGuarded = LifeOutside.guard(onDocPointerDown);
     document.addEventListener('pointerdown', onDocPointerDownGuarded);
@@ -2206,7 +2120,6 @@
     function onKey(ev) {
       if (ev.key !== 'Escape') return;
       if (!searchList.hidden) { searchList.hidden = true; ev.stopPropagation(); }
-      else if (!sourcePanel.hidden) { closeSourcePanel(); ev.stopPropagation(); }
       else if (!countryEl.hidden) { closeCountry(); ev.stopPropagation(); }
       else close();
     }
@@ -2233,9 +2146,13 @@
     session = {
       stage: overlay.querySelector('.world-stage'),
       close: close,
-      syncAmap: function () {
-        amapSig = amapKeySig();
-        if (!sourcePanel.hidden) renderSourcePanel();
+      applySource: applySource,
+      getSource: function () { return sourceId; },
+      forceRefresh: function () {
+        cacheBust = Date.now();
+        stashUnderlay();
+        requestRender();
+        tileAlert.hidden = true;
       }
     };
     measure();
@@ -2243,5 +2160,93 @@
     mapEl.focus({ preventScroll: true });
   }
 
-  root.WorldMap = { open: open, getAmap: getAmap, restoreAmap: restoreAmap };
+  /* ---------------- 设置（渲染进全站设置页「世界地图」栏目） ---------------- */
+
+  function renderSettingsPanel(container) {
+    var currentId = session ? session.getSource() : prefGet('life.world.source', 'baidu');
+    if (!SOURCES[currentId]) currentId = 'baidu';
+    container.innerHTML =
+      '<section class="settings-section">' +
+      '<h3>图源（全球同一来源）</h3>' +
+      '<div class="world-source-list">' +
+      SOURCE_ORDER.map(function (id) {
+        var s = SOURCES[id];
+        return '<button type="button" class="world-source-item' + (id === currentId ? ' is-on' : '') +
+          '" data-source="' + id + '" aria-pressed="' + (id === currentId ? 'true' : 'false') + '">' +
+          '<strong>' + esc(s.name) + (id === currentId ? ' ✓' : '') + '</strong>' +
+          '<span>' + esc(s.brief) + '</span><em>' + esc(s.fresh) + '</em></button>';
+      }).join('') +
+      '</div>' +
+      '<div class="settings-actions">' +
+      '<button type="button" class="btn btn-sm" data-refresh>强制刷新地图（绕过缓存取最新）</button>' +
+      '</div>' +
+      '<p class="settings-hint">图源选择记忆在本机；地图打开时切换立即生效，视野中心保持同一真实地点。</p>' +
+      '</section>' +
+      '<section class="settings-section">' +
+      '<h3>高德地理编码兜底</h3>' +
+      '<label class="settings-toggle"><input type="checkbox" data-amap-on' +
+      (prefGet('life.world.amap', '0') === '1' ? ' checked' : '') +
+      '><span>Photon 无结果时用高德地理编码</span></label>' +
+      '<div class="movie-keyrow">' +
+      '<input type="password" class="world-amap-key" data-amap-key placeholder="高德 Web 服务 Key（自行申请填写）" aria-label="高德 Web 服务 Key" autocomplete="off" value="' +
+      esc(prefGet('life.world.amapKey', '')) + '">' +
+      '<button type="button" class="btn btn-sm" data-amap-clear' +
+      (prefGet('life.world.amapKey', '') ? '' : ' hidden') + '>清除</button>' +
+      '</div>' +
+      '<p class="settings-hint">默认关闭；未开启或未填 Key 时仍走 Photon 兜底。Key 与开关会随日历 MD 文件一起保存（明文），换设备导入即恢复；分享或公开文件前请先清除。</p>' +
+      '</section>';
+
+    container.addEventListener('click', function (ev) {
+      var item = ev.target.closest('[data-source]');
+      if (item) {
+        var id = item.dataset.source;
+        if (session) session.applySource(id);
+        else prefSet('life.world.source', id);
+        container.querySelectorAll('[data-source]').forEach(function (b) {
+          var on = b.dataset.source === id;
+          b.classList.toggle('is-on', on);
+          b.setAttribute('aria-pressed', String(on));
+          var strong = b.querySelector('strong');
+          strong.textContent = SOURCES[b.dataset.source].name + (on ? ' ✓' : '');
+        });
+        return;
+      }
+      if (ev.target.closest('[data-refresh]')) {
+        if (session) session.forceRefresh();
+        return;
+      }
+      if (ev.target.closest('[data-amap-clear]')) {
+        // 清除链路：本机 Key 与开关一并移除，置脏后下一次落盘/推送
+        // 会删掉 MD 头部的「高德 Key / 高德地理编码」两行。
+        prefSet('life.world.amapKey', '');
+        prefSet('life.world.amap', '0');
+        geoCache = {};
+        amapNotify();
+        container.querySelector('[data-amap-key]').value = '';
+        container.querySelector('[data-amap-on]').checked = false;
+        container.querySelector('[data-amap-clear]').hidden = true;
+      }
+    });
+    container.addEventListener('change', function (ev) {
+      if (!ev.target.matches('[data-amap-on]')) return;
+      prefSet('life.world.amap', ev.target.checked ? '1' : '0');
+      geoCache = {};
+      amapNotify();
+    });
+    container.addEventListener('input', function (ev) {
+      if (!ev.target.matches('[data-amap-key]')) return;
+      prefSet('life.world.amapKey', ev.target.value.trim());
+      geoCache = {}; // 配置变更后旧结果（含空结果）作废，重输即按新配置搜索
+      container.querySelector('[data-amap-clear]').hidden = !prefGet('life.world.amapKey', '');
+      amapNotify();
+    });
+    return null;
+  }
+
+  root.WorldMap = {
+    open: open,
+    getAmap: getAmap,
+    restoreAmap: restoreAmap,
+    renderSettingsPanel: renderSettingsPanel
+  };
 })(typeof window !== 'undefined' ? window : this);

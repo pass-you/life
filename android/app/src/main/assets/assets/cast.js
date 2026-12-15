@@ -1498,41 +1498,10 @@
       '<div class="cast-remote-row cast-keys-media"></div>' +
       '</section>' +
       '<section class="cast-card">' +
-      '<h3>灵敏度</h3>' +
-      '<div class="cast-sens-row"><input type="range" class="cast-sens" min="0.5" max="3" step="0.1" aria-label="鼠标灵敏度">' +
-      '<span class="cast-sens-val"></span></div>' +
-      '</section>' +
-      '<section class="cast-card">' +
       '<h3>自定义按钮</h3>' +
       '<div class="cast-custom-list"></div>' +
-      '<div class="cast-form-btns"><button type="button" class="btn cast-custom-add">添加按钮</button></div>' +
-      '<div class="cast-custom-form" hidden>' +
-      '<div class="cast-form-row"><input type="text" class="cast-custom-name" placeholder="按钮名称" maxlength="12"></div>' +
-      '<div class="cast-form-row"><select class="cast-custom-mode" aria-label="按钮类型">' +
-      '<option value="combo">组合键（在下方录制框按键）</option>' +
-      '<option value="text">发送文本</option></select></div>' +
-      '<div class="cast-form-row cast-custom-rec-row"><input type="text" class="cast-custom-rec" readonly ' +
-      'placeholder="点这里聚焦后按下组合键，如 Ctrl+Shift+S" aria-label="组合键录制"></div>' +
-      '<div class="cast-form-row cast-custom-text-row" hidden><input type="text" class="cast-custom-text" placeholder="要发送的文本"></div>' +
-      '<div class="cast-form-btns">' +
-      '<button type="button" class="btn cast-custom-rec-clear">清空录制</button>' +
-      '<button type="button" class="btn btn-primary cast-custom-save">保存</button>' +
-      '<button type="button" class="btn cast-custom-cancel">取消</button>' +
-      '</div></div>' +
       '</section>';
 
-    var sensInput = pane.querySelector('.cast-sens');
-    var sensVal = pane.querySelector('.cast-sens-val');
-    var sens = 1.5;
-    try { sens = Math.min(3, Math.max(0.5, parseFloat(localStorage.getItem(REMOTE_SENS_KEY)) || 1.5)); }
-    catch (err) { /* 隐私模式 */ }
-    sensInput.value = String(sens);
-    sensVal.textContent = sens.toFixed(1) + '×';
-    sensInput.addEventListener('input', function () {
-      sens = parseFloat(sensInput.value) || 1.5;
-      sensVal.textContent = sens.toFixed(1) + '×';
-      try { localStorage.setItem(REMOTE_SENS_KEY, String(sens)); } catch (err) { /* ignore */ }
-    });
 
     function sendInput(payload) {
       if (!ctx.ensurePhone()) return false;
@@ -1549,7 +1518,7 @@
     var padId = null;            // 只跟踪第一指：多余手指忽略，防单槽位移双指混算
     function flushPad() {
       if (!padActive || (!accX && !accY)) return;
-      var dx = Math.round(accX * sens), dy = Math.round(accY * sens);
+      var dx = Math.round(accX * remoteSens()), dy = Math.round(accY * remoteSens());
       accX = 0; accY = 0;
       if (dx || dy) sendInput({ kind: 'move-rel', dx: dx, dy: dy });
     }
@@ -1590,7 +1559,7 @@
       var step = { ArrowLeft: [-8, 0], ArrowRight: [8, 0], ArrowUp: [0, -8], ArrowDown: [0, 8] }[event.key];
       if (step) {
         event.preventDefault();
-        sendInput({ kind: 'move-rel', dx: Math.round(step[0] * sens), dy: Math.round(step[1] * sens) });
+        sendInput({ kind: 'move-rel', dx: Math.round(step[0] * remoteSens()), dy: Math.round(step[1] * remoteSens()) });
       } else if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
         sendInput({ kind: 'click', button: 0 });
@@ -1714,35 +1683,17 @@
       ['音量+', 0xAF], ['音量−', 0xAE], ['静音', 0xAD]
     ]);
 
-    /* 自定义按钮：localStorage 持久化，组合键录制或文本。 */
+    /* 自定义按钮：增删管理在全站设置页「互联」栏目；这里只渲染发送按钮，
+     * 设置页变更后经 life:cast-buttons-change 事件即时刷新。 */
     var customList = pane.querySelector('.cast-custom-list');
-    var form = pane.querySelector('.cast-custom-form');
-    var nameInput = pane.querySelector('.cast-custom-name');
-    var modeSelect = pane.querySelector('.cast-custom-mode');
-    var recInput = pane.querySelector('.cast-custom-rec');
-    var textRow = pane.querySelector('.cast-custom-text-row');
-    var recRow = pane.querySelector('.cast-custom-rec-row');
-    var customTextInput = pane.querySelector('.cast-custom-text');
-    var recorded = [];
-
-    function loadCustom() {
-      try { return JSON.parse(localStorage.getItem(REMOTE_BTNS_KEY) || '[]') || []; }
-      catch (err) { return []; }
-    }
-    function saveCustom(list) {
-      try { localStorage.setItem(REMOTE_BTNS_KEY, JSON.stringify(list.slice(0, 24))); }
-      catch (err) { /* 隐私模式 */ }
-    }
     function renderCustom() {
       customList.innerHTML = '';
-      var list = loadCustom();
+      var list = loadCustomButtons();
       if (!list.length) {
-        customList.innerHTML = '<p class="cast-hint">还没有自定义按钮。</p>';
+        customList.innerHTML = '<p class="cast-hint">还没有自定义按钮，可在「设置 → 互联」里添加。</p>';
         return;
       }
-      list.forEach(function (item, index) {
-        var row = document.createElement('div');
-        row.className = 'cast-custom-row';
+      list.forEach(function (item) {
         var btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'btn cast-key';
@@ -1752,80 +1703,13 @@
           if (item.vks && item.vks.length) sendInput({ kind: 'combo', vks: item.vks });
           else if (item.text) sendInput({ kind: 'text', text: item.text });
         });
-        var del = document.createElement('button');
-        del.type = 'button';
-        del.className = 'btn cast-custom-del';
-        del.textContent = '×';
-        del.setAttribute('aria-label', '删除按钮 ' + item.label);
-        del.addEventListener('click', function () {
-          var next = loadCustom();
-          next.splice(index, 1);
-          saveCustom(next);
-          renderCustom();
-        });
-        row.appendChild(btn);
-        row.appendChild(del);
-        customList.appendChild(row);
+        customList.appendChild(btn);
       });
     }
     renderCustom();
-
-    pane.querySelector('.cast-custom-add').addEventListener('click', function () {
-      form.hidden = !form.hidden;
-      if (!form.hidden) nameInput.focus();
-    });
-    modeSelect.addEventListener('change', function () {
-      var isCombo = modeSelect.value === 'combo';
-      recRow.hidden = !isCombo;
-      textRow.hidden = isCombo;
-      pane.querySelector('.cast-custom-rec-clear').hidden = !isCombo;
-    });
-    recInput.addEventListener('keydown', function (event) {
-      // Esc 不拦截（关面板）；其余按键录进组合键。Alt+Tab 可录，裸 Tab 放行做焦点导航。
-      if (event.key === 'Escape') return;
-      if (event.key === 'Tab' && !event.altKey && !event.ctrlKey && !event.metaKey) return;
-      event.preventDefault();
-      // keyCode 与 Windows VK 对字母/数字/功能键一致；修饰键单独收集。
-      var vk = event.keyCode || 0;
-      if (!vk) return;
-      var mods = [];
-      if (event.ctrlKey && vk !== 0x11) mods.push(0x11);
-      if (event.altKey && vk !== 0x12) mods.push(0x12);
-      if (event.shiftKey && vk !== 0x10) mods.push(0x10);
-      if (event.metaKey && vk !== 0x5B) mods.push(0x5B);
-      if (vk === 0x10 || vk === 0x11 || vk === 0x12 || vk === 0x5B) return; // 只按修饰键不算完成
-      recorded = mods.concat([vk]);
-      recInput.value = recorded.map(vkName).join(' + ');
-    });
-    pane.querySelector('.cast-custom-rec-clear').addEventListener('click', function () {
-      recorded = [];
-      recInput.value = '';
-    });
-    pane.querySelector('.cast-custom-cancel').addEventListener('click', function () {
-      form.hidden = true;
-    });
-    pane.querySelector('.cast-custom-save').addEventListener('click', function () {
-      var label = nameInput.value.trim();
-      if (!label) { ctx.setStatus('请填写按钮名称'); return; }
-      var item = { label: label };
-      if (modeSelect.value === 'combo') {
-        if (!recorded.length) { ctx.setStatus('请先在录制框按下组合键'); return; }
-        item.vks = recorded.slice();
-      } else {
-        var text = customTextInput.value;
-        if (!text) { ctx.setStatus('请填写要发送的文本'); return; }
-        item.text = text;
-      }
-      var list = loadCustom();
-      list.push(item);
-      saveCustom(list);
-      renderCustom();
-      nameInput.value = '';
-      customTextInput.value = '';
-      recorded = [];
-      recInput.value = '';
-      form.hidden = true;
-    });
+    var onCustomChange = function () { renderCustom(); };
+    window.addEventListener('life:cast-buttons-change', onCustomChange);
+    ctx.onCleanup(function () { window.removeEventListener('life:cast-buttons-change', onCustomChange); });
 
     ctx.onActivate(function () { ctx.ensurePhone(); });
     return pane;
@@ -2722,5 +2606,167 @@
     }
   };
 
-  root.Cast = { open: open, isOpen: function () { return !!session; } };
+  /* ---------------- 遥控偏好（遥控页签与全站设置页共用） ---------------- */
+
+  function remoteSens() {
+    var v = 1.5;
+    try { v = Math.min(3, Math.max(0.5, parseFloat(localStorage.getItem(REMOTE_SENS_KEY)) || 1.5)); }
+    catch (err) { /* 隐私模式 */ }
+    return v;
+  }
+
+  function loadCustomButtons() {
+    try { return JSON.parse(localStorage.getItem(REMOTE_BTNS_KEY) || '[]') || []; }
+    catch (err) { return []; }
+  }
+  function saveCustomButtons(list) {
+    try { localStorage.setItem(REMOTE_BTNS_KEY, JSON.stringify(list.slice(0, 24))); }
+    catch (err) { /* 隐私模式 */ }
+    window.dispatchEvent(new Event('life:cast-buttons-change'));
+  }
+
+  /* ---------------- 设置（渲染进全站设置页「互联」栏目） ---------------- */
+
+  function renderSettingsPanel(container) {
+    var sens = remoteSens();
+    container.innerHTML =
+      '<section class="settings-section">' +
+      '<h3>遥控</h3>' +
+      '<div class="np-set-row"><span><b>鼠标灵敏度</b><small>触摸板 / 方向键微调的位移倍率</small></span>' +
+      '<span class="np-set-font"><input type="range" class="cast-set-sens" min="0.5" max="3" step="0.1" value="' + sens + '" aria-label="鼠标灵敏度">' +
+      '<output class="cast-set-sens-val">' + sens.toFixed(1) + '×</output></span></div>' +
+      '</section>' +
+      '<section class="settings-section">' +
+      '<h3>自定义按钮</h3>' +
+      '<div class="cast-custom-list cast-set-list"></div>' +
+      '<div class="cast-form-btns"><button type="button" class="btn cast-custom-add">添加按钮</button></div>' +
+      '<div class="cast-custom-form" hidden>' +
+      '<div class="cast-form-row"><input type="text" class="cast-custom-name" placeholder="按钮名称" maxlength="12"></div>' +
+      '<div class="cast-form-row"><select class="cast-custom-mode" aria-label="按钮类型">' +
+      '<option value="combo">组合键（在下方录制框按键）</option>' +
+      '<option value="text">发送文本</option></select></div>' +
+      '<div class="cast-form-row cast-custom-rec-row"><input type="text" class="cast-custom-rec" readonly ' +
+      'placeholder="点这里聚焦后按下组合键，如 Ctrl+Shift+S" aria-label="组合键录制"></div>' +
+      '<div class="cast-form-row cast-custom-text-row" hidden><input type="text" class="cast-custom-text" placeholder="要发送的文本"></div>' +
+      '<div class="cast-form-btns">' +
+      '<button type="button" class="btn cast-custom-rec-clear">清空录制</button>' +
+      '<button type="button" class="btn btn-primary cast-custom-save">保存</button>' +
+      '<button type="button" class="btn cast-custom-cancel">取消</button>' +
+      '</div></div>' +
+      '<p class="settings-status" data-cast-set-status role="status" aria-live="polite"></p>' +
+      '<p class="settings-hint">按钮出现在互联「遥控」页签，按下即向电脑发送组合键或文本。存本机，最多 24 个。</p>' +
+      '</section>';
+
+    var status = container.querySelector('[data-cast-set-status]');
+    var sensInput = container.querySelector('.cast-set-sens');
+    var sensVal = container.querySelector('.cast-set-sens-val');
+    sensInput.addEventListener('input', function () {
+      var v = parseFloat(sensInput.value) || 1.5;
+      sensVal.textContent = v.toFixed(1) + '×';
+      try { localStorage.setItem(REMOTE_SENS_KEY, String(v)); } catch (err) { /* ignore */ }
+    });
+
+    var customList = container.querySelector('.cast-set-list');
+    var form = container.querySelector('.cast-custom-form');
+    var nameInput = container.querySelector('.cast-custom-name');
+    var modeSelect = container.querySelector('.cast-custom-mode');
+    var recInput = container.querySelector('.cast-custom-rec');
+    var textRow = container.querySelector('.cast-custom-text-row');
+    var recRow = container.querySelector('.cast-custom-rec-row');
+    var customTextInput = container.querySelector('.cast-custom-text');
+    var recorded = [];
+
+    function renderList() {
+      customList.innerHTML = '';
+      var list = loadCustomButtons();
+      if (!list.length) {
+        customList.innerHTML = '<p class="cast-hint">还没有自定义按钮。</p>';
+        return;
+      }
+      list.forEach(function (item, index) {
+        var row = document.createElement('div');
+        row.className = 'cast-custom-row';
+        var label = document.createElement('span');
+        label.className = 'cast-set-label';
+        label.textContent = item.label;
+        label.title = item.vks ? item.vks.map(vkName).join('+') : (item.text || '');
+        var del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'btn cast-custom-del';
+        del.textContent = '×';
+        del.setAttribute('aria-label', '删除按钮 ' + item.label);
+        del.addEventListener('click', function () {
+          var next = loadCustomButtons();
+          next.splice(index, 1);
+          saveCustomButtons(next);
+          renderList();
+        });
+        row.appendChild(label);
+        row.appendChild(del);
+        customList.appendChild(row);
+      });
+    }
+    renderList();
+
+    container.querySelector('.cast-custom-add').addEventListener('click', function () {
+      form.hidden = !form.hidden;
+      if (!form.hidden) nameInput.focus();
+    });
+    modeSelect.addEventListener('change', function () {
+      var isCombo = modeSelect.value === 'combo';
+      recRow.hidden = !isCombo;
+      textRow.hidden = isCombo;
+      container.querySelector('.cast-custom-rec-clear').hidden = !isCombo;
+    });
+    recInput.addEventListener('keydown', function (event) {
+      // Esc 不拦截（关设置页）；其余按键录进组合键。Alt+Tab 可录，裸 Tab 放行做焦点导航。
+      if (event.key === 'Escape') return;
+      if (event.key === 'Tab' && !event.altKey && !event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      // keyCode 与 Windows VK 对字母/数字/功能键一致；修饰键单独收集。
+      var vk = event.keyCode || 0;
+      if (!vk) return;
+      var mods = [];
+      if (event.ctrlKey && vk !== 0x11) mods.push(0x11);
+      if (event.altKey && vk !== 0x12) mods.push(0x12);
+      if (event.shiftKey && vk !== 0x10) mods.push(0x10);
+      if (event.metaKey && vk !== 0x5B) mods.push(0x5B);
+      if (vk === 0x10 || vk === 0x11 || vk === 0x12 || vk === 0x5B) return; // 只按修饰键不算完成
+      recorded = mods.concat([vk]);
+      recInput.value = recorded.map(vkName).join(' + ');
+    });
+    container.querySelector('.cast-custom-rec-clear').addEventListener('click', function () {
+      recorded = [];
+      recInput.value = '';
+    });
+    container.querySelector('.cast-custom-cancel').addEventListener('click', function () {
+      form.hidden = true;
+    });
+    container.querySelector('.cast-custom-save').addEventListener('click', function () {
+      var label = nameInput.value.trim();
+      if (!label) { status.textContent = '请填写按钮名称'; return; }
+      var item = { label: label };
+      if (modeSelect.value === 'combo') {
+        if (!recorded.length) { status.textContent = '请先在录制框按下组合键'; return; }
+        item.vks = recorded.slice();
+      } else {
+        var text = customTextInput.value;
+        if (!text) { status.textContent = '请填写要发送的文本'; return; }
+        item.text = text;
+      }
+      var list = loadCustomButtons();
+      list.push(item);
+      saveCustomButtons(list);
+      renderList();
+      status.textContent = '';
+      nameInput.value = '';
+      customTextInput.value = '';
+      recorded = [];
+      recInput.value = '';
+      form.hidden = true;
+    });
+    return null;
+  }
+
+  root.Cast = { open: open, isOpen: function () { return !!session; }, renderSettingsPanel: renderSettingsPanel };
 })();
