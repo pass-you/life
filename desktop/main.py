@@ -367,6 +367,7 @@ def start_lan_music_server():
         log_line("局域网音乐端口 %d 不可用：%r" % (LAN_MUSIC_PORT, exc))
         return None
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    cast_hub_instance().lan_port = LAN_MUSIC_PORT
     return server
 
 

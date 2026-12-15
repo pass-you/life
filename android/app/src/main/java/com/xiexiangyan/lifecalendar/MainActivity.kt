@@ -310,6 +310,8 @@ class MainActivity : AppCompatActivity() {
             pendingInvite = null
             startCastFromInvite(it.first, it.second)
         }
+        // 系统分组摘要可能以启动器 intent 拉回（extras 丢失）：回前台时消费持久化的未决邀请。
+        consumeSavedInvite()
         // 从「安装未知应用」设置页返回时，权限已放开就直接安装，省掉二次下载与二次点击。
         val apk = pendingInstallApk ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -738,6 +740,7 @@ class MainActivity : AppCompatActivity() {
                 "cast_stop" -> castStop()
                 "cast_disconnect" -> castDisconnect()
                 "cast_watch_pc" -> castWatchPc(args)
+                "cast_standby" -> castStandby(args)
                 "cast_open_control" -> castOpenControl()
                 "cast_request_perms" -> castRequestPerms(args, callId)
                 "cast_open_notify_access" -> castOpenNotifyAccess()
@@ -810,10 +813,32 @@ class MainActivity : AppCompatActivity() {
         CastBridge.emit("invite", JSONObject().put("address", address).put("code", hubCode))
         CastBridge.emit("status", JSONObject().put("text", "电脑请求互联：请在手机上确认屏幕采集授权"))
         if (foreground) {
+            clearSavedInvite()
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(43); nm.cancel(45)
             requestProjection("")
         } else {
+            // 持久化未决邀请：分组摘要/启动器方式拉回时（extras 丢失）onResume 仍能消费。
+            prefs().edit().putString("castInviteAddress", address)
+                .putString("castInviteCode", hubCode)
+                .putLong("castInviteAt", System.currentTimeMillis()).apply()
             postInviteNotification(address, hubCode)
         }
+    }
+
+    /** 回前台消费未决邀请（10 分钟内有效）；过期静默清理，不弹陈旧授权框。 */
+    private fun consumeSavedInvite() {
+        val address = prefs().getString("castInviteAddress", null) ?: return
+        val code = prefs().getString("castInviteCode", null) ?: return
+        val at = prefs().getLong("castInviteAt", 0)
+        clearSavedInvite()
+        if (System.currentTimeMillis() - at > 10 * 60_000) return
+        startCastFromInvite(address, code)
+    }
+
+    private fun clearSavedInvite() {
+        prefs().edit().remove("castInviteAddress").remove("castInviteCode")
+            .remove("castInviteAt").apply()
     }
 
     private fun postInviteNotification(address: String, hubCode: String) {
@@ -838,8 +863,24 @@ class MainActivity : AppCompatActivity() {
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentIntent(pi)
             .setAutoCancel(true)
+            // 独立分组：不与「互联待机」自动归组——系统自动组摘要用启动器 intent，
+            // 点击会丢邀请 extras；自带组摘要后点子通知或摘要都走邀请 PendingIntent。
+            .setGroup("cast-invite-group")
             .build()
         mgr.notify(43, n)
+        val summaryBuilder = if (Build.VERSION.SDK_INT >= 26)
+            Notification.Builder(this, "cast-invite")
+        else @Suppress("DEPRECATION") Notification.Builder(this)
+        val summary = summaryBuilder
+            .setContentTitle("电脑请求互联")
+            .setContentText("点按确认屏幕采集授权")
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setGroup("cast-invite-group")
+            .setGroupSummary(true)
+            .build()
+        mgr.notify(45, summary)
     }
 
     /** 通知拉回 / 冷启动携带邀请：onCreate 与 onNewIntent 共用。 */
@@ -866,6 +907,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun castDisconnect(): String {
         stopService(Intent(this, CastService::class.java))
+        return "{\"ok\":true}"
+    }
+
+    /** 互联待机：面板打开即启动前台服务保活 8766 配对接收（息屏/后台可被电脑拨号）。 */
+    private fun castStandby(args: JSONObject): String {
+        val intent = Intent(this, CastStandbyService::class.java)
+        if (args.optBoolean("on", true)) {
+            // 邀请通知需要通知权限：面板打开时 App 在前台，顺带补申请（拒绝也不影响待机本身）。
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0)
+            }
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
+        } else {
+            stopService(intent)
+        }
         return "{\"ok\":true}"
     }
 
@@ -1787,6 +1845,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopMusicLanServer()
+        stopService(Intent(this, CastStandbyService::class.java))
         CastBridge.sink = null
         CastOverlay.detach(this)
         // 停掉后台 IO 线程：Activity 销毁后回调不再执行，防线程泄漏与销毁后注入。

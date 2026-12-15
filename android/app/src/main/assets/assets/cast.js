@@ -1903,7 +1903,7 @@
       '</section>' +
       '<section class="cast-card cast-dial-card">' +
       '<h3>主动连接手机</h3>' +
-      '<p class="cast-hint">也可以由电脑发起：填手机 App 互联面板上显示的地址与配对码，手机确认屏幕采集授权后自动连接。</p>' +
+      '<p class="cast-hint">也可以由电脑发起：填手机 App 互联面板上显示的地址与配对码，手机确认屏幕采集授权后自动连接。手机打开互联面板即进入待机，息屏 / 后台也可被连接。</p>' +
       '<div class="cast-form-row"><input type="text" class="cast-dial-addr" placeholder="手机地址，如 192.168.1.8:8766" inputmode="url" spellcheck="false"></div>' +
       '<div class="cast-form-row"><input type="text" class="cast-dial-code" placeholder="手机配对码（6 位数字）" maxlength="6" inputmode="numeric"></div>' +
       '<div class="cast-form-btns"><button type="button" class="btn btn-primary cast-dial-btn">连接手机</button></div>' +
@@ -1966,6 +1966,8 @@
     var viewer = null;
     var watching = null;        // 'phone' | null（电脑推送状态由 state.pcPush 承载）
     var watchPhoneId = '';
+    var dialWaiting = false;     // 配对邀请已送达，等手机原生连接上线
+    var dialWaitTimer = null;
     var viewerFinishDrag = null; // 观看画布手势收尾钩子：stopWatch/关面板时补发 drag-end
     var platform = 'browser';
     var activeTab = 'screen';
@@ -1988,8 +1990,20 @@
       if (msg.t !== 'dial-result') return;
       var btn = overlay.querySelector('.cast-dial-btn');
       if (btn) { btn.disabled = false; btn.textContent = '连接手机'; }
-      if (msg.ok) setStatus('邀请已送达：手机确认屏幕采集授权后自动连接（手机在后台时点通知确认）');
-      else setStatus(msg.error || '连接手机失败');
+      if (msg.ok) {
+        setStatus('邀请已送达：请在手机上确认屏幕采集授权（手机在后台时点通知确认）');
+        dialWaiting = true;
+        clearTimeout(dialWaitTimer);
+        dialWaitTimer = setTimeout(function () {
+          if (!dialWaiting) return;
+          dialWaiting = false;
+          setStatus('手机尚未连回：请在手机上确认授权，或点亮手机后重试');
+        }, 45000);
+      } else {
+        dialWaiting = false;
+        clearTimeout(dialWaitTimer);
+        setStatus(msg.error || '连接手机失败');
+      }
     });
     // 看门狗启用条件：观看/收听时才有持续帧流，静默才异常；空闲连接不检测，避免误杀。
     hubLiveProbe = function () {
@@ -2130,6 +2144,11 @@
       watchPcBtn.textContent = pushOn ? '停止投给手机' : '把电脑投给手机';
       watchPcBtn.classList.toggle('btn-primary', pushOn);
       var phones = (msg.clients || []).filter(function (c) { return c.role === 'phone'; });
+      if (dialWaiting && phones.some(function (c) { return c.native; })) {
+        dialWaiting = false;
+        clearTimeout(dialWaitTimer);
+        setStatus('手机已连接：可「看手机屏幕」或「把电脑投给手机」');
+      }
       var html = '';
       if (msg.clients && msg.clients.length) {
         msg.clients.forEach(function (c) {
@@ -2508,7 +2527,7 @@
         var pairCard = overlay.querySelector('.cast-pair-card');
         pairCard.querySelector('h3').textContent = '本机配对信息';
         pairCard.querySelector('.cast-hint').textContent =
-          '电脑在互联面板填上面的地址与配对码即可主动连接本机；也可以在下方主动连接电脑。';
+          '电脑在互联面板填上面的地址与配对码即可主动连接本机；打开本面板即进入待机（通知栏「互联待机中」），息屏或切后台也能被电脑连接。也可以在下方主动连接电脑。';
         var pairLabels = pairCard.querySelectorAll('.cast-pair-label');
         if (pairLabels[0]) pairLabels[0].textContent = '本机配对码';
         if (pairLabels[1]) pairLabels[1].textContent = '本机地址';
@@ -2518,6 +2537,8 @@
         overlay.querySelector('.cast-view').hidden = true;
         overlay.querySelector('.cast-body').classList.add('is-android');
         showAndroidForm();
+        // 互联待机：保活 8766 配对接收，息屏/后台也能被电脑拨号（用户可从通知停止）。
+        bridgeCall('cast_standby', { on: true });
         // 直连通道状态行：非投屏页签可见。
         connStatusEl = document.createElement('p');
         connStatusEl.className = 'cast-hint cast-conn-status';
@@ -2564,8 +2585,8 @@
         dialBtn.disabled = true;
         dialBtn.textContent = '连接中…';
         setStatus('正在连接手机…');
-        sendHub({ t: 'dial-phone', address: addr, code: code,
-                  callback: (info.lan && info.lan[0]) || '' });
+        // 回连地址交给枢纽按通往手机的路由探测（多网卡机器 lan[0] 可能是虚拟网卡）。
+        sendHub({ t: 'dial-phone', address: addr, code: code });
         clearTimeout(dialTimer);
         dialTimer = setTimeout(function () {
           if (!dialBtn.disabled) return;
@@ -2575,6 +2596,7 @@
         }, 15000);
       });
       cleanups.push(function () { clearTimeout(dialTimer); });
+      cleanups.push(function () { dialWaiting = false; clearTimeout(dialWaitTimer); });
       if (!info.capture) {
         watchPcBtn.disabled = true;
         watchPcBtn.title = '缺少屏幕采集组件（Pillow）';

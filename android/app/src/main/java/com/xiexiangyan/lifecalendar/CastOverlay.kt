@@ -602,6 +602,12 @@ object CastOverlay {
     }
 
     fun hide() {
+        // WS 读线程（onClose）也会调用：视图/窗口操作收敛到主线程，
+        // 否则 CalledFromWrongThreadException 直接杀掉整个 App 进程（断线即崩溃）。
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { hide() }
+            return
+        }
         reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         reconnectRunnable = null
         // 用户主动退出浮层：通知枢纽停止电脑采集（电脑面板按钮随之复位）。

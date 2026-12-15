@@ -327,6 +327,7 @@ class CastService : Service() {
     private fun beginCapture() {
         // 仅主线程调用（stream-ready 经 mainHandler 转发），与 stopCapture 串行。
         val proj = projection ?: return
+        if (stopping) return   // 服务已停止：丢弃断线前排队的 stream-ready，不再起采集
         if (streaming || captureHandler != null) return
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val metrics = DisplayMetrics()
@@ -365,6 +366,7 @@ class CastService : Service() {
 
     private fun onFrame() {
         val reader = imageReader ?: return
+        if (!streaming) return   // 停采后不再建/复用位图，避免与清理回收竞态
         val image = try { reader.acquireLatestImage() } catch (e: Exception) { null } ?: return
         try {
             val now = System.currentTimeMillis()
@@ -446,25 +448,31 @@ class CastService : Service() {
         val handler = captureHandler
         val reader = imageReader
         val thread = captureThread
+        // 位图引用当场取走并置空字段：清理 lambda 只回收本次会话的位图。
+        // 旧实现 lambda 执行时才读字段——断线 3 秒重连后新会话已复用同一字段，
+        // 旧清理会把新会话正在用的位图 recycle 掉（原生层 SIGSEGV，整个 App 被杀）。
+        val padded = paddedBmp
+        val buf = bmpBuf
         imageReader = null
         captureHandler = null
         captureThread = null
+        paddedBmp = null
+        bmpBuf = null
+        bmpCanvas = null
         if (handler != null) {
             // reader 关闭、位图 recycle 全部 post 到采集线程：与 onFrame 的
             // copyPixelsFromBuffer/compress 串行，防 use-after-recycle 崩溃。
             // quitSafely 会先执行完本任务再退出，不会丢清理。
             handler.post {
                 try { reader?.close() } catch (_: Exception) {}
-                paddedBmp?.recycle(); paddedBmp = null
-                bmpBuf?.recycle(); bmpBuf = null
-                bmpCanvas = null
+                padded?.recycle()
+                buf?.recycle()
             }
             thread?.quitSafely()
         } else {
             try { reader?.close() } catch (_: Exception) {}
-            paddedBmp?.recycle(); paddedBmp = null
-            bmpBuf?.recycle(); bmpBuf = null
-            bmpCanvas = null
+            padded?.recycle()
+            buf?.recycle()
         }
     }
 

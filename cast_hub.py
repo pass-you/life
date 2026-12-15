@@ -665,6 +665,7 @@ class CastHub:
         self.join_attempts: dict[str, list[float]] = {}
         # _watching_pc 不再是字段：由 wants_pc_push 持有者聚合（_watching_pc_on），断连自动撤销
         self._code = self._load_code()
+        self.lan_port = 8766      # 实际局域网监听端口（info_payload 刷新）；拨号回连地址用它，不再硬编码
         self._seq = 0
         # 采集线程代数已废：句柄清理用 `is thread` 身份判定，stop Event 每代独立
         self._last_pc_frame: bytes | None = None
@@ -715,6 +716,7 @@ class CastHub:
     # ---- HTTP 侧入口 ----
 
     def info_payload(self, loopback: bool, lan_port: int, lan: list[str]) -> dict:
+        self.lan_port = lan_port
         if not loopback:
             return {"ok": True, "serve": True, "cast": True}
         with self.lock:
@@ -728,7 +730,7 @@ class CastHub:
         return {"id": c.id, "role": c.role, "name": c.name,
                 "streaming": c.streaming, "watching": c.watching,
                 "size": list(c.stream_size) if c.streaming else None,
-                "caps": dict(c.caps), "source": c.source}
+                "caps": dict(c.caps), "source": c.source, "native": c.native}
 
     def _state_payload(self) -> dict:
         with self.lock:
@@ -1200,13 +1202,14 @@ class CastHub:
         host, port_s = address.rsplit(":", 1)
         port = int(port_s)
         if not callback:
-            # 未给回连地址：用 UDP 探测通往手机的局域网出口 IP，端口取标准 8766。
+            # 未给回连地址：用 UDP 探测通往手机的局域网出口 IP（多网卡机器上 getaddrinfo
+            # 可能把 WSL/VPN 虚拟网卡排在前面，手机回连不到），端口取实际监听端口。
             try:
                 probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 probe.connect((host, port))
                 ip = probe.getsockname()[0]
                 probe.close()
-                callback = "%s:8766" % ip
+                callback = "%s:%d" % (ip, self.lan_port)
             except OSError:
                 self._dial_reply(client, False, "无法确定本机局域网地址")
                 return
@@ -1253,6 +1256,10 @@ class CastHub:
                 self._dial_reply(client, True)
             else:
                 self._dial_reply(client, False, str(reply.get("error") or "手机拒绝配对"))
+        except ConnectionRefusedError:
+            self._dial_reply(client, False, "手机拒绝连接：请在手机 App 打开互联面板后重试")
+        except TimeoutError:
+            self._dial_reply(client, False, "手机无应答：可能已息屏或 App 被系统回收，请点亮手机并打开 App；也请确认与电脑同一 Wi-Fi")
         except (OSError, ValueError, struct.error):
             self._dial_reply(client, False, "无法连接手机：请确认同一 Wi-Fi 且 App 已打开")
         finally:

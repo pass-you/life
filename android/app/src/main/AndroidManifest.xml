@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 互联：照片（33+ 媒体权限 / ≤32 存储读）、短信、电话状态、麦克风/摄像头（页面 getUserMedia）。
          全部运行时申请；≤P 接收文件写公共 Downloads 需存储写权限（Q+ 由 MediaStore 自有项豁免）。 -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
@@ -25,10 +27,13 @@
         android:label="@string/app_name"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="true">
-        <!-- configChanges 补齐分屏/深色/密度等：重建 Activity 会丢 pendingCallId 等内存态，网页 Promise 永久挂起 -->
+        <!-- configChanges 补齐分屏/深色/密度等：重建 Activity 会丢 pendingCallId 等内存态，网页 Promise 永久挂起。
+             singleTask：通知拉回（互联邀请）必须经 onNewIntent 送达既有实例——standard 模式下
+             系统按任务根 LAUNCHER intent 新建实例，邀请 extras 丢失且实例堆积。 -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode|density|keyboardHidden"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -42,6 +47,17 @@
             android:name=".CastService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <!-- 互联待机：保活局域网配对接收（8766），息屏/后台也能被电脑凭配对码拨号。
+             specialUse：局域网设备互联待机不属于任何既有 FGS 类型。 -->
+        <service
+            android:name=".CastStandbyService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="LAN device pairing standby: keeps the local pairing endpoint reachable so the paired PC can initiate screen-share sessions while the phone is idle" />
+        </service>
 
         <service
             android:name=".CastControlService"

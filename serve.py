@@ -811,6 +811,7 @@ def main() -> int:
             threading.Thread(target=lan_server.serve_forever, daemon=True).start()
             # 绑定成功后才更新端口号：失败时 info 不会报一个没在监听的端口。
             LAN_PORT_DEFAULT = args.lan_port
+            cast_hub.get_hub(CAST_CODE_FILE, socket.gethostname()).lan_port = args.lan_port
             print("局域网音乐互取已开启：端口 %d（配对码在音乐页「同步」面板）" % args.lan_port)
         except OSError as exc:
             sys.stderr.write("局域网音乐端口 %d 不可用（%s），互取功能暂不可用\n" % (args.lan_port, exc))
