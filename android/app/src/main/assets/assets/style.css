@@ -9870,7 +9870,7 @@ input.cat-picker-input {
   opacity: 0.8;
 }
 
-/* ---------- 迷你播放条（日历页底部） ---------- */
+/* ---------- 迷你播放条（可拖动，位置存 localStorage；可缩成音符圆圈） ---------- */
 
 .player-mini {
   position: fixed;
@@ -9878,19 +9878,106 @@ input.cat-picker-input {
   transform: translateX(-50%);
   bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   z-index: 1120;
-  display: flex;
-  align-items: center;
-  gap: 6px;
   width: min(480px, calc(100vw - 24px));
-  padding: 8px 12px 10px;
   border: 1px solid var(--accent-line);
   border-radius: 16px;
   background: color-mix(in srgb, var(--surface) 92%, transparent);
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
   box-shadow: 0 14px 40px -14px rgba(50, 35, 40, 0.35);
-  overflow: hidden;
   animation: panelIn 0.24s ease both;
+}
+
+/* 用户拖过：改用 left/top 定位（覆盖默认底部居中），窗口缩放时 JS clamp 回视口。 */
+.player-mini.is-placed {
+  bottom: auto;
+  transform: none;
+  /* 拖动后不再播入场动画：is-dragging 移除时动画会重播，条会回跳 6px。 */
+  animation: none;
+}
+
+.player-mini.is-dragging {
+  animation: none;
+  box-shadow: 0 20px 48px -14px rgba(50, 35, 40, 0.45);
+}
+
+.player-mini-body {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px 10px;
+  overflow: hidden;
+  border-radius: inherit;
+  touch-action: none;
+}
+
+/* 缩小态：整条收起，只留音符小圆圈；点它展开回完整条。 */
+.player-mini.is-dot {
+  width: auto;
+  border-radius: 50%;
+}
+
+.player-mini.is-dot .player-mini-body {
+  display: none;
+}
+
+.player-mini-dot {
+  display: none;
+  width: 52px;
+  height: 52px;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+  touch-action: none;
+}
+
+.player-mini.is-dot .player-mini-dot {
+  display: flex;
+}
+
+.player-mini-dot svg {
+  width: 24px;
+  height: 24px;
+}
+
+/* 右上角工具组：缩小（—）与关闭（×），与播放控制键分隔。 */
+.player-mini-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 4px;
+  padding-left: 8px;
+  border-left: 1px solid var(--accent-line);
+}
+
+.player-mini-tool {
+  width: 26px;
+  height: 26px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.player-mini-tool svg {
+  width: 15px;
+  height: 15px;
+}
+
+.player-mini-tool:hover {
+  background: var(--accent-ghost);
+  color: var(--accent-ink);
 }
 
 .player-mini[hidden] {

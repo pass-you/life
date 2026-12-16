@@ -90,6 +90,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        diagOn = prefs().getBoolean("diagOn", false)
 
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
@@ -657,6 +658,42 @@ class MainActivity : AppCompatActivity() {
 
     private fun prefs() = getSharedPreferences("life", MODE_PRIVATE)
 
+    // ---------------- 脱敏诊断（默认关闭，只存本机，绝不上传） ----------------
+
+    @Volatile private var diagOn = false
+    private val diagLogLock = Any()
+
+    /** 行式诊断日志：1MB 轮转，filesDir/diag.log。行内容来自网页白名单打点，
+     *  这里再剥控制字符并截长，双保险防异常原文 / 路径混入。 */
+    private fun diagLogWrite(line: String) {
+        if (!diagOn) return
+        val clean = line.filter { !it.isISOControl() }.take(500)
+        if (clean.isEmpty()) return
+        try {
+            synchronized(diagLogLock) {
+                val f = File(filesDir, "diag.log")
+                val append = !(f.isFile && f.length() > 1048576)
+                java.io.FileOutputStream(f, append).use { out ->
+                    out.write((clean + "\n").toByteArray(Charsets.UTF_8))
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "诊断日志写入失败: ${e.message}")
+        }
+    }
+
+    /** 诊断打点 #11：桥队列排队时长在原生侧才可见，算好后注入网页采集器
+     *  （name/method 都是代码内固定枚举，数值毫秒，无敏感内容）。 */
+    private fun diagMark(name: String, ms: Long, method: String) {
+        if (!diagOn) return
+        val extra = JSONObject().put("method", method).toString()
+        runOnUiThread {
+            if (webViewAlive()) webView.evaluateJavascript(
+                "(window.LifeDiag && window.LifeDiag.enabled()) && window.LifeDiag.mark('$name', $ms, $extra)",
+                null)
+        }
+    }
+
     private fun persistUri(uri: Uri) {
         try {
             contentResolver.takePersistableUriPermission(
@@ -715,25 +752,36 @@ class MainActivity : AppCompatActivity() {
             }
             return when (method) {
                 "info" -> "{\"ok\":true,\"platform\":\"android\",\"version\":\"$VERSION\"}"
+                "diag_set" -> {
+                    diagOn = args.optBoolean("on", false)
+                    prefs().edit().putBoolean("diagOn", diagOn).apply()
+                    "{\"ok\":true}"
+                }
+                "diag_log" -> {
+                    val line = args.optString("line")
+                    try { executor.execute { diagLogWrite(line) } }
+                    catch (e: java.util.concurrent.RejectedExecutionException) { /* 页面已关闭 */ }
+                    "{\"ok\":true}"
+                }
                 "pick_save_location" -> pickFile(PICK_SAVE, callId)
                 "open_file" -> pickFile(PICK_OPEN, callId)
                 "export_copy" -> exportCopy(args, callId)
                 // 文件/音乐读写走后台单线程队列：同步桥调用会阻塞 JS 主线程，
                 // SAF 文件在云盘/慢速存储上时一次写入可达数秒，页面直接冻住。
                 // 立即返回，结果由 deliver 异步兑现；单线程保证写入按序执行。
-                "write_file" -> background(callId) { writeFile(args) }
-                "restore_saved_file" -> background(callId) { restoreFile() }
-                "clear_saved_file" -> background(callId) { clearFile() }
-                "read_image" -> background(callId) { readImage(args) }
-                "save_asset" -> background(callId) { saveAsset(args) }
+                "write_file" -> background(callId, "write_file") { writeFile(args) }
+                "restore_saved_file" -> background(callId, "restore_saved_file") { restoreFile() }
+                "clear_saved_file" -> background(callId, "clear_saved_file") { clearFile() }
+                "read_image" -> background(callId, "read_image") { readImage(args) }
+                "save_asset" -> background(callId, "save_asset") { saveAsset(args) }
                 "pick_assets_dir" -> pickAssetsDir(callId)
                 "has_assets_dir" -> hasAssetsDir()
-                "save_music" -> background(callId) { saveMusic(args) }
-                "read_music" -> background(callId) { readMusic(args) }
-                "list_music" -> background(callId) { listMusic(args) }
-                "delete_music" -> background(callId) { deleteMusic(args) }
+                "save_music" -> background(callId, "save_music") { saveMusic(args) }
+                "read_music" -> background(callId, "read_music") { readMusic(args) }
+                "list_music" -> background(callId, "list_music") { listMusic(args) }
+                "delete_music" -> background(callId, "delete_music") { deleteMusic(args) }
                 "music_info" -> musicInfo()
-                "fetch_url" -> background(callId) { fetchUrl(args) }
+                "fetch_url" -> background(callId, "fetch_url") { fetchUrl(args) }
                 "check_update" -> checkUpdate(callId)
                 "apply_update" -> applyUpdate(callId)
                 "cast_info" -> castInfo()
@@ -1044,10 +1092,13 @@ class MainActivity : AppCompatActivity() {
         deliver(callId, "{\"ok\":true,\"granted\":${permsResult(keys)}}")
     }
 
-    /** 后台执行文件 IO，完成后经 __lifeAsync.resolve 兑现网页侧 Promise。 */
-    private fun background(callId: String, block: () -> String): String {
+    /** 后台执行文件 IO，完成后经 __lifeAsync.resolve 兑现网页侧 Promise。
+     *  诊断打点 #11：入队 → 开始执行的排队时长（SAF 慢存储时区分「排队慢」还是「执行慢」）。 */
+    private fun background(callId: String, method: String, block: () -> String): String {
+        val enqueuedAt = android.os.SystemClock.elapsedRealtime()
         val submitted = try {
             executor.execute {
+                diagMark("bridge.queue", android.os.SystemClock.elapsedRealtime() - enqueuedAt, method)
                 val result = try {
                     block()
                 } catch (e: Exception) {

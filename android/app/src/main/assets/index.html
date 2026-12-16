@@ -104,6 +104,8 @@
   <script src="assets/vendor/purify.min.js"></script>
   <script src="assets/vendor/lunar/lunar.js"></script>
   <script src="assets/native-bridge.js"></script>
+  <!-- 脱敏诊断采集器：默认关闭零开销，须在业务模块前加载（打点直接调 window.LifeDiag） -->
+  <script src="assets/diagnostics.js"></script>
   <!-- 返回手势守卫：边缘触摸的「点外部关闭」推迟到原位抬起，pointercancel 作废（见 outside-close.js） -->
   <script src="assets/outside-close.js"></script>
   <script src="assets/github-sync.js"></script>

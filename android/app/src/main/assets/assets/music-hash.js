@@ -307,10 +307,15 @@
 
   async function hex(bytes) {
     const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    // 诊断打点 #4：通道（subtle/worker/main）+ 耗时 + 字节桶；关闭态一次布尔判断。
+    const diagOn = !!(typeof window !== 'undefined' && window.LifeDiag && window.LifeDiag.enabled());
+    const diagT0 = diagOn ? performance.now() : 0;
+    const diagSize = diagOn ? window.LifeDiag.sizeBucket(data.length) : '';
     // 1) crypto.subtle：浏览器原生实现，本就不占 JS 主线程（安全上下文才有）。
     if (typeof crypto !== 'undefined' && crypto.subtle && crypto.subtle.digest) {
       try {
         const digest = await crypto.subtle.digest('SHA-256', data);
+        if (diagOn) window.LifeDiag.mark('hash', performance.now() - diagT0, { channel: 'subtle', size: diagSize });
         return Array.prototype.map.call(new Uint8Array(digest), function (b) {
           return b.toString(16).padStart(2, '0');
         }).join('');
@@ -319,16 +324,41 @@
     // 2) Worker：非安全上下文（局域网 http / file://）大文件不卡 UI。
     try {
       const viaWorker = hashViaWorker(data);
-      if (viaWorker) return await viaWorker;
+      if (viaWorker) {
+        const out = await viaWorker;
+        if (diagOn) window.LifeDiag.mark('hash', performance.now() - diagT0, { channel: 'worker', size: diagSize });
+        return out;
+      }
     } catch (err) { /* Worker 中断：回退主线程 */ }
     // 3) 主线程分块回退。
-    return hashOnMain(data);
+    const out = await hashOnMain(data);
+    if (diagOn) window.LifeDiag.mark('hash', performance.now() - diagT0, { channel: 'main', size: diagSize });
+    return out;
   }
 
   /* 增量流式哈希：大文件逐块 update（块转移后主线程即释放），digest() 收尾。
    * Worker 可用时压缩循环全在后台线程；不可用走主线程分块实现，接口一致。 */
   function createStream() {
-    return streamViaWorker() || streamOnMain();
+    const worker = streamViaWorker();
+    const impl = worker || streamOnMain();
+    const diagOn = !!(typeof window !== 'undefined' && window.LifeDiag && window.LifeDiag.enabled());
+    if (!diagOn) return impl;
+    const t0 = performance.now();
+    let bytes = 0;
+    return {
+      update: function (chunk) {
+        bytes += chunk && chunk.length ? chunk.length : 0;
+        return impl.update(chunk);
+      },
+      digest: function () {
+        return impl.digest().then(function (out) {
+          window.LifeDiag.mark('hash', performance.now() - t0, {
+            channel: worker ? 'worker' : 'main', size: window.LifeDiag.sizeBucket(bytes)
+          });
+          return out;
+        });
+      }
+    };
   }
 
   return { configure: configure, hex: hex, createStream: createStream };

@@ -3104,6 +3104,7 @@
   const SETTINGS_TABS = [
     { id: 'general', label: '通用', group: '应用', desc: '数据、同步与更新' },
     { id: 'appearance', label: '外观', group: '应用', desc: '主题色与界面字体' },
+    { id: 'diag', label: '诊断', group: '应用', desc: '卡顿采集与脱敏报告' },
     { id: 'notepaper', label: '花笺', group: '模块', desc: '便签与随手记' },
     { id: 'translate', label: '翻译', group: '模块', desc: '悬浮翻译与快捷键' },
     { id: 'lang', label: '语言学习', group: '模块', desc: '雅思与日语 N2' },
@@ -3121,6 +3122,7 @@
   const SETTINGS_ICONS = {
     general: settingsIcon('<path d="M4 7.5h8M17.5 7.5H20M4 16.5h2.5M12 16.5h8"/><circle cx="14.8" cy="7.5" r="2.2"/><circle cx="9.2" cy="16.5" r="2.2"/>'),
     appearance: settingsIcon('<path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.4 0 2.2-.9 2.2-2 0-1.5-1.3-1.9-1.3-3.1 0-1.1.9-1.9 2.1-1.9h1.7c2.2 0 3.8-1.7 3.8-3.9C20.5 6 16.6 3.5 12 3.5Z"/><circle cx="7.6" cy="10.2" r="1.1"/><circle cx="11.2" cy="7.3" r="1.1"/><circle cx="15.6" cy="8.4" r="1.1"/>'),
+    diag: settingsIcon('<path d="M3.5 12.5h4l2-5.5 3 10 2.5-7 1.5 2.5h4"/>'),
     notepaper: settingsIcon('<circle cx="12" cy="12" r="2.1"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(72 12 12)"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(144 12 12)"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(216 12 12)"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(288 12 12)"/>'),
     translate: settingsIcon('<path d="M4 5.5h8M8 3.5v2M6.3 5.5c.8 3.4 3.1 6.2 6.2 8"/><path d="M10.8 5.5c-.9 3.7-3.5 6.9-7.3 8.7"/><path d="M13.5 20.5l4-9.5 4 9.5M14.9 17.2h5.2"/>'),
     lang: settingsIcon('<path d="M12 5.6C10.2 4.3 7.6 3.8 4.5 4.2v14.2c3.1-.4 5.7.1 7.5 1.4 1.8-1.3 4.4-1.8 7.5-1.4V4.2c-3.1-.4-5.7.1-7.5 1.4Z"/><path d="M12 5.6v14.2"/>'),
@@ -3277,6 +3279,97 @@
     return null;
   }
 
+  // 诊断栏目：采集开关（默认关）/ 详细采样 / 导出脱敏报告 / 清除本机数据。
+  function renderDiagSettings(box) {
+    const D = window.LifeDiag;
+    if (!D) {
+      box.innerHTML = '<p class="settings-hint">诊断模块未加载。</p>';
+      return null;
+    }
+    box.innerHTML =
+      '<section class="settings-section">' +
+      '<h3>卡顿诊断采集</h3>' +
+      '<div class="settings-auto">' +
+      '<label class="settings-toggle"><input type="checkbox" role="switch" id="diag-set-on"><span>采集性能指标</span></label>' +
+      '<label class="settings-toggle"><input type="checkbox" role="switch" id="diag-set-detail"><span>详细采样（记录逐条事件，上限 2000 条）</span></label>' +
+      '</div>' +
+      '<p class="settings-status" id="diag-set-status" role="status" aria-live="polite"></p>' +
+      '<div class="settings-actions">' +
+      '<button type="button" class="btn btn-sm btn-primary" id="diag-set-export">导出诊断报告</button>' +
+      '<button type="button" class="btn btn-sm" id="diag-set-clear">清除诊断数据</button>' +
+      '</div>' +
+      '<p class="settings-hint">默认关闭，关闭态零开销。开启后只在已有路径顺手采样（让出延迟、长任务、掉帧、导入 / 播放 / 同步耗时等），' +
+      '聚合指标只存本机，绝不自动上传。报告按白名单脱敏：不含日记正文、文件名、路径、URL、Key 与异常原文，可直接贴给 AI 或 issue 定位卡顿。</p>' +
+      '</section>';
+    const onInput = box.querySelector('#diag-set-on');
+    const detailInput = box.querySelector('#diag-set-detail');
+    const status = box.querySelector('#diag-set-status');
+    function refresh() {
+      const st = D.stats();
+      onInput.checked = st.enabled;
+      detailInput.checked = st.detail;
+      status.textContent = st.enabled
+        ? '采集中 · 本次会话 ' + st.durationMin + ' 分钟 · ' + st.marks + ' 项指标' +
+          (st.detail ? ' · 明细 ' + st.events + ' 条' : '')
+        : '未开启 · 不注册探针，打点为空操作';
+    }
+    onInput.addEventListener('change', function () {
+      D.setEnabled(onInput.checked);
+      if (bridgeReady()) LifeBridgeClient.call('diag_set', { on: D.enabled() });
+      refresh();
+    });
+    detailInput.addEventListener('change', function () {
+      D.setDetail(detailInput.checked);
+      refresh();
+    });
+    box.querySelector('#diag-set-clear').addEventListener('click', function () {
+      D.clear();
+      refresh();
+      status.textContent = '已清除本机全部诊断数据。';
+    });
+    box.querySelector('#diag-set-export').addEventListener('click', function () {
+      const text = JSON.stringify(D.export(), null, 2);
+      const name = '人生日历-诊断-' + dayStamp() + '.json';
+      if (bridgeReady() && LifeBridgeClient.platform() === 'android') {
+        LifeBridgeClient.exportCopy(name, text).then(function (res) {
+          if (!box.isConnected) return;
+          status.textContent = res && res.ok ? '已导出 ' + name
+            : res && res.canceled ? '已取消导出'
+              : '导出失败：' + ((res && res.error) || '未知错误');
+        });
+        return;
+      }
+      const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = name;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+      status.textContent = '已导出 ' + name + '（脱敏 JSON）';
+    });
+    refresh();
+    const timer = setInterval(function () {
+      if (!box.isConnected) { clearInterval(timer); return; }
+      if (D.enabled()) refresh();
+    }, 2000);
+    return function () { clearInterval(timer); };
+  }
+
+  // 行式日志（仿 Velopack 共享日志）：只推慢事件 / 失败，经桥写本机 diag.log（1MB 轮转）。
+  function diagLogLine(rec) {
+    const d = new Date();
+    const stamp = pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+    let line = '[' + stamp + '] [mark] ' + rec.name + ' ' + Math.round(rec.ms) + 'ms';
+    if (rec.extra) {
+      Object.keys(rec.extra).forEach(function (key) { line += ' ' + key + '=' + rec.extra[key]; });
+    }
+    return line;
+  }
+
   function openSettings() {
     if (document.querySelector('.settings-modal')) return;
     const overlay = document.createElement('div');
@@ -3406,7 +3499,8 @@
       meal: renderMealSettings,
       world: function (box) { return window.WorldMap ? WorldMap.renderSettingsPanel(box) : null; },
       book: function (box) { return window.BookReader ? BookReader.renderSettingsPanel(box) : null; },
-      cast: function (box) { return window.Cast ? Cast.renderSettingsPanel(box) : null; }
+      cast: function (box) { return window.Cast ? Cast.renderSettingsPanel(box) : null; },
+      diag: renderDiagSettings
     };
     const themePark = document.getElementById('themePark');
     const themeNode = themePark.querySelector('.theme');
@@ -5672,15 +5766,21 @@
   }
 
   async function sha256Hex(bytes) {
+    const diagOn = !!(window.LifeDiag && LifeDiag.enabled());
+    const diagT0 = diagOn ? performance.now() : 0;
+    const diagSize = diagOn ? LifeDiag.sizeBucket(bytes.length || bytes.byteLength || 0) : '';
     if (window.crypto && window.crypto.subtle && window.crypto.subtle.digest) {
       try {
         const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+        if (diagOn) LifeDiag.mark('hash', performance.now() - diagT0, { channel: 'subtle', size: diagSize });
         return Array.prototype.map.call(new Uint8Array(digest), function (b) {
           return b.toString(16).padStart(2, '0');
         }).join('');
       } catch (err) { /* 落到纯 JS 实现 */ }
     }
-    return sha256HexSync(bytes);
+    const out = await sha256HexSync(bytes);
+    if (diagOn) LifeDiag.mark('hash', performance.now() - diagT0, { channel: 'main', size: diagSize });
+    return out;
   }
 
   // 插入时压缩：最长边 1600px、WebP 质量 0.8；动图（GIF / 动画 WebP / APNG）与
@@ -17518,24 +17618,32 @@
       return text;
     };
     const gen = produce();
+    const diagOn = !!(window.LifeDiag && LifeDiag.enabled());
+    const diagT0 = diagOn ? performance.now() : 0;
     if (!yieldFn) {
       let r = gen.next();
       while (!r.done) r = gen.next();
-      return finalize();
+      const text = finalize();
+      if (diagOn) LifeDiag.mark('md.build', performance.now() - diagT0, { segments: 0, size: LifeDiag.sizeBucket(text.length) });
+      return text;
     }
     return (async function () {
       // 按时间预算让出：连续工作 ≥8ms 才让出一次。缓存全命中时整份生成
       // 只需几毫秒，一次都不让出；大量重建时每秒让出上百次，输入始终插得进来。
       let budgetStart = performance.now();
+      let segments = 0;
       let r = gen.next();
       while (!r.done) {
         if (performance.now() - budgetStart >= 8) {
           await yieldFn();
+          segments += 1;
           budgetStart = performance.now();
         }
         r = gen.next();
       }
-      return finalize();
+      const text = finalize();
+      if (diagOn) LifeDiag.mark('md.build', performance.now() - diagT0, { segments: segments, size: LifeDiag.sizeBucket(text.length) });
+      return text;
     })();
   }
 
@@ -17555,7 +17663,7 @@
       if (resolve) resolve();
     };
   }
-  function yieldToMain() {
+  function yieldToMainRaw() {
     if (globalThis.scheduler && typeof scheduler.yield === 'function') return scheduler.yield();
     if (yieldChannel) {
       return new Promise(function (resolve) {
@@ -17564,6 +17672,15 @@
       });
     }
     return new Promise(function (resolve) { setTimeout(resolve, 0); });
+  }
+  // 诊断打点 #2：让出前后差值 = 主线程排队延迟（真机卡顿最直接信号）。
+  // 关闭态只多一次布尔判断，不开 Promise 链。
+  function yieldToMain() {
+    if (!window.LifeDiag || !LifeDiag.enabled()) return yieldToMainRaw();
+    const t0 = performance.now();
+    return yieldToMainRaw().then(function () {
+      LifeDiag.mark('yield.lag', performance.now() - t0);
+    });
   }
 
   function buildMarkdownAsync() {
@@ -18443,22 +18560,31 @@
       };
     };
 
+    const diagOn = !!(window.LifeDiag && LifeDiag.enabled());
+    const diagT0 = diagOn ? performance.now() : 0;
+    const diagSize = diagOn ? LifeDiag.sizeBucket(source.length) : '';
     if (!yieldFn) {
       lines.forEach(processLine);
-      return finish();
+      const parsed = finish();
+      if (diagOn) LifeDiag.mark('md.parse', performance.now() - diagT0, { segments: 0, size: diagSize });
+      return parsed;
     }
     return (async function () {
       const BATCH = 2048;
       let budgetStart = performance.now();
+      let segments = 0;
       for (let i = 0; i < lines.length; i += BATCH) {
         const end = Math.min(i + BATCH, lines.length);
         for (let j = i; j < end; j += 1) processLine(lines[j]);
         if (end < lines.length && performance.now() - budgetStart >= 8) {
           await yieldFn();
+          segments += 1;
           budgetStart = performance.now();
         }
       }
-      return finish();
+      const parsed = finish();
+      if (diagOn) LifeDiag.mark('md.parse', performance.now() - diagT0, { segments: segments, size: diagSize });
+      return parsed;
     })();
   }
 
@@ -19131,7 +19257,28 @@
   render();
   if (window.MusicPlayerUI) MusicPlayerUI.mountMiniBar();
   openMovieFromQuery();
-  LifeBridgeClient.detect().then(function () {
+  LifeBridgeClient.detect().then(function (info) {
+    if (window.LifeDiag) {
+      LifeDiag.configure({
+        platform: LifeBridgeClient.platform() || 'web',
+        version: LifeBridgeClient.version()
+      });
+      if (bridgeReady()) {
+        LifeBridgeClient.call('diag_set', { on: LifeDiag.enabled() });
+        // 桌面更新镜像阶段发生在上次进程退出后：壳把耗时写在 update-diag.json，
+        // 启动时随 info 带回，补记进 update.apply 后删除。
+        if (info && Array.isArray(info.diagUpdate)) {
+          info.diagUpdate.forEach(function (d) {
+            if (d && d.stage === 'mirror' && typeof d.ms === 'number') {
+              LifeDiag.mark('update.apply', d.ms, { stage: 'mirror' });
+            }
+          });
+        }
+        LifeDiag.onRecord(function (rec) {
+          LifeBridgeClient.call('diag_log', { line: diagLogLine(rec) });
+        });
+      }
+    }
     if (bridgeReady()) {
       setupUpdateManager();
     }
@@ -19296,10 +19443,19 @@
     updateBadgeTitle.textContent = '正在下载 v' + version;
     updateBadgeAction.textContent = '请稍候…';
     refreshSettingsStatus();
+    const updateT0 = performance.now();
     LifeBridgeClient.applyUpdate().then(function (r) {
       UPDATE.busy = false;
       updateBadge.classList.remove('is-busy');
       updateBadgeBtn.disabled = false;
+      // 诊断打点 #10：桌面壳随结果带回下载 / 校验 / 交接各阶段耗时（脱敏枚举）。
+      if (window.LifeDiag && r && Array.isArray(r.diag)) {
+        r.diag.forEach(function (d) {
+          if (d && typeof d.ms === 'number') {
+            LifeDiag.mark('update.apply', d.ms, { stage: d.stage, channel: d.channel });
+          }
+        });
+      }
       if (r && r.ok) {
         UPDATE.doneVersion = r.version || version;
         UPDATE.prompted = UPDATE.doneVersion;
@@ -19315,6 +19471,9 @@
         const err = (r && r.error) || '更新失败，请稍后再试';
         // 安卓引导「安装未知应用」授权不是失败：授权返回后壳会自动安装。
         const waitingAuth = err.indexOf('自动安装') >= 0;
+        if (window.LifeDiag && !waitingAuth) {
+          LifeDiag.mark('update.apply', performance.now() - updateT0, { err: 'error' });
+        }
         updateBadgeDismiss.hidden = false;
         updateBadgeTitle.textContent = waitingAuth ? '等待安装授权' : '更新没有完成';
         updateBadgeAction.textContent = waitingAuth ? '允许并返回后自动安装' : '点击重试';

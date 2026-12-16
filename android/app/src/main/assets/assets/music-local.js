@@ -513,8 +513,13 @@
       const ext = extOf(file.name);
       const label = file.name || ('文件 ' + (index + 1));
       if (onProgress) onProgress(index, list.length, label);
+      // 诊断打点 #6：单首导入耗时 + 字节桶 + 失败原因码（不含文件名/异常原文）。
+      const diagOn = !!(window.LifeDiag && window.LifeDiag.enabled());
+      const diagT0 = diagOn ? performance.now() : 0;
+      const diagSize = diagOn ? window.LifeDiag.sizeBucket(file.size) : '';
       if (AUDIO_EXTS.indexOf(ext) < 0) {
         failed.push({ name: label, error: '不支持的格式（可导入 MP3/M4A/AAC/FLAC/OGG/Opus/WAV/WebM）' });
+        if (diagOn) window.LifeDiag.mark('music.import', performance.now() - diagT0, { size: diagSize, err: 'format' });
         continue;
       }
       try {
@@ -522,11 +527,15 @@
         // 重复文件在读盘写盘之前就跳过；入库直接把 File 交给存储通道（FSA/OPFS/
         // serve 都原生收 Blob，不再复制整曲字节），只有桥通道才需要字节转 dataUrl。
         const hash = (await hashFile(file)).slice(0, 16);
-        if (knownHashes.has(hash)) { dup += 1; continue; }
+        if (knownHashes.has(hash)) {
+          dup += 1;
+          if (diagOn) window.LifeDiag.mark('music.import', performance.now() - diagT0, { size: diagSize, err: 'duplicate' });
+          continue;
+        }
         const tags = window.MusicTags ? await MusicTags.parse(file) : {};
         const fallback = window.MusicTags ? MusicTags.fromFileName(file.name) : { title: label, artist: '' };
         const mime = AUDIO_MIME[ext];
-        await saveFile(hash + '.' + ext, file, mime);
+        const channel = await saveFile(hash + '.' + ext, file, mime);
         let cover = '';
         if (tags.cover && tags.cover.size && tags.cover.size <= 4 * 1024 * 1024) {
           const coverExt = tags.cover.type === 'image/png' ? 'png' : 'jpg';
@@ -553,8 +562,15 @@
         // 导入即匹配 Apple 曲库：补封面 / 专辑 / 年份 / 流派，失败不拦入库。
         try { await matchItem(entry, false); } catch (err) { /* 离线照常入库 */ }
         added.push(entry);
+        if (diagOn) window.LifeDiag.mark('music.import', performance.now() - diagT0, { size: diagSize, channel: channel });
       } catch (err) {
         failed.push({ name: label, error: err && err.message ? err.message : '导入失败' });
+        if (diagOn) {
+          const msg = String((err && err.message) || '');
+          const code = msg.indexOf('不合法') >= 0 || msg.indexOf('格式') >= 0 ? 'format' :
+            msg.indexOf('空间') >= 0 || msg.indexOf('保存') >= 0 || msg.indexOf('通道') >= 0 ? 'storage' : 'unknown';
+          window.LifeDiag.mark('music.import', performance.now() - diagT0, { size: diagSize, err: code });
+        }
       }
     }
     if (onProgress) onProgress(list.length, list.length, '');
@@ -984,11 +1000,16 @@
     player.loading = true;
     player.error = '';
     emit();
+    // 诊断打点 #5：src 准备 → 元数据 → 起播三个既有 await 边界；关闭态零开销。
+    const diagOn = !!(window.LifeDiag && window.LifeDiag.enabled());
+    const diagT0 = diagOn ? performance.now() : 0;
+    let diagPull = 0;
     let src = await audioSrc(item);
     if (token !== playToken) return;
     if (!src) {
       // 已释放/缺失的歌：按方案「先拉后播」，向已配对设备自动拉取再播。
       // 排除与本机配对码相同的对端（那是本机自己的服务，同库没有意义）。
+      diagPull = 1;
       const info = await localInfo();
       const selfKey = info && info.key ? info.key : '';
       const list = peers();
@@ -1034,6 +1055,15 @@
       el.addEventListener('error', onErr);
     });
     if (token !== playToken) return;
+    if (diagOn) {
+      const hit = urlCache.get(item.hash + '.' + item.ext);
+      const diagExtra = { channel: hit && !hit.blob ? 'serve' : 'blob' };
+      if (diagPull) diagExtra.pull = 1;
+      if (meta !== 'ok' || el.error) {
+        diagExtra.err = meta === 'timeout' ? 'timeout' : 'read_error';
+      }
+      window.LifeDiag.mark('audio.load', performance.now() - diagT0, diagExtra);
+    }
     if (meta !== 'ok' || el.error) {
       // 失败/超时不进播放：el.play() 必 reject，会把真实错误覆盖成「浏览器拒绝了播放」。
       player.loading = false;

@@ -1798,6 +1798,20 @@
       sentStart = false;
       var encoding = false;
       var myGen = gen;
+      // 诊断打点 #7：编码耗时桶 + 10 秒窗口实际 fps（发送成功的帧计数）。
+      var diagWinStart = performance.now();
+      var diagWinFrames = 0;
+      function diagFrame(encMs, w, h) {
+        if (!window.LifeDiag || !window.LifeDiag.enabled()) return;
+        window.LifeDiag.mark('cast.frame', encMs, { dim: w + 'x' + h });
+        diagWinFrames += 1;
+        var nowMs = performance.now();
+        if (nowMs - diagWinStart >= 10000) {
+          window.LifeDiag.gauge('cast.fps', Math.round(diagWinFrames * 1000 / (nowMs - diagWinStart) * 10) / 10);
+          diagWinStart = nowMs;
+          diagWinFrames = 0;
+        }
+      }
       // 串行管线 + 丢帧背压：上一帧还没编码完、或发送缓冲积压超过 128KB 时跳过本拍。
       // 发出去的永远是最新画面——弱网/编码慢只降帧率，延迟不会越滚越大。
       timer = setInterval(function () {
@@ -1811,6 +1825,7 @@
         if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
         cctx.drawImage(video, 0, 0, w, h);
         encoding = true;
+        var encT0 = performance.now();
         canvas.toBlob(function (blob) {
           if (myGen !== gen) return;
           if (!blob || !stream) { encoding = false; return; }
@@ -1824,6 +1839,7 @@
               ctx.phoneSend({ t: 'cast-start', w: w, h: h, source: 'camera' });
             }
             phoneSendBin(lcf1Frame(w, h, new Uint8Array(buf)));
+            diagFrame(performance.now() - encT0, w, h);
           }, function () { encoding = false; });
         }, 'image/jpeg', 0.6);
       }, 83);

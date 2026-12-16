@@ -977,6 +977,9 @@
     function step(now) {
       rafPending = false;
       if (destroyed) return;
+      // 诊断打点 #8：力导向 rAF 回调首尾差值 = 单帧耗时（重渲染面之一）。
+      var diagOn = !!(window.LifeDiag && window.LifeDiag.enabled());
+      var diagT0 = diagOn ? performance.now() : 0;
       var dt = clamp(now - lastFrameAt, 0, 100);
       lastFrameAt = now;
       if (sim.active()) {
@@ -1037,6 +1040,7 @@
         if (nv <= 0) linkHoverProg.delete(key); else linkHoverProg.set(key, nv);
       });
       draw();
+      if (diagOn) window.LifeDiag.mark('graph.frame', performance.now() - diagT0);
       if (animationsPending()) requestFrame();
     }
 

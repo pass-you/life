@@ -152,8 +152,24 @@
 
   function call(method, args) {
     if (!info) return Promise.resolve({ ok: false, error: '桥不可用' });
-    if (info.platform === 'android') return requestAndroid(method, args);
-    return requestDesktop(method, args);
+    // 诊断打点 #9 统一入口：所有桥调用都经过这里（含音乐/书籍/更新模块），
+    // 方法名是固定枚举；关闭态 LifeDiag.mark 是一次布尔判断。
+    // diag_log / diag_set 自身不打点：慢日志行会再触发 diag_log，形成回环。
+    var diagOn = method !== 'diag_log' && method !== 'diag_set' &&
+      !!(window.LifeDiag && window.LifeDiag.enabled());
+    var t0 = diagOn ? performance.now() : 0;
+    var task = info.platform === 'android' ? requestAndroid(method, args) : requestDesktop(method, args);
+    if (!diagOn) return task;
+    return task.then(function (res) {
+      var extra = { method: method };
+      if (res && res.ok === false) {
+        extra.err = res.needTree ? 'need_tree' :
+          String(res.error || '').indexOf('超时') >= 0 ? 'timeout' : 'error';
+      }
+      if (res && res.needTree) extra.needTree = 1;
+      window.LifeDiag.mark('bridge', performance.now() - t0, extra);
+      return res;
+    });
   }
 
   window.LifeBridgeClient = {

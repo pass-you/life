@@ -446,6 +446,15 @@
     }
     return new Promise(function (resolve) { setTimeout(resolve, 0); });
   }
+  // 诊断打点 #2（同步模块同款让出）：让出前后差值 = 主线程排队延迟。
+  function yieldDiag() {
+    if (!window.LifeDiag || !window.LifeDiag.enabled()) return yieldToMain();
+    var t0 = performance.now();
+    return yieldToMain().then(function () {
+      window.LifeDiag.mark('yield.lag', performance.now() - t0);
+    });
+  }
+
 
   // 分块解码 + 块间让出：atob/TextDecoder 每块 ≤256KB，主线程单次占用毫秒级。
   async function decodeBase64Async(value) {
@@ -453,13 +462,18 @@
     var decoder = new TextDecoder('utf-8');
     var chunk = 0x40000 - (0x40000 % 4); // 4 的倍数：块边界不切断 base64 量子
     var parts = [];
+    // 诊断打点 #3：每块耗时入桶（MB 级 base64 是手机端掉帧主因之一），块间让出延迟同记。
+    var diagOn = !!(window.LifeDiag && window.LifeDiag.enabled());
+    var diagSize = diagOn ? window.LifeDiag.sizeBucket(clean.length * 0.75) : '';
     for (var i = 0; i < clean.length; i += chunk) {
+      var t0 = diagOn ? performance.now() : 0;
       var binary = atob(clean.slice(i, i + chunk));
       var bytes = new Uint8Array(binary.length);
       for (var j = 0; j < binary.length; j += 1) bytes[j] = binary.charCodeAt(j);
       // stream:true 保留跨块的多字节 UTF-8 序列（块按字节切，可能落在字符中间）。
       parts.push(decoder.decode(bytes, { stream: true }));
-      if (i + chunk < clean.length) await yieldToMain();
+      if (diagOn) window.LifeDiag.mark('sync.decode', performance.now() - t0, { size: diagSize });
+      if (i + chunk < clean.length) await yieldDiag();
     }
     parts.push(decoder.decode());
     return parts.join('');
@@ -470,14 +484,18 @@
     var bytes = new TextEncoder().encode(String(text));
     var chunk = 0x30000; // 196608 = 3 * 65536
     var parts = [];
+    var diagOn = !!(window.LifeDiag && window.LifeDiag.enabled());
+    var diagSize = diagOn ? window.LifeDiag.sizeBucket(bytes.length) : '';
     for (var i = 0; i < bytes.length; i += chunk) {
+      var t0 = diagOn ? performance.now() : 0;
       var slice = bytes.subarray(i, i + chunk);
       var binary = '';
       for (var j = 0; j < slice.length; j += 0x8000) {
         binary += String.fromCharCode.apply(null, slice.subarray(j, j + 0x8000));
       }
       parts.push(btoa(binary));
-      if (i + chunk < bytes.length) await yieldToMain();
+      if (diagOn) window.LifeDiag.mark('sync.encode', performance.now() - t0, { size: diagSize });
+      if (i + chunk < bytes.length) await yieldDiag();
     }
     return parts.join('');
   }

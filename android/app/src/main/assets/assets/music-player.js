@@ -35,7 +35,8 @@
     next: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.8 5H17v14h-2.2zM5 5v14l9.5-7z" fill="currentColor"/></svg>',
     shuffle: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h3.6c1.2 0 2.3.6 3 1.6l4.8 8.8c.7 1 1.8 1.6 3 1.6H21m0 0-2.6-2.6M21 18l-2.6 2.6M3 18h3.6c1.2 0 2.3-.6 3-1.6l.9-1.6M13.5 9.2l.9-1.6c.7-1 1.8-1.6 3-1.6H21m0 0-2.6-2.6M21 6l-2.6 2.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     repeat: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12V9a3 3 0 0 1 3-3h13m0 0-2.6-2.6M20 6l-2.6 2.6M20 12v3a3 3 0 0 1-3 3H4m0 0 2.6 2.6M4 18l2.6-2.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-    note: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18.4V6.4l10-2.2v12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.6" cy="18.4" r="2.4" fill="currentColor"/><circle cx="16.6" cy="16.2" r="2.4" fill="currentColor"/></svg>'
+    note: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18.4V6.4l10-2.2v12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.6" cy="18.4" r="2.4" fill="currentColor"/><circle cx="16.6" cy="16.2" r="2.4" fill="currentColor"/></svg>',
+    shrink: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>'
   };
 
   /* ---------------- 本地库视图（嵌在音乐页里） ---------------- */
@@ -619,10 +620,48 @@
   }
   ML.onChange(syncCardState);
 
-  /* ---------------- 迷你播放条（日历页底部，音乐页里用头部入口） ---------------- */
+  /* ---------------- 迷你播放条（可拖动 / 缩小成音符圆圈 / 关闭退出播放） ---------------- */
 
+  const MINI_KEY = 'life.music.minibar';
   let miniBar = null;
   let miniUnsub = null;
+  let miniDrag = null;
+  let miniSuppressClick = false;
+
+  function miniPrefs() {
+    try { return JSON.parse(localStorage.getItem(MINI_KEY) || '{}') || {}; }
+    catch (err) { return {}; }
+  }
+
+  function saveMiniPrefs(patch) {
+    try {
+      localStorage.setItem(MINI_KEY, JSON.stringify(Object.assign(miniPrefs(), patch)));
+    } catch (err) { /* 隐私模式 */ }
+  }
+
+  /* 只在用户拖过（is-placed）后生效：把条 clamp 回视口内。 */
+  function clampMini() {
+    if (!miniBar || miniBar.hidden || !miniBar.classList.contains('is-placed')) return;
+    const rect = miniBar.getBoundingClientRect();
+    const x = Math.min(Math.max(rect.left, 8), Math.max(8, window.innerWidth - rect.width - 8));
+    const y = Math.min(Math.max(rect.top, 8), Math.max(8, window.innerHeight - rect.height - 8));
+    if (x !== rect.left) miniBar.style.left = x + 'px';
+    if (y !== rect.top) miniBar.style.top = y + 'px';
+  }
+
+  function placeMini(x, y) {
+    miniBar.classList.add('is-placed');
+    miniBar.style.left = x + 'px';
+    miniBar.style.top = y + 'px';
+    clampMini();
+  }
+
+  function setMiniDot(dot) {
+    if (!miniBar) return;
+    miniBar.classList.toggle('is-dot', dot);
+    saveMiniPrefs({ dot: dot });
+    clampMini();
+  }
 
   function mountMiniBar() {
     if (miniBar) return;
@@ -630,13 +669,20 @@
     miniBar.className = 'player-mini';
     miniBar.hidden = true;
     miniBar.innerHTML =
+      '<div class="player-mini-body">' +
       '<button type="button" class="player-mini-main" data-mini-open aria-label="打开播放页">' +
       '<span class="player-mini-cover" data-mini-cover>' + ICONS.note + '</span>' +
       '<span class="player-mini-text"><b data-mini-title>—</b><small data-mini-artist></small></span>' +
       '</button>' +
       '<button type="button" class="player-mini-btn" data-mini-toggle aria-label="播放 / 暂停">' + ICONS.play + '</button>' +
       '<button type="button" class="player-mini-btn" data-mini-next aria-label="下一首">' + ICONS.next + '</button>' +
-      '<span class="player-mini-progress" data-mini-progress></span>';
+      '<span class="player-mini-actions">' +
+      '<button type="button" class="player-mini-tool" data-mini-shrink title="缩小为小圆圈" aria-label="缩小为小圆圈">' + ICONS.shrink + '</button>' +
+      '<button type="button" class="player-mini-tool" data-mini-close title="停止播放并关闭" aria-label="停止播放并关闭">×</button>' +
+      '</span>' +
+      '<span class="player-mini-progress" data-mini-progress></span>' +
+      '</div>' +
+      '<button type="button" class="player-mini-dot" data-mini-expand aria-label="展开播放条">' + ICONS.note + '</button>';
     document.body.appendChild(miniBar);
     miniBar.querySelector('[data-mini-open]').addEventListener('click', function () {
       const p = ML.player;
@@ -645,6 +691,64 @@
     });
     miniBar.querySelector('[data-mini-toggle]').addEventListener('click', function () { ML.toggle(); });
     miniBar.querySelector('[data-mini-next]').addEventListener('click', function () { ML.next(); });
+    miniBar.querySelector('[data-mini-shrink]').addEventListener('click', function () { setMiniDot(true); });
+    miniBar.querySelector('[data-mini-expand]').addEventListener('click', function () { setMiniDot(false); });
+    miniBar.querySelector('[data-mini-close]').addEventListener('click', function () {
+      setMiniDot(false); // 下次播放从完整条开始
+      ML.stop();         // 清队列并停播：退出播放状态，条随 currentItem 清空自动隐藏
+    });
+
+    // 拖动：主区 / 圆点按下后位移超过阈值才算拖动，控制键不受影响。
+    miniBar.addEventListener('pointerdown', function (event) {
+      miniSuppressClick = false;
+      if (event.button) return;
+      const btn = event.target.closest('button');
+      if (btn && !btn.hasAttribute('data-mini-open') && !btn.hasAttribute('data-mini-expand')) return;
+      const rect = miniBar.getBoundingClientRect();
+      miniDrag = { id: event.pointerId, sx: event.clientX, sy: event.clientY, ox: rect.left, oy: rect.top, moved: false };
+    });
+    miniBar.addEventListener('pointermove', function (event) {
+      if (!miniDrag || event.pointerId !== miniDrag.id) return;
+      const dx = event.clientX - miniDrag.sx;
+      const dy = event.clientY - miniDrag.sy;
+      if (!miniDrag.moved && Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+      if (!miniDrag.moved) {
+        // 确定是拖动才捕获指针：过早 capture 会把 click 目标改写成容器，
+        // 普通点击（打开播放页 / 展开圆圈）就再也到不了按钮。
+        try { miniBar.setPointerCapture(event.pointerId); } catch (err) { /* 旧 WebView */ }
+      }
+      miniDrag.moved = true;
+      miniBar.classList.add('is-dragging');
+      placeMini(miniDrag.ox + dx, miniDrag.oy + dy);
+    });
+    function endMiniDrag(event) {
+      if (!miniDrag || event.pointerId !== miniDrag.id) return;
+      if (miniDrag.moved) {
+        miniSuppressClick = true;
+        const rect = miniBar.getBoundingClientRect();
+        saveMiniPrefs({ x: Math.round(rect.left), y: Math.round(rect.top) });
+      }
+      miniDrag = null;
+      miniBar.classList.remove('is-dragging');
+    }
+    miniBar.addEventListener('pointerup', endMiniDrag);
+    miniBar.addEventListener('pointercancel', endMiniDrag);
+    // 拖动结束吞掉随之而来的合成 click，避免误开播放页 / 误展开圆点。
+    miniBar.addEventListener('click', function (event) {
+      if (!miniSuppressClick) return;
+      miniSuppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+    }, true);
+    window.addEventListener('resize', clampMini);
+
+    const saved = miniPrefs();
+    if (saved.dot) miniBar.classList.add('is-dot');
+    if (typeof saved.x === 'number' && typeof saved.y === 'number') {
+      miniBar.classList.add('is-placed');
+      miniBar.style.left = saved.x + 'px';
+      miniBar.style.top = saved.y + 'px';
+    }
     miniUnsub = ML.onChange(renderMiniBar);
     renderMiniBar();
   }
@@ -653,7 +757,7 @@
     if (!miniBar) return;
     const p = ML.player;
     const item = ML.currentItem();
-    // Spotify：迷你条常驻——音乐页里也保留底部播放条，控制随手可及。
+    // Spotify：迷你条常驻——音乐页里也保留播放条，控制随手可及。
     const show = !!item && !playerOverlay;
     miniBar.hidden = !show;
     if (!show) return;
@@ -662,6 +766,7 @@
     miniBar.querySelector('[data-mini-toggle]').innerHTML = p.playing ? ICONS.pause : ICONS.play;
     miniBar.querySelector('[data-mini-progress]').style.width =
       (p.duration ? (p.position / p.duration) * 100 : 0) + '%';
+    miniBar.querySelector('[data-mini-expand]').setAttribute('aria-label', '展开播放条 · ' + item.title);
     const cover = miniBar.querySelector('[data-mini-cover]');
     if (cover.dataset.hash !== item.hash) {
       cover.dataset.hash = item.hash;
@@ -677,6 +782,7 @@
         });
       }
     }
+    clampMini();
   }
 
   root.MusicPlayerUI = {

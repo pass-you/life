@@ -97,6 +97,47 @@ def save_config(cfg: dict) -> None:
         pass
 
 
+# ---------------- 脱敏诊断（默认关闭，只存本机，绝不上传） ----------------
+
+_DIAG_ON = None  # 惰性读 config；op_diag_set 更新缓存并落盘
+
+
+def diag_enabled() -> bool:
+    global _DIAG_ON
+    if _DIAG_ON is None:
+        _DIAG_ON = bool(load_config().get("diagOn"))
+    return _DIAG_ON
+
+
+def set_diag_enabled(on: bool) -> None:
+    global _DIAG_ON
+    _DIAG_ON = bool(on)
+    cfg = load_config()
+    cfg["diagOn"] = _DIAG_ON
+    save_config(cfg)
+
+
+def diag_log_line(line: str) -> None:
+    """行式诊断日志（仿 Velopack 共享日志）：1MB 轮转，只存本机。
+
+    行内容来自网页侧白名单打点（枚举名 + 数值），这里再剥控制字符并截长，
+    双保险防异常原文 / 路径混入。
+    """
+    if not diag_enabled():
+        return
+    clean = "".join(ch for ch in str(line) if ch.isprintable())[:500]
+    if not clean:
+        return
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        path = CONFIG_DIR / "diag.log"
+        mode = "w" if path.is_file() and path.stat().st_size > 1048576 else "a"
+        with open(path, mode, encoding="utf-8") as fh:
+            fh.write(clean + "\n")
+    except OSError:
+        pass
+
+
 # ---------------- 本机页面源校验（对齐 serve.py 的 LOCAL_ORIGIN） ----------------
 
 LOCAL_ORIGIN = None  # 惰性编译，见 _local_origin_re()
@@ -540,7 +581,34 @@ class Bridge:
     # ---- 基础信息 ----
 
     def op_info(self, args) -> str:
-        return result(platform="desktop", version=VERSION, app=APP_NAME)
+        # 更新镜像发生在上次进程退出后：更新脚本把耗时写在 update-diag.json，
+        # 启动 info 时带回网页（补记进 update.apply）并删除，只消费一次。
+        extra = {}
+        pending = CONFIG_DIR / "update-diag.json"
+        if pending.is_file():
+            try:
+                data = json.loads(pending.read_text(encoding="utf-8-sig"))
+                if isinstance(data, list):
+                    extra["diagUpdate"] = [
+                        d for d in data
+                        if isinstance(d, dict) and d.get("stage") == "mirror"
+                        and isinstance(d.get("ms"), (int, float))
+                    ]
+            except Exception:  # noqa: BLE001 损坏的耗时文件直接丢弃
+                pass
+            try:
+                pending.unlink()
+            except OSError:
+                pass
+        return result(platform="desktop", version=VERSION, app=APP_NAME, **extra)
+
+    def op_diag_set(self, args) -> str:
+        set_diag_enabled(bool(args.get("on")))
+        return result()
+
+    def op_diag_log(self, args) -> str:
+        diag_log_line(args.get("line", ""))
+        return result()
 
     # ---- 文件 ----
 
@@ -945,7 +1013,17 @@ class Bridge:
             return result(False, error="更新失败：" + str(exc))
 
     def _apply_update(self) -> str:
+        # 诊断打点 #10：下载 / 校验 / 交接各阶段耗时（脱敏枚举，随结果带回网页）。
+        diag_on = diag_enabled()
+        diag = []
+
+        def stage_ms(t0: float) -> int:
+            return int((time.perf_counter() - t0) * 1000)
+
+        t0 = time.perf_counter()
         manifest = self._fetch_version_manifest()
+        if diag_on:
+            diag.append({"stage": "manifest", "ms": stage_ms(t0)})
         win = manifest.get("windows") or {}
         url = win.get("url")
         if not url:
@@ -969,21 +1047,26 @@ class Bridge:
         via_delta = False
         if delta.get("url") and str(delta.get("base")) == VERSION:
             try:
-                new_app = self._stage_delta(delta, install_dir, current_exe.name, work_root, cache_dir)
+                new_app = self._stage_delta(delta, install_dir, current_exe.name, work_root, cache_dir,
+                                            diag=diag if diag_on else None)
                 via_delta = True
             except Exception as exc:  # noqa: BLE001 增量不可用不算错误，回退全量
                 log_line("增量更新回退全量：%s" % exc)
                 shutil.rmtree(work_root / "new", ignore_errors=True)
         if new_app is None:
             zip_path = cache_dir / "update.zip"
+            t0 = time.perf_counter()
             try:
                 download(self._release_url(url), zip_path, win.get("sha256", ""),
                          expected_size=int(win.get("size") or 0))
             except Exception:
                 shutil.rmtree(work_root, ignore_errors=True)
                 raise
+            if diag_on:
+                diag.append({"stage": "download", "ms": stage_ms(t0), "channel": "full"})
             # 解压到系统临时目录：安装目录旁永远不产生暂存 / 备份 / 嵌套文件夹。
             new_root = work_root / "new"
+            t0 = time.perf_counter()
             try:
                 with zipfile.ZipFile(zip_path, "r") as zf:
                     zf.extractall(new_root)
@@ -992,6 +1075,8 @@ class Bridge:
             except Exception:
                 shutil.rmtree(work_root, ignore_errors=True)
                 raise
+            if diag_on:
+                diag.append({"stage": "verify", "ms": stage_ms(t0), "channel": "full"})
 
         # 下载缓存只留本次要用的包；旧版本包与中断的 .partial 一并清掉。
         keep_name = "delta.zip" if via_delta else "update.zip"
@@ -1002,20 +1087,23 @@ class Bridge:
                 except OSError:
                     pass
 
+        t0 = time.perf_counter()
         script = _updater_script(
             os.getpid(), install_dir, hoist_target(install_dir), new_app,
             current_exe.name, work_root, CONFIG_DIR / "desktop.log")
         run_updater_script(script, work_root)
+        if diag_on:
+            diag.append({"stage": "handoff", "ms": stage_ms(t0)})
 
         # 给前端留出显示「正在更新」的时间，随后退出，由更新脚本等待本进程结束后替换文件。
         threading.Timer(1.2, quit_app, args=(self.window_holder,)).start()
         return result(message="正在更新到 " + latest +
                       ("（增量包校验通过）" if via_delta else "（安装包校验通过）") +
                       "，即将自动重启",
-                      version=latest)
+                      version=latest, diag=diag)
 
     def _stage_delta(self, delta: dict, install_dir: Path, exe_name: str,
-                     work_root: Path, cache_dir: Path) -> Path:
+                     work_root: Path, cache_dir: Path, diag: list | None = None) -> Path:
         """下载增量包并在临时目录拼出完整新版本；任何不符抛异常，由调用方回退全量。
 
         本地基底逐文件核对 sha256：缺失或被改动的文件（含用户误删）都回退全量。
@@ -1023,8 +1111,12 @@ class Bridge:
         由镜像脚本的 /MIR 清掉。用户笔记与媒体库不参与拼装（镜像脚本 /XF /XD 保护）。
         """
         zip_path = cache_dir / "delta.zip"
+        t0 = time.perf_counter()
         download(self._release_url(delta["url"]), zip_path, delta.get("sha256", ""),
                  expected_size=int(delta.get("size") or 0))
+        if diag is not None:
+            diag.append({"stage": "download", "ms": int((time.perf_counter() - t0) * 1000), "channel": "delta"})
+            t0 = time.perf_counter()
         with zipfile.ZipFile(zip_path) as zf:
             meta = json.loads(zf.read("delta.json").decode("utf-8"))
             if str(meta.get("base")) != VERSION:
@@ -1061,6 +1153,8 @@ class Bridge:
                 dst.write_bytes(data)
         if not (staging / exe_name).is_file():
             raise RuntimeError("增量拼装结果缺少 " + exe_name)
+        if diag is not None:
+            diag.append({"stage": "verify", "ms": int((time.perf_counter() - t0) * 1000), "channel": "delta"})
         return staging
 
 
@@ -1418,6 +1512,8 @@ $NewDir = @NEW@
 $ExeName = @EXE@
 $Work = @WORK@
 $Log = @LOG@
+$DiagOn = @DIAGON@
+$DiagFile = @DIAGFILE@
 
 function Log([string]$Message) {
     try { Add-Content -LiteralPath $Log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' [update] ' + $Message) -Encoding UTF8 } catch {}
@@ -1459,6 +1555,7 @@ New-Item -ItemType Directory -Force -Path $Target | Out-Null
 # 旧运行目录里的用户笔记先并入主文件夹，镜像 / 清理都不会丢。
 if ($Install -ne $Target) { Protect-UserFiles $Install $Target }
 
+$MirrorWatch = [System.Diagnostics.Stopwatch]::StartNew()
 # 替换前备份：将被覆盖 / 删除的旧文件先移入临时备份（用户笔记与媒体库除外），
 # 镜像失败时原样移回，绝不留下半新半旧的混合目录。
 $Backup = Join-Path $Work 'backup'
@@ -1477,6 +1574,12 @@ for ($i = 0; $i -lt 4; $i++) {
 
 $ok = $false
 if ($mirrorOk -and (Test-Path -LiteralPath (Join-Path $Target $ExeName))) { $ok = $true }
+# 诊断打点 #10（镜像阶段）：本进程退出后才执行，耗时写 update-diag.json，
+# 新版启动 info 时带回网页补记进 update.apply。
+$MirrorWatch.Stop()
+if ($DiagOn) {
+    try { Set-Content -LiteralPath $DiagFile -Value ('[{"stage":"mirror","ms":' + [int]$MirrorWatch.ElapsedMilliseconds + '}]') -Encoding UTF8 } catch {}
+}
 
 if ($ok) {
     # 清理旧版残留：旧运行目录（嵌套 / 暂存目录）及其外层残留文件夹。
@@ -1563,6 +1666,8 @@ Log ('updater done, ok=' + $ok)
         ("@NEEDRENAME@", "$true" if need_rename else "$false"),
         ("@WORK@", q(work_root)),
         ("@LOG@", q(log_path)),
+        ("@DIAGON@", "$true" if diag_enabled() else "$false"),
+        ("@DIAGFILE@", q(log_path.parent / "update-diag.json")),
     ):
         template = template.replace(token, str(value))
     return template

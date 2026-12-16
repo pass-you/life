@@ -1357,6 +1357,9 @@
     function render() {
       renderQueued = false;
       if (closed) return;
+      // 诊断打点 #8：既有 rAF 回调首尾差值 = 单帧渲染耗时（重渲染面之一）。
+      var diagOn = !!(window.LifeDiag && window.LifeDiag.enabled());
+      var diagT0 = diagOn ? performance.now() : 0;
       var now = performance.now();
       if (flyAnim) {
         var t = clamp((now - flyAnim.start) / flyAnim.dur, 0, 1);
@@ -1391,6 +1394,7 @@
       renderLabels();
       renderHud();
       scheduleIdentify();
+      if (diagOn) window.LifeDiag.mark('map.frame', performance.now() - diagT0);
     }
 
     function requestRender() {
