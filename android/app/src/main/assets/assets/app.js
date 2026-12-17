@@ -1612,6 +1612,73 @@
     return isExpenseCat(name) ? name : '';
   }
 
+  // 实时类别识别（记账弹窗输入物品名即自动填分类，✦ 标记，点分类可手动改）：
+  // 优先级 = 历史同名（用户教过）> 内置关键词 > 历史包含匹配（投票）。
+  // 只推断不改写存量数据；手动选择（catAuto===false）永不被自动覆盖。
+  const EXPENSE_CAT_KEYWORDS = [
+    ['早饭', ['早餐', '早饭', '早点', '包子', '豆浆', '油条', '煎饼', '灌饼', '手抓饼', '茶叶蛋', '粥', '馄饨', '烧麦', '肠粉']],
+    ['午饭', ['午饭', '午餐', '中饭', '外卖', '便当', '盖饭', '盖浇饭', '快餐', '食堂', '工作餐', '盒饭']],
+    ['晚饭', ['晚饭', '晚餐', '夜宵', '烧烤', '火锅', '聚餐', '下馆子', '大排档', '撸串']],
+    ['零食', ['零食', '薯片', '饼干', '巧克力', '糖果', '奶茶', '咖啡', '可乐', '饮料', '冰淇淋', '雪糕', '蛋糕', '甜点', '甜品', '面包', '瓜子', '坚果', '辣条', '酸奶']],
+    ['牛奶', ['牛奶', '纯牛奶']],
+    ['水果', ['水果', '苹果', '香蕉', '橙子', '橘子', '桔子', '西瓜', '葡萄', '草莓', '蓝莓', '芒果', '榴莲', '车厘子', '樱桃', '桃子', '油桃', '水蜜桃', '梨', '柚子', '哈密瓜', '菠萝', '凤梨', '猕猴桃', '火龙果', '荔枝', '龙眼', '山竹', '石榴', '椰子', '柠檬', '果切']],
+    ['买菜', ['买菜', '蔬菜', '青菜', '白菜', '菠菜', '生菜', '土豆', '番茄', '西红柿', '黄瓜', '鸡蛋', '猪肉', '牛肉', '羊肉', '鸡肉', '排骨', '五花', '里脊', '鱼', '虾', '蟹', '豆腐', '菜场', '菜市场', '生鲜', '大米', '粮油', '食用油']],
+    ['话费', ['话费', '电话费', '流量包', '宽带费']],
+    ['衣服', ['衣服', '裤子', '鞋子', '袜子', '外套', 't恤', '毛衣', '羽绒服', '裙子', '内衣']],
+    ['生活用品', ['纸巾', '卷纸', '抽纸', '卫生纸', '洗衣液', '洗衣粉', '洗发水', '沐浴露', '牙膏', '牙刷', '香皂', '肥皂', '毛巾', '拖鞋', '垃圾袋', '电池', '灯泡', '洗洁精', '洗手液', '消毒液', '拖把', '扫把', '衣架', '保鲜膜', '卫生巾', '剃须刀', '梳子', '指甲刀', '雨伞', '插座', '数据线', '充电器']]
+  ];
+
+  // 历史学习：扫全部显式分类的支出行（排除正在编辑的本行与进账行）。
+  // 同名精确直接采纳；双向包含（双方 ≥2 字）按分类投票取最多。
+  function learnExpenseCat(item, key) {
+    let exact = '';
+    const votes = {};
+    Object.keys(state.years).forEach(function (y) {
+      const yNode = state.years[y];
+      if (!yNode || !yNode.months) return;
+      Object.keys(yNode.months).forEach(function (m) {
+        const mNode = yNode.months[m];
+        if (!mNode || !mNode.days) return;
+        Object.keys(mNode.days).forEach(function (d) {
+          const dNode = mNode.days[d];
+          (dNode && Array.isArray(dNode.expenses) ? dNode.expenses : []).forEach(function (it) {
+            if (!it || it === item || it.type === 'in' || !isExpenseCat(it.cat)) return;
+            const n = String(it.name || '').trim().toLowerCase();
+            if (n.length < 2) return;
+            if (n === key) exact = it.cat;
+            else if (n.indexOf(key) >= 0 || key.indexOf(n) >= 0) {
+              votes[it.cat] = (votes[it.cat] || 0) + 1;
+            }
+          });
+        });
+      });
+    });
+    if (exact) return { exact: exact, fuzzy: '' };
+    let fuzzy = '', bestN = 0;
+    Object.keys(votes).forEach(function (cat) {
+      if (votes[cat] > bestN) { fuzzy = cat; bestN = votes[cat]; }
+    });
+    return { exact: '', fuzzy: fuzzy };
+  }
+
+  function autoExpenseCat(item) {
+    const raw = String(item && item.name || '').trim();
+    if (raw.length < 2) return '';
+    const key = raw.toLowerCase();
+    const learned = learnExpenseCat(item, key);
+    // 历史同名优先：用户教过「苹果手机→数码」就不被关键词「苹果→水果」盖掉。
+    if (learned.exact) return learned.exact;
+    for (let i = 0; i < EXPENSE_CAT_KEYWORDS.length; i++) {
+      const cat = EXPENSE_CAT_KEYWORDS[i][0];
+      if (!isExpenseCat(cat)) continue; // 已删除 / 未注册（旧版）分类不参与
+      const words = EXPENSE_CAT_KEYWORDS[i][1];
+      for (let j = 0; j < words.length; j++) {
+        if (key.indexOf(words[j]) >= 0) return cat;
+      }
+    }
+    return learned.fuzzy;
+  }
+
   // 统计口径：未分类归「其他」。
   function expenseCatOf(item) {
     return inferExpenseCat(item) || '其他';
@@ -8638,7 +8705,7 @@
       '<div class="expense-list" id="expense-list"></div>' +
       '<div class="expense-undo" id="expense-undo" hidden></div>' +
       '<button type="button" class="expense-add">＋ 添加一笔</button>' +
-      '<p class="expense-hint">点分类可切换 / 新增 / 删除（日/月/年同步）；点 −¥ 可切换成 +¥ 记进账（退款、报销等）；误删一笔可点「撤销」（或 Ctrl+Z）恢复；月收入在月页面填写，记账内容会随日历一起同步。</p>' +
+      '<p class="expense-hint">输入物品名自动识别分类（✦ 标记），点分类可手动更改 / 新增 / 删除（日/月/年同步）；点 −¥ 可切换成 +¥ 记进账（退款、报销等）；误删一笔可点「撤销」（或 Ctrl+Z）恢复；月收入在月页面填写，记账内容会随日历一起同步。</p>'
       '</div>';
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
@@ -8755,9 +8822,31 @@
       panel.style.top = top + 'px';
     }
 
+    // 实时识别的显示口径：显式分类（含名称恰为分类名）优先，否则关键词/历史自动推断；
+    // catAuto===false 是用户手动选择（含手动「未分类」），不再自动覆盖。
+    function catView(item) {
+      const explicit = inferExpenseCat(item);
+      const auto = explicit || item.catAuto === false ? '' : autoExpenseCat(item);
+      const shown = explicit || auto;
+      return { shown: shown, isAuto: !!shown && (item.catAuto === true || !!auto) };
+    }
+
+    // 名称输入时就地更新分类按钮：不重建行 DOM，保住输入焦点与输入法组合态。
+    function updateCatButton(row, item) {
+      const btn = row.querySelector('[data-cat-trigger]');
+      if (!btn) return;
+      const view = catView(item);
+      const label = view.shown || '未分类';
+      const index = Number(row.dataset.index) + 1;
+      btn.classList.toggle('is-auto', view.isAuto);
+      btn.querySelector('.expense-cat-text').textContent = (view.isAuto ? '✦ ' : '') + label;
+      btn.setAttribute('aria-label', '第 ' + index + ' 笔分类，当前 ' + label + (view.isAuto ? '（自动识别）' : ''));
+      btn.title = view.isAuto ? '自动识别：' + label + '，点击可手动更改' : label;
+    }
+
     function renderPickerList() {
       if (!catPicker) return;
-      const current = inferExpenseCat(catPicker.item);
+      const current = catView(catPicker.item).shown;
       catPicker.panel.innerHTML =
         '<div class="cat-picker-item' + (current ? '' : ' is-active') +
         '" role="option" aria-selected="' + (current ? 'false' : 'true') + '">' +
@@ -8869,6 +8958,7 @@
       if (pick) {
         const cat = pick.dataset.pick;
         catPicker.item.cat = isExpenseCat(cat) ? cat : '';
+        catPicker.item.catAuto = false; // 手动选择（含「未分类」）锁定，不再被自动覆盖
         markDirty();
         closeCatPicker();
         renderRows();
@@ -8912,14 +9002,14 @@
       } else {
         list.innerHTML = node.expenses.map(function (item, index) {
           const isIn = item.type === 'in';
-          const shown = inferExpenseCat(item);
+          const view = catView(item);
           return '<div class="expense-row' + (isIn ? ' is-in' : '') + '" data-index="' + index + '">' +
             '<input class="expense-name" type="text" value="' + esc(item.name) +
             '" placeholder="物品名称" aria-label="第 ' + (index + 1) + ' 笔物品名称">' +
-            '<button type="button" class="expense-cat" data-cat-trigger aria-haspopup="listbox" ' +
-            'aria-expanded="false" aria-label="第 ' + (index + 1) + ' 笔分类，当前 ' + esc(shown || '未分类') +
-            '" title="' + esc(shown || '未分类') + '">' +
-            '<span class="expense-cat-text">' + esc(shown || '未分类') + '</span>' +
+            '<button type="button" class="expense-cat' + (view.isAuto ? ' is-auto' : '') + '" data-cat-trigger aria-haspopup="listbox" ' +
+            'aria-expanded="false" aria-label="第 ' + (index + 1) + ' 笔分类，当前 ' + esc(view.shown || '未分类') +
+            (view.isAuto ? '（自动识别）' : '') + '" title="' + esc(view.isAuto ? '自动识别：' + view.shown + '，点击可手动更改' : (view.shown || '未分类')) + '">' +
+            '<span class="expense-cat-text">' + (view.isAuto ? '✦ ' : '') + esc(view.shown || '未分类') + '</span>' +
             '<span class="expense-cat-caret" aria-hidden="true">▾</span></button>' +
             '<div class="expense-price">' +
             '<button type="button" class="expense-sign" data-sign-toggle ' +
@@ -8971,12 +9061,22 @@
       if (!overlay.isConnected) return;
       closeCatPicker();
       node.expenses = node.expenses.map(function (item) {
-        return {
+        let cat = item.cat !== '其他' && validExpenseCatName(item.cat) ? item.cat : '';
+        let catAuto = item.catAuto;
+        // 自动识别落盘：无有效分类且非手动锁定的行，关闭时兜底推断一次，
+        // 旧数据/未输入行也带上分类；落盘后 cat 显式，下次纯浏览不再改写。
+        if (catAuto !== false && !isExpenseCat(cat)) {
+          const guess = autoExpenseCat(item);
+          if (guess) { cat = guess; catAuto = true; }
+        }
+        const kept = {
           name: String(item.name || '').trim(),
           price: Math.max(0, Math.round(item.price || 0)),
           type: item.type === 'in' ? 'in' : 'out',
-          cat: item.cat !== '其他' && validExpenseCatName(item.cat) ? item.cat : ''
+          cat: cat
         };
+        if (catAuto === true || catAuto === false) kept.catAuto = catAuto;
+        return kept;
       }).filter(function (item) {
         return item.name || item.price;
       });
@@ -9025,6 +9125,14 @@
       if (!item) return;
       if (event.target.classList.contains('expense-name')) {
         item.name = event.target.value;
+        // 实时识别：输入即自动填分类（✦ 标记）；手动行不覆盖；识别不出保留原分类，
+        // 交给用户自己填。只更新分类按钮，不重建行，避免丢焦点/输入法状态。
+        if (item.catAuto !== false) {
+          const guess = autoExpenseCat(item);
+          if (guess) { item.cat = guess; item.catAuto = true; }
+          else if (item.catAuto === true) { item.cat = ''; item.catAuto = undefined; }
+          updateCatButton(row, item);
+        }
       } else if (event.target.classList.contains('expense-price-input')) {
         item.price = Math.max(0, amountToCents(event.target.value));
       }

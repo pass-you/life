@@ -3228,6 +3228,16 @@ body.modal-open {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
+/* 自动识别的分类：✦ 前缀（JS 写入）+ 主题色淡底虚线框，与手动选择的实底区分。 */
+.expense-cat.is-auto {
+  border-style: dashed;
+  background: var(--accent-ghost);
+}
+
+.expense-cat.is-auto .expense-cat-text::first-letter {
+  color: var(--accent);
+}
+
 .expense-price {
   display: flex;
   align-items: center;
