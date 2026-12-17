@@ -8651,6 +8651,45 @@
     const closeButton = overlay.querySelector('.expense-close');
     const undoBar = overlay.querySelector('#expense-undo');
 
+    // 软键盘适配：记账面板是 fixed 全屏（height:100%），弹键盘不一定缩小布局视口
+    // （安卓 WebView 的 adjustResize 收缩不反映到 vh/innerHeight，iOS 键盘完全不改
+    // 布局视口）。用 visualViewport 的可见高度以 --kb-inset 压缩面板，并把聚焦行
+    // 滚进可见区，长列表不再被键盘挡住。
+    const sheet = overlay.querySelector('.expense-sheet');
+    const vv = window.visualViewport || null;
+
+    function visibleViewportBottom() {
+      return vv ? vv.offsetTop + vv.height : window.innerHeight;
+    }
+
+    function syncKeyboardInset() {
+      if (!overlay.isConnected) return;
+      const inset = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
+      sheet.style.setProperty('--kb-inset', Math.round(inset) + 'px');
+      overlay.classList.toggle('kb-open', inset > 0);
+    }
+
+    function revealActiveField() {
+      const el = document.activeElement;
+      if (!el || !overlay.contains(el) || !el.matches('input')) return;
+      const rect = el.getBoundingClientRect();
+      const bottom = visibleViewportBottom() - 12;
+      if (rect.bottom > bottom) sheet.scrollTop += rect.bottom - bottom;
+      else if (rect.top < 12) sheet.scrollTop += rect.top - 12;
+    }
+
+    function onViewportChange() {
+      // 键盘弹出动画约 200–300ms，visualViewport 分多帧上报：动画期间持续校正，
+      // 避免只在第一帧算一次导致「滚了但还被挡」。
+      const until = performance.now() + 500;
+      (function follow() {
+        if (!overlay.isConnected) return;
+        syncKeyboardInset();
+        revealActiveField();
+        if (performance.now() < until) requestAnimationFrame(follow);
+      })();
+    }
+
     // 分类选择器：点每行的分类按钮弹出主题色列表，列表内直接选中 / × 删除 / ＋ 新增，
     // 不再有独立「分类管理」区；增删即全局生效并随 MD 同步（日/月/年共用一份列表）。
     let catPicker = null;
@@ -8685,7 +8724,7 @@
       const trigger = catPicker.trigger;
       if (!trigger || !trigger.isConnected) { closeCatPicker(); return; }
       const rect = trigger.getBoundingClientRect();
-      if (rect.bottom < 0 || rect.top > window.innerHeight) closeCatPicker();
+      if (rect.bottom < 0 || rect.top > visibleViewportBottom()) closeCatPicker();
       else positionPicker();
     }
 
@@ -8711,7 +8750,7 @@
       const height = panel.offsetHeight;
       let left = Math.min(Math.max(8, rect.left), window.innerWidth - 8 - width);
       let top = rect.bottom + 6;
-      if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - 6 - height);
+      if (top + height > visibleViewportBottom() - 8) top = Math.max(8, rect.top - 6 - height);
       panel.style.left = Math.max(8, left) + 'px';
       panel.style.top = top + 'px';
     }
@@ -8946,6 +8985,11 @@
       document.body.classList.remove('modal-open');
       document.removeEventListener('keydown', onKey);
       window.removeEventListener('hashchange', close);
+      if (vv) {
+        vv.removeEventListener('resize', onViewportChange);
+        vv.removeEventListener('scroll', onViewportChange);
+      }
+      window.removeEventListener('resize', onViewportChange);
       const entry = app.querySelector('[data-expense-open]');
       if (entry) {
         const total = dayExpenseCents(node);
@@ -9044,6 +9088,13 @@
     });
     document.addEventListener('keydown', onKey);
     window.addEventListener('hashchange', close);
+    overlay.addEventListener('focusin', onViewportChange);
+    if (vv) {
+      vv.addEventListener('resize', onViewportChange);
+      vv.addEventListener('scroll', onViewportChange);
+    }
+    window.addEventListener('resize', onViewportChange);
+    syncKeyboardInset();
     renderRows(0);
   }
 

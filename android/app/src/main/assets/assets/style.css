@@ -3064,7 +3064,8 @@ body.modal-open {
 
 .expense-sheet {
   width: min(560px, 100%);
-  max-height: min(86vh, 760px);
+  /* --kb-inset：软键盘遮挡高度（app.js 记账面板经 visualViewport 写入），无键盘时为 0 */
+  max-height: calc(min(86vh, 760px) - var(--kb-inset, 0px));
   overflow: auto;
   padding: 22px;
   border: 1px solid var(--line);
@@ -3072,6 +3073,11 @@ body.modal-open {
   background: var(--surface);
   box-shadow: 0 24px 70px rgba(50, 35, 40, 0.25);
   animation: panelIn 0.24s ease both;
+}
+
+/* 键盘弹出时面板改为顶对齐：居中会把一半键盘高度留在面板下方，底行仍被挡 */
+.expense-modal.kb-open {
+  align-items: flex-start;
 }
 
 .expense-head {
@@ -3764,7 +3770,7 @@ input.cat-picker-input {
 
   .expense-sheet {
     width: 100%;
-    height: 100%;
+    height: calc(100% - var(--kb-inset, 0px));
     max-height: none;
     border-radius: 0;
     padding: 18px 18px calc(18px + env(safe-area-inset-bottom, 0px));
