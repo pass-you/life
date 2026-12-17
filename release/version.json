@@ -1,23 +1,23 @@
 {
-  "version": "1.2.55",
-  "notes": "修复记账软键盘遮挡：键盘弹出时按 visualViewport 计算遮挡高度压缩记账面板，聚焦行自动滚到键盘上方，分类选择器避让可见视口，收起键盘恢复全屏（网页/电脑/安卓同步）",
+  "version": "1.2.56",
+  "notes": "记账实时类别识别：物品名边输入边自动选好分类（✦标记+虚线边框，历史同名学习>内置关键词>历史包含匹配，自定义分类也学），手动选择永不被自动覆盖，识别不出保持未分类；关闭记账页识别结果落盘，旧数据可识别的未分类行自动归类，月/年统计即时受益（网页/电脑/安卓同步）",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 25994925,
-    "sha256": "0b6f0a91ccb49e356dc4c8e02321d8cf4b9c68f64866600212383fa765d67fd5",
+    "size": 25997781,
+    "sha256": "c2fa40055d01ec18d7f1e778b7c001b206a93242b20ad4ee6475055360ab70bd",
     "delta": {
-      "base": "1.2.54",
+      "base": "1.2.55",
       "file": "人生日历-delta.zip",
       "url": "release/人生日历-delta.zip",
-      "size": 320979,
-      "sha256": "9dd64ebc173b91c70c49df513314486d46a266188d336a0945b1c05fc26de3d9"
+      "size": 323833,
+      "sha256": "7afbeb5050a3202ed0585efb20b5a71df4456d3cd12b0e9e23c72f7d9ae67be3"
     }
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 11143423,
-    "sha256": "a27526feea31584c4f4ed3207f0a0074005cf164dc170f5a2f4bf45e0401a21b"
+    "size": 11146215,
+    "sha256": "dcd343fc434729d3535367a192a15c9a72dc61453f6fbc11d7b215feee65fde5"
   }
 }
