@@ -2080,6 +2080,7 @@
     fileStatus.hidden = !fileAlert;
     cloudStatus.hidden = !cloudAlert;
     statusToast.hidden = !(fileAlert || cloudAlert);
+    syncToastClear();
     clearTimeout(noticeTimer);
     if (noticeText && !noticeIsError && syncState !== 'error' && !cloudAlert) {
       noticeTimer = setTimeout(function () {
@@ -2088,6 +2089,19 @@
       }, 4000);
     }
   }
+
+  // 提示条可见时量取其实际底边（rect 已含 safe-area 与折行高度）供花笺顶部让位；
+  // 隐藏时置 0。ResizeObserver 跟随折行/高度变化，animationend 校正入场位移。
+  function syncToastClear() {
+    const clear = statusToast.hidden ? 0
+      : Math.ceil(statusToast.getBoundingClientRect().bottom) + 8;
+    document.documentElement.style.setProperty('--toast-clear', clear + 'px');
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(syncToastClear).observe(statusToast);
+  }
+  statusToast.addEventListener('animationend', syncToastClear);
+  window.addEventListener('resize', syncToastClear);
 
   function setNotice(message, isError) {
     noticeText = message;

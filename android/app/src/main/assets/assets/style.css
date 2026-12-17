@@ -13928,17 +13928,12 @@ body.book-reader-open { overflow: hidden; }
   background: var(--bg);
 }
 
-/* 未连接文件等状态提示条固定浮在视口顶部（z-index 1200），
-   花笺打开时给它让出顶部空间，避免盖住右上「＋ 新笺」等按钮；
-   窄屏提示条折两行更高，让位也更高。提示条隐藏时此留白只是页头呼吸空间。 */
+/* 未连接文件等状态提示条固定浮在视口顶部（z-index 1200）。
+   花笺打开时按提示条实际底边动态让位（--toast-clear 由 JS 量取维护，
+   含 safe-area 与折行高度）；提示条隐藏时为 0，只留正常页头留白 + 安全区，
+   避免安卓边到边渲染下固定让位变成顶部大空白。 */
 body.modal-open .np-modal {
-  padding-top: calc(64px + env(safe-area-inset-top, 0px));
-}
-
-@media (max-width: 720px) {
-  body.modal-open .np-modal {
-    padding-top: calc(80px + env(safe-area-inset-top, 0px));
-  }
+  padding-top: max(calc(12px + env(safe-area-inset-top, 0px)), var(--toast-clear, 0px));
 }
 
 .np-shell {
