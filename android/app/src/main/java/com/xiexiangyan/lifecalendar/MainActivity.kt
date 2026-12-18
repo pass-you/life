@@ -81,7 +81,7 @@ class MainActivity : AppCompatActivity() {
         // fetch_url/read_music 全量入内存再 Base64：上限压到内存安全值，防大文件 OOM。
         const val MAX_BRIDGE_BYTES = 48L * 1024 * 1024
         val ASSET_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(png|jpg|jpeg|gif|webp|bmp|svg|avif|ico)$")
-        val MUSIC_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp|epub|pdf|mobi|azw3|fb2|cbz|txt|md)$")
+        val MUSIC_NAME_REGEX = Regex("^[0-9a-f]{16}\\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp|epub|pdf|mobi|azw3|fb2|cbz|txt|md|mp4|mov|m4v|mkv|srt|vtt|ass|zip)$")
         const val LAN_MUSIC_PORT = 8766
         const val TAG = "LifeCalendar"
         const val VERSION_URL = "https://pass-you.github.io/life/release/version.json"
@@ -1417,6 +1417,11 @@ class MainActivity : AppCompatActivity() {
         "mobi" -> "application/x-mobipocket-ebook"; "azw3" -> "application/vnd.amazon.ebook"
         "fb2" -> "application/x-fictionbook+xml"; "cbz" -> "application/vnd.comicbook+zip"
         "txt" -> "text/plain"; "md" -> "text/markdown"
+        // Fushi 沉浸学习：视频 / 字幕 / Yomitan 词典 zip。
+        "mp4" -> "video/mp4"; "mov" -> "video/quicktime"; "m4v" -> "video/x-m4v"
+        "mkv" -> "video/x-matroska"
+        "srt" -> "application/x-subrip"; "vtt" -> "text/vtt"; "ass" -> "text/x-ssa"
+        "zip" -> "application/zip"
         else -> null
     }
 

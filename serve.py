@@ -66,10 +66,16 @@ MUSIC_MIME = {
     ".mobi": "application/x-mobipocket-ebook", ".azw3": "application/vnd.amazon.ebook",
     ".fb2": "application/x-fictionbook+xml", ".cbz": "application/vnd.comicbook+zip",
     ".txt": "text/plain", ".md": "text/markdown",
+    # Fushi 沉浸学习：视频 / 字幕 / Yomitan 词典 zip 复用同一存储与流式端点。
+    ".mp4": "video/mp4", ".mov": "video/quicktime", ".m4v": "video/x-m4v",
+    ".mkv": "video/x-matroska",
+    ".srt": "application/x-subrip", ".vtt": "text/vtt", ".ass": "text/x-ssa",
+    ".zip": "application/zip",
 }
 MUSIC_NAME_RE = re.compile(
     r"[0-9a-f]{16}\.(?:mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp"
-    r"|epub|pdf|mobi|azw3|fb2|cbz|txt|md)")
+    r"|epub|pdf|mobi|azw3|fb2|cbz|txt|md"
+    r"|mp4|mov|m4v|mkv|srt|vtt|ass|zip)")
 MUSIC_DIR_RE = re.compile(r"^[^\\/]{1,80}\.music$|^[^\\/]{1,80}\.ebooks(?:/(?:ebooks|pictures|files|covers))?$")
 LAN_PORT_DEFAULT = 8766
 MUSIC_KEY_FILE = BASE_DIR / ".run" / "music-key"

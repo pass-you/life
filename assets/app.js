@@ -686,6 +686,8 @@
     lang: (window.LangRecord ? LangRecord.emptyData() : { daily: {}, days: {}, cards: {} }),
     // 花笺：便签 + 分类 + 回收站 + 偏好（notepaper-record.js 编解码，Floral Notepaper 移植）。
     notepaper: (window.NotepaperRecord ? NotepaperRecord.emptyData() : { cats: [], notes: [], trash: [], prefs: {} }),
+    // Fushi 沉浸学习：媒体清单 + 查词制卡 SM-2 + 划线 + 打卡 + 偏好（fushi-record.js 编解码）。
+    fushi: (window.FushiRecord ? FushiRecord.emptyData() : { prefs: {}, days: {}, dicts: [], videos: [], audio: [], cards: {}, marks: [] }),
     // 未识别的二级章节（未来功能 / 新版数据）：原样保留并写回，绝不能在导入时丢弃。
     passthrough: []
   };
@@ -2138,6 +2140,20 @@
     });
   }
 
+  // Fushi 沉浸学习模块：媒体 / 卡片 / 划线走 state.fushi；书架与读书模块共享 state.books。
+  // 模块脚本按需注入（首次点入口或打开设置栏目才加载），这里只准备初始化钩子。
+  function fushiInitOptions() {
+    return {
+      getData: function () { return state.fushi; },
+      getBooks: bookList,
+      addBook: function (item) { addBookItem(item); refreshBookEntry(); },
+      onChange: markDirty,
+      notice: setNotice,
+      hash: sha256Hex,
+      onClose: function () { refreshBookEntry(); }
+    };
+  }
+
   function updateReconnectButton() {
     const btn = document.getElementById('settings-reconnect');
     if (btn) btn.hidden = !pendingHandle;
@@ -3193,6 +3209,7 @@
     { id: 'meal', label: '食谱', group: '模块', desc: '中餐源与 API Key' },
     { id: 'world', label: '世界地图', group: '模块', desc: '图源与地理编码' },
     { id: 'book', label: '读书', group: '模块', desc: '字号与翻页模式' },
+    { id: 'fushi', label: 'Fushi', group: '模块', desc: '沉浸学习 · 读查记复习' },
     { id: 'cast', label: '互联', group: '模块', desc: '遥控与自定义按钮' }
   ];
 
@@ -3211,7 +3228,8 @@
     meal: settingsIcon('<path d="M4 11h16v2.6a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2.5 11h19"/><path d="M9.2 8c0-1.3 1-1.5 1-2.8M13.8 8c0-1.3 1-1.5 1-2.8"/>'),
     world: settingsIcon('<circle cx="12" cy="12" r="8.6"/><path d="M3.4 12h17.2M12 3.4c2.6 2.3 3.9 5.2 3.9 8.6s-1.3 6.3-3.9 8.6c-2.6-2.3-3.9-5.2-3.9-8.6s1.3-6.3 3.9-8.6Z"/>'),
     book: settingsIcon('<path d="M5 4.5h6a2 2 0 0 1 2 2v13a2.4 2.4 0 0 0-2.4-2.4H5z"/><path d="M19 4.5h-4a2 2 0 0 0-2 2v13a2.4 2.4 0 0 1 2.4-2.4H19z"/>'),
-    cast: settingsIcon('<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M6.5 14.5a4.5 4.5 0 0 1 4.5 4.5M6.5 11.5a7.5 7.5 0 0 1 7.5 7.5" opacity="0.55"/>')
+    cast: settingsIcon('<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M6.5 14.5a4.5 4.5 0 0 1 4.5 4.5M6.5 11.5a7.5 7.5 0 0 1 7.5 7.5" opacity="0.55"/>'),
+    fushi: settingsIcon('<path d="M4 6.5c2.7-1.2 5.3-1.2 8 0s5.3 1.2 8 0"/><path d="M5.5 6.8V19M18.5 6.8V19M4.8 10.5h14.4"/>')
   };
 
   // 找电影栏目：片源切换 + TMDB Key（原电影面板内的 Key 面板迁到这里）。
@@ -3581,6 +3599,19 @@
       world: function (box) { return window.WorldMap ? WorldMap.renderSettingsPanel(box) : null; },
       book: function (box) { return window.BookReader ? BookReader.renderSettingsPanel(box) : null; },
       cast: function (box) { return window.Cast ? Cast.renderSettingsPanel(box) : null; },
+      fushi: function (box) {
+        // Fushi 模块懒加载：栏目首次打开时注入脚本再渲染；切走时作废未完成的加载。
+        let cancelled = false;
+        let cleanup = null;
+        box.innerHTML = '<p class="settings-hint">正在加载 Fushi 设置…</p>';
+        ensureFushiLoaded().then(function () {
+          if (cancelled) return;
+          cleanup = window.LifeFushi.renderSettingsPanel(box) || null;
+        }).catch(function () {
+          if (!cancelled) box.innerHTML = '<p class="settings-hint">Fushi 设置加载失败，请重新打开本栏目重试。</p>';
+        });
+        return function () { cancelled = true; if (cleanup) cleanup(); };
+      },
       diag: renderDiagSettings
     };
     const themePark = document.getElementById('themePark');
@@ -3875,6 +3906,11 @@
       state.notepaper = NotepaperRecord.normalizeData(parsed.notepaper || state.notepaper);
       if (parsed.notepaperHotkey && window.LifeNotepaper) LifeNotepaper.restoreHotkey(parsed.notepaperHotkey);
       if (window.LifeNotepaper) LifeNotepaper.refresh();
+    }
+    // Fushi 随文件走：导入即恢复媒体清单 / 卡片进度 / 划线 / 打卡 / 偏好。
+    if (window.FushiRecord) {
+      state.fushi = FushiRecord.normalizeData(parsed.fushi || state.fushi);
+      if (window.LifeFushi) LifeFushi.refresh();
     }
     // 未识别章节同样随文件走：读回即保留，写回不丢。
     state.passthrough = parsed.passthrough || [];
@@ -8100,6 +8136,7 @@
       translateEntryMarkup() +
       langEntryMarkup() +
       notepaperEntryMarkup() +
+      fushiEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (!yearReachable(prevYear) ? ' disabled' : '') + '>回顾上一年</button>' +
       '<div class="stepper">' +
@@ -8130,6 +8167,7 @@
     wireTranslateEntry();
     wireLangEntry();
     wireNotepaperEntry();
+    wireFushiEntry();
     wireMovieEntry(year);
     wireMusicEntry(year);
     wireRecipeEntry(year);
@@ -8467,6 +8505,7 @@
       translateEntryMarkup() +
       langEntryMarkup() +
       notepaperEntryMarkup() +
+      fushiEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (prev ? '' : ' disabled') + '>回顾上个月</button>' +
       '<div class="stepper">' +
@@ -8501,6 +8540,7 @@
     wireMusicEntry(year, month);
     wireLangEntry();
     wireNotepaperEntry();
+    wireFushiEntry();
     wireRecipeEntry(year, month);
     wireBookEntry(year, month);
     wireReview('month', year, month);
@@ -8583,6 +8623,7 @@
       translateEntryMarkup() +
       langEntryMarkup() +
       notepaperEntryMarkup() +
+      fushiEntryMarkup() +
       '<button type="button" class="btn" data-review aria-expanded="false" aria-controls="review-slot"' +
       (prev ? '' : ' disabled') + '>回顾昨天</button>' +
       '<div class="stepper">' +
@@ -8679,6 +8720,7 @@
     wireBookEntry(year, month, day);
     wireLangEntry();
     wireNotepaperEntry();
+    wireFushiEntry();
   }
 
   /* ---------------- 记账 ---------------- */
@@ -9370,6 +9412,64 @@
     if (!button) return;
     button.addEventListener('click', function () {
       if (window.LifeNotepaper) window.LifeNotepaper.open();
+    });
+  }
+
+  // Fushi 入口与记账同款小圆按钮：沉浸学习（EPUB 点词查词 / 视频字幕精听 /
+  // 有声同步翻页 / 一键制卡 SM-2 复习）。模块脚本首次点击才注入，启动零解析。
+  const FUSHI_ICON =
+    '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<path d="M4 6.5c2.7-1.2 5.3-1.2 8 0s5.3 1.2 8 0"/>' +
+    '<path d="M5.5 6.8V19M18.5 6.8V19M4.8 10.5h14.4"/>' +
+    '</svg>';
+
+  let fushiLoadTask = null;
+  function ensureFushiLoaded() {
+    if (window.LifeFushi) return Promise.resolve();
+    if (fushiLoadTask) return fushiLoadTask;
+    const files = ['assets/fushi-dict.js', 'assets/fushi-reader.js',
+      'assets/fushi-video.js', 'assets/fushi-srs.js', 'assets/fushi.js'];
+    fushiLoadTask = files.reduce(function (chain, src) {
+      return chain.then(function () {
+        return new Promise(function (resolve, reject) {
+          const s = document.createElement('script');
+          s.src = src;
+          s.onload = resolve;
+          s.onerror = function () { s.remove(); reject(new Error('Fushi 模块加载失败：' + src)); };
+          document.head.appendChild(s);
+        });
+      });
+    }, Promise.resolve()).then(function () {
+      window.LifeFushi.init(fushiInitOptions());
+    }).catch(function (err) {
+      fushiLoadTask = null;
+      throw err;
+    });
+    return fushiLoadTask;
+  }
+
+  function fushiDueCount() {
+    if (!window.FushiRecord || !state.fushi) return 0;
+    return FushiRecord.dueCount(state.fushi.cards, FushiRecord.dayKey(Date.now()));
+  }
+
+  function fushiEntryMarkup() {
+    const due = fushiDueCount();
+    return '<button type="button" class="expense-entry fushi-entry' +
+      (due ? ' has-expenses' : '') + '" data-fushi-open aria-haspopup="dialog"' +
+      ' title="Fushi · 沉浸学习' + (due ? ' · 待复习 ' + due + ' 张' : '') + '"' +
+      ' aria-label="Fushi，沉浸学习' + (due ? '，待复习 ' + due + ' 张' : '') + '">' + FUSHI_ICON + '</button>';
+  }
+
+  function wireFushiEntry() {
+    const button = app.querySelector('[data-fushi-open]');
+    if (!button) return;
+    button.addEventListener('click', function () {
+      ensureFushiLoaded().then(function () {
+        window.LifeFushi.open();
+      }).catch(function (err) {
+        setNotice(err.message || 'Fushi 模块加载失败', true);
+      });
     });
   }
 
@@ -17406,7 +17506,7 @@
     myRecipes: sliceCache(), localMusic: sliceCache(),
     books: sliceCache(), bookSources: sliceCache(),
     bookWish: sliceCache(), bookRead: sliceCache(),
-    plans: sliceCache(), lang: sliceCache(), notepaper: sliceCache(), passthrough: sliceCache(),
+    plans: sliceCache(), lang: sliceCache(), notepaper: sliceCache(), fushi: sliceCache(), passthrough: sliceCache(),
     years: new Map()   // year -> {months: Map<month, {days: Map<day, cache>}>}
   };
 
@@ -17718,6 +17818,22 @@
         sliceStore(mdSlices.notepaper, [], '');
         mdSlices.notepaper.sig = '';
       }
+      const fs = state.fushi;
+      if (window.FushiRecord && fs && FushiRecord.hasContent(fs)) {
+        const sig = JSON.stringify(fs);
+        if (mdSlices.fushi.sig !== sig) {
+          const fsLines = FushiRecord.buildFushiLines(fs);
+          const parts = ['## Fushi', ''];
+          fsLines.forEach(function (line) { parts.push(line); });
+          parts.push('');
+          mdSlices.fushi.sig = sig;
+          sliceStore(mdSlices.fushi, [sig], parts.join('\n'));
+        }
+        push(mdSlices.fushi.text);
+      } else if (mdSlices.fushi.text) {
+        sliceStore(mdSlices.fushi, [], '');
+        mdSlices.fushi.sig = '';
+      }
       yield;
       const pass = state.passthrough || [];
       const passFields = [pass].concat(pass.map(function (s) { return s.heading + '\u0001' + s.lines.join('\n'); }));
@@ -17925,6 +18041,8 @@
     let notepaperLines = null; // 「## 花笺」章节的原始行
     let parsedNotepaper = null;
     let notepaperHotkey = null;
+    let fushiLines = null; // 「## Fushi」章节的原始行
+    let parsedFushi = null;
     // 未识别章节原样保留：旧版逻辑丢弃「## 计划」正是数据丢失的根因，
     // 任何本版不认识的二级章节（未来功能 / 其他设备新版数据）都必须原样读回写回。
     const passthrough = [];
@@ -18017,6 +18135,7 @@
           else if (planLines) planLines.push(line);
           else if (langLines) langLines.push(line);
           else if (notepaperLines) notepaperLines.push(line);
+          else if (fushiLines) fushiLines.push(line);
           else if (otherLines) otherLines.push(line);
           else if (target) target.lines.push(line);
           return;
@@ -18028,6 +18147,7 @@
           else if (otherLines) otherLines.push(line);
           else if (langLines) langLines.push(line);
           else if (notepaperLines) notepaperLines.push(line);
+          else if (fushiLines) fushiLines.push(line);
           else if (target) target.lines.push(line);
           return;
         }
@@ -18059,6 +18179,10 @@
           }
           if (notepaperLines) {
             notepaperLines.push(line);
+            return;
+          }
+          if (fushiLines) {
+            fushiLines.push(line);
             return;
           }
           if (otherLines) {
@@ -18159,6 +18283,18 @@
           notepaperLines = null;
         } else {
           notepaperLines.push(line);
+          return;
+        }
+      }
+      // 「## Fushi」章节结束：### 词典/视频/有声/卡片/划线属于章节内部，其他结构标题终止收集。
+      if (fushiLines) {
+        if (/^##\s/.test(line) || /^###\s*(?:年度计划|月份\s*[·・])/.test(line) ||
+            /^####\s*(?:日期\s*[·・]|月计划|本月收入)/.test(line) ||
+            (/^###\s/.test(line) && !/^###\s*(?:词典|视频|有声|卡片|划线)\s*$/.test(line))) {
+          if (window.FushiRecord) parsedFushi = FushiRecord.parseFushi(fushiLines);
+          fushiLines = null;
+        } else {
+          fushiLines.push(line);
           return;
         }
       }
@@ -18317,8 +18453,22 @@
         return;
       }
 
+      if (/^##\s*Fushi\s*$/.test(line)) {
+        flush();
+        endOther();
+        recognized = true;
+        year = null;
+        month = null;
+        day = null;
+        movieSection = null;
+        musicSection = null;
+        mealSection = null;
+        fushiLines = [];
+        return;
+      }
+
       // 其他未识别的二级标题：进入原样保留模式（含子标题与正文）。
-      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|电影笔记|想听的音乐|听过的音乐|想做的食谱|做过的食谱|我的食谱|本地音乐|书架|想读的书|读过的书|书源|语言学习|花笺|年度\s*[·・])/.test(line)) {
+      if (/^##\s/.test(line) && !/^##\s*(想看的电影|看过的电影|电影笔记|想听的音乐|听过的音乐|想做的食谱|做过的食谱|我的食谱|本地音乐|书架|想读的书|读过的书|书源|语言学习|花笺|Fushi|年度\s*[·・])/.test(line)) {
         flush();
         endOther();
         recognized = true;
@@ -18657,6 +18807,10 @@
         parsedNotepaper = NotepaperRecord.parseNotepaper(notepaperLines);
         notepaperLines = null;
       }
+      if (fushiLines && window.FushiRecord) {
+        parsedFushi = FushiRecord.parseFushi(fushiLines);
+        fushiLines = null;
+      }
       if (myRecipeLines) {
         parsedMyRecipes = parseMyRecipes(myRecipeLines);
         myRecipeLines = null;
@@ -18728,6 +18882,7 @@
         lang: parsedLang,
         notepaper: parsedNotepaper,
         notepaperHotkey: notepaperHotkey,
+        fushi: parsedFushi,
         passthrough: passthrough
       };
     };
@@ -19114,6 +19269,19 @@
    * 计划编辑）→ 弹窗 → 颜色面板 → 日 → 月 → 年 → 年份选择。
    * 全部复用现有按钮的关闭逻辑，编辑器落盘、清单刷新等副作用与点关闭按钮完全一致。 */
   window.__lifeBack = function () {
+    // Fushi 沉浸阅读器 / 视频播放器在最上层（查词弹窗 → 面板 → 本体，与 Esc 一致）。
+    if (window.FushiReader && FushiReader.isOpen()) {
+      FushiReader.back();
+      return true;
+    }
+    if (window.FushiVideo && FushiVideo.isOpen()) {
+      FushiVideo.back();
+      return true;
+    }
+    if (window.FushiDict && FushiDict.isPopupOpen()) {
+      FushiDict.closePopup();
+      return true;
+    }
     // 阅读器在最上层：翻译卡 / 气泡 → 目录 → 阅读器本体（与 Esc 一致，进度落盘）。
     if (window.BookReader && BookReader.isOpen()) {
       BookReader.back();
@@ -19157,6 +19325,10 @@
         if (window.LifeNotepaper) { LifeNotepaper.back(); return true; }
         const npClose = modal.querySelector('[data-np-close]');
         if (npClose) { npClose.click(); return true; }
+      }
+      // Fushi：查词弹窗 / 导出弹窗 / 非书架页先回书架，书架才关模块（与 Esc 一致）。
+      if (modal.classList.contains('fushi-modal')) {
+        if (window.LifeFushi) { LifeFushi.back(); return true; }
       }
       // 语言学习：学习 / 随身听 / 完成页先回书目首页，首页才关模块（与 Esc 一致）。
       if (modal.classList.contains('lang-modal')) {

@@ -18,13 +18,23 @@
   'use strict';
 
   const BOOK_EXTS = ['epub', 'pdf', 'mobi', 'azw3', 'fb2', 'cbz', 'txt', 'md'];
+  // Fushi 沉浸学习复用同一套存储：视频 / 有声 / 字幕 / Yomitan 词典 zip 也按哈希入库。
+  const MEDIA_EXTS = ['mp4', 'webm', 'mov', 'm4v', 'mkv', 'mp3', 'm4a', 'aac',
+    'flac', 'ogg', 'opus', 'wav', 'srt', 'vtt', 'ass', 'zip'];
+  const ALL_EXTS = BOOK_EXTS.concat(MEDIA_EXTS);
   const BOOK_MIME = {
     epub: 'application/epub+zip', pdf: 'application/pdf',
     mobi: 'application/x-mobipocket-ebook', azw3: 'application/vnd.amazon.ebook',
     fb2: 'application/x-fictionbook+xml', cbz: 'application/vnd.comicbook+zip',
-    txt: 'text/plain', md: 'text/markdown'
+    txt: 'text/plain', md: 'text/markdown',
+    mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
+    m4v: 'video/x-m4v', mkv: 'video/x-matroska',
+    mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac',
+    flac: 'audio/flac', ogg: 'audio/ogg', opus: 'audio/ogg', wav: 'audio/wav',
+    srt: 'application/x-subrip', vtt: 'text/vtt', ass: 'text/x-ssa',
+    zip: 'application/zip'
   };
-  const NAME_RE = /^[0-9a-f]{16}\.(epub|pdf|mobi|azw3|fb2|cbz|txt|md|jpg|png|webp)$/;
+  const NAME_RE = new RegExp('^[0-9a-f]{16}\\.(' + ALL_EXTS.join('|') + '|jpg|png|webp)$');
   const MAX_DOWNLOAD = 200 * 1024 * 1024; // 与桥 dataUrl 传输能力一致的硬上限
 
   let cfg = null;
@@ -409,6 +419,37 @@
     return url;
   }
 
+  /* 媒体流式地址（Fushi 视频/有声）：本机服务支持 Range，拖动进度条秒响应；
+   * 无服务通道时退回字节 → Blob URL（整块入内存，大视频慎用）。 */
+  const mediaUrlCache = new Map();
+  async function mediaSrc(item) {
+    const name = item.hash + '.' + item.ext;
+    const cached = mediaUrlCache.get(name);
+    if (cached) return cached;
+    if (await probeServe()) {
+      try {
+        const head = await fetch(fileUrl(name), { method: 'HEAD', cache: 'no-store' });
+        if (head.ok) {
+          const url = fileUrl(name);
+          mediaUrlCache.set(name, url);
+          return url;
+        }
+      } catch (err) { /* 落到字节通道 */ }
+    }
+    const bytes = await readFile(name);
+    if (!bytes) return null;
+    const url = URL.createObjectURL(new Blob([bytes], { type: BOOK_MIME[item.ext] || 'application/octet-stream' }));
+    mediaUrlCache.set(name, url);
+    // Blob URL 上限 4 个：超出释放最旧的（流式 URL 不占内存，不释放）。
+    const blobs = Array.from(mediaUrlCache.entries()).filter(function (pair) { return pair[1].indexOf('blob:') === 0; });
+    while (blobs.length > 4) {
+      const old = blobs.shift();
+      URL.revokeObjectURL(old[1]);
+      mediaUrlCache.delete(old[0]);
+    }
+    return url;
+  }
+
   /* ---------------- foliate-js 按需加载 ---------------- */
 
   let foliateTask = null;
@@ -715,7 +756,9 @@
     configure: configure,
     dirName: dirName,
     BOOK_EXTS: BOOK_EXTS,
+    MEDIA_EXTS: MEDIA_EXTS,
     BOOK_MIME: BOOK_MIME,
+    mediaSrc: mediaSrc,
     saveFile: saveFile,
     readFile: readFile,
     deleteFile: deleteFile,

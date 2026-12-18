@@ -14766,3 +14766,580 @@ body.modal-open .np-modal {
     grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
   }
 }
+
+/* ---------------- Fushi 沉浸学习 ---------------- */
+
+.fushi-entry svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.expense-modal.fushi-modal {
+  padding: 0;
+  background: var(--bg);
+}
+
+body.modal-open .fushi-modal {
+  padding-top: max(calc(12px + env(safe-area-inset-top, 0px)), var(--toast-clear, 0px));
+}
+
+.fushi-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.fushi-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 14px 24px 8px;
+}
+
+.fushi-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 24px;
+  font-weight: 500;
+}
+
+.fushi-sub {
+  flex: 1 1 auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.fushi-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 0 24px 10px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+
+.fushi-tab {
+  position: relative;
+  padding: 7px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.fushi-tab:hover { border-color: var(--accent); color: var(--accent-ink); }
+
+.fushi-tab.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.fushi-tab-badge {
+  display: inline-block;
+  margin-left: 5px;
+  min-width: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--surface);
+  font-size: 10.5px;
+  line-height: 17px;
+  text-align: center;
+}
+
+.fushi-main {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 24px 24px;
+}
+
+.fushi-page-head { margin-bottom: 14px; }
+.fushi-page-head > p { margin: 0 0 10px; font-size: 12.5px; color: var(--muted); line-height: 1.7; }
+
+.fushi-side-empty {
+  padding: 26px 16px;
+  font-size: 13px;
+  color: var(--muted);
+  text-align: center;
+  line-height: 1.8;
+}
+
+/* 书架网格 */
+.fushi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+  gap: 14px;
+}
+
+.fushi-book {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fushi-book-cover {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 3 / 4;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--accent-ghost, var(--accent-soft));
+  background-size: cover;
+  background-position: center;
+  overflow: hidden;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.fushi-book:hover .fushi-book-cover { border-color: var(--accent); transform: translateY(-2px); }
+.fushi-book-cover.has-cover .fushi-book-ext { display: none; }
+
+.fushi-book-ext {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-ink);
+  letter-spacing: 0.06em;
+}
+
+.fushi-book-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.fushi-book-meta { font-size: 11px; color: var(--muted); }
+
+/* 媒体清单行 */
+.fushi-list { display: flex; flex-direction: column; gap: 8px; }
+
+.fushi-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.fushi-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.fushi-row-main:hover b { color: var(--accent-ink); }
+.fushi-row-main b { font-size: 13.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fushi-row-main small { font-size: 11.5px; color: var(--muted); }
+
+.fushi-row-del {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.fushi-row-del:hover { border-color: var(--danger, #c0392b); color: var(--danger, #c0392b); }
+.fushi-audio-row select { max-width: 180px; font-size: 12px; }
+
+/* 查词页 */
+.fushi-lookup-bar { display: flex; gap: 8px; margin-bottom: 14px; }
+.fushi-lookup-bar input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+}
+.fushi-lookup-bar input:focus { outline: none; border-color: var(--accent); }
+.fushi-lookup-entry {
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+/* 查词弹窗（浮在阅读器 / 视频之上） */
+.fushi-pop {
+  position: fixed;
+  z-index: 1250;
+  width: min(360px, calc(100vw - 24px));
+  max-height: min(420px, 70vh);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--accent-line, var(--line));
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.fushi-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--accent-soft);
+}
+
+.fushi-pop-query { font-size: 15px; font-weight: 600; color: var(--accent-ink); }
+.fushi-pop-close {
+  border: none; background: transparent; color: var(--muted);
+  font-size: 17px; line-height: 1; cursor: pointer; padding: 2px 4px;
+}
+.fushi-pop-close:hover { color: var(--text); }
+
+.fushi-pop-body { overflow-y: auto; padding: 10px 12px; }
+.fushi-pop-loading, .fushi-pop-empty { margin: 6px 0; font-size: 12.5px; color: var(--muted); line-height: 1.7; }
+
+.fushi-pop-entry { padding: 8px 0; border-bottom: 1px dashed var(--line); }
+.fushi-pop-entry:last-of-type { border-bottom: none; }
+
+.fushi-pop-word { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.fushi-pop-word b { font-size: 17px; color: var(--text); }
+.fushi-pop-reading { font-size: 12.5px; color: var(--accent-ink); }
+.fushi-pop-speak {
+  border: none; background: transparent; font-size: 13px; cursor: pointer; padding: 0 2px;
+}
+
+.fushi-pop-reason { margin: 3px 0 0; font-size: 11px; color: var(--muted); }
+.fushi-pop-defs { margin: 6px 0; padding-left: 18px; font-size: 13px; color: var(--text); line-height: 1.7; }
+.fushi-pop-ex { margin: 4px 0; font-size: 12px; color: var(--text); line-height: 1.7; }
+.fushi-pop-ex span { display: block; color: var(--muted); }
+.fushi-pop-sentence {
+  margin: 8px 0 2px; padding: 8px 10px;
+  border-left: 3px solid var(--accent);
+  background: var(--accent-ghost, var(--accent-soft));
+  border-radius: 0 8px 8px 0;
+  font-size: 12.5px; color: var(--text); line-height: 1.8;
+}
+
+.fushi-pop-meta {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px;
+}
+.fushi-pop-meta > span { font-size: 11px; color: var(--muted); }
+
+/* 选区动作条 */
+.fushi-selbar {
+  position: fixed;
+  z-index: 1240;
+  display: flex;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.fushi-selbar button {
+  padding: 5px 11px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.fushi-selbar button:hover { background: var(--accent-soft); color: var(--accent-ink); }
+
+/* 沉浸阅读器附加件（外壳复用 book-reader） */
+.fushi-reader .book-reader-btn.is-off { opacity: 0.5; }
+.fushi-reader .book-reader-btn.is-on,
+.fushi-video .book-reader-btn.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.fushi-side-panel {
+  position: absolute;
+  top: 52px;
+  right: 0;
+  bottom: 46px;
+  z-index: 5;
+  width: min(320px, 86vw);
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+  overflow-y: auto;
+  padding: 12px 14px;
+}
+
+.fushi-side-head {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 10px;
+}
+.fushi-side-head b { font-size: 14px; }
+
+.fushi-mark-item { padding: 8px 0; border-bottom: 1px dashed var(--line); }
+.fushi-mark-text {
+  display: block; width: 100%; padding: 0; border: none; background: transparent;
+  font: inherit; font-size: 12.5px; color: var(--text); text-align: left; line-height: 1.7; cursor: pointer;
+}
+.fushi-mark-text:hover { color: var(--accent-ink); }
+.fushi-mark-meta { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: var(--muted); }
+.fushi-mark-meta button { border: none; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; }
+.fushi-mark-meta button:hover { color: var(--danger, #c0392b); }
+
+.fushi-audio-bar { display: flex; gap: 8px; margin-bottom: 8px; }
+.fushi-cue-row {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 4px; border-bottom: 1px dashed var(--line);
+}
+.fushi-cue-row.is-active { background: var(--accent-soft); border-radius: 8px; }
+.fushi-cue-text {
+  flex: 1 1 auto; min-width: 0; display: flex; gap: 8px; align-items: baseline;
+  padding: 0; border: none; background: transparent; font: inherit;
+  font-size: 12.5px; color: var(--text); text-align: left; cursor: pointer; line-height: 1.6;
+}
+.fushi-cue-time { flex: none; font-size: 11px; color: var(--accent-ink); font-variant-numeric: tabular-nums; }
+.fushi-cue-del {
+  flex: none; border: none; background: transparent; color: var(--muted);
+  font-size: 13px; cursor: pointer; padding: 2px 4px;
+}
+.fushi-cue-del:hover { color: var(--danger, #c0392b); }
+
+/* 视频播放器 */
+.fushi-video {
+  position: fixed;
+  inset: 0;
+  z-index: 1160;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.fushi-video-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  flex: none;
+}
+
+.fushi-video-main {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+.fushi-video-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+}
+
+.fushi-video-stage video { width: 100%; height: 100%; object-fit: contain; }
+
+.fushi-video-sub {
+  position: absolute;
+  left: 50%;
+  bottom: 64px;
+  transform: translateX(-50%);
+  max-width: min(92%, 860px);
+  padding: 6px 14px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  font-size: clamp(15px, 2.4vw, 22px);
+  line-height: 1.6;
+  text-align: center;
+  pointer-events: none;
+}
+
+.fushi-video-list {
+  flex: none;
+  width: min(340px, 38vw);
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+  overflow-y: auto;
+  padding: 10px 12px;
+}
+
+.fushi-cue-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 6px;
+  border-bottom: 1px dashed var(--line);
+}
+
+.fushi-cue-line.is-active { background: var(--accent-soft); border-radius: 8px; }
+
+.fushi-cue-time-btn {
+  flex: none;
+  border: none; background: transparent; padding: 0;
+  color: var(--accent-ink); font-size: 11px; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+
+.fushi-cue-body {
+  flex: 1 1 auto; min-width: 0;
+  font-size: 13px; color: var(--text); line-height: 1.7; cursor: pointer;
+}
+.fushi-cue-body:hover { color: var(--accent-ink); }
+
+.fushi-cue-mine {
+  flex: none;
+  border: 1px solid var(--line); border-radius: 50%;
+  width: 22px; height: 22px; padding: 0;
+  background: var(--surface); color: var(--muted);
+  font-size: 12px; line-height: 1; cursor: pointer;
+}
+.fushi-cue-mine:hover { border-color: var(--accent); color: var(--accent-ink); }
+
+.fushi-video-tools {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.fushi-video-offset { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.fushi-video-offset output { min-width: 44px; text-align: center; font-variant-numeric: tabular-nums; color: var(--text); }
+.fushi-video-time { margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* 复习 */
+.fushi-review-card, .fushi-review-done {
+  max-width: 560px;
+  margin: 12px auto;
+  padding: 22px 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  text-align: center;
+}
+
+.fushi-review-progress { font-size: 12px; color: var(--muted); margin-bottom: 14px; }
+.fushi-review-word { margin: 0; font-size: 30px; font-weight: 600; color: var(--text); line-height: 1.5; word-break: break-word; }
+.fushi-review-reading { margin: 6px 0 0; font-size: 15px; color: var(--accent-ink); }
+.fushi-review-speak { border: none; background: transparent; font-size: 17px; cursor: pointer; margin-top: 8px; }
+.fushi-review-back { margin-top: 16px; text-align: left; }
+.fushi-review-defs { margin: 0 0 8px; font-size: 15px; color: var(--text); line-height: 1.8; }
+.fushi-review-defs.fushi-muted { color: var(--muted); }
+.fushi-review-sentence {
+  margin: 0 0 8px; padding: 10px 12px;
+  border-left: 3px solid var(--accent);
+  background: var(--accent-ghost, var(--accent-soft));
+  border-radius: 0 8px 8px 0;
+  font-size: 13.5px; line-height: 1.8;
+}
+.fushi-review-src { margin: 0; font-size: 11.5px; color: var(--muted); }
+
+.fushi-review-grades { display: flex; gap: 10px; justify-content: center; margin-top: 18px; }
+.fushi-grade { display: flex; flex-direction: column; gap: 2px; min-width: 92px; }
+.fushi-grade small { font-size: 10.5px; color: var(--muted); font-weight: 400; }
+.fushi-grade-fail:hover { border-color: var(--danger, #c0392b); color: var(--danger, #c0392b); }
+.fushi-grade-ok { border-color: var(--accent); color: var(--accent-ink); }
+.fushi-reveal { min-width: 180px; }
+.fushi-review-emoji { font-size: 34px; margin: 0 0 6px; }
+.fushi-review-done h3 { margin: 0 0 8px; }
+.fushi-review-done .settings-actions { justify-content: center; }
+
+/* 卡片管理 */
+.fushi-cards-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  flex-wrap: wrap; margin-bottom: 12px;
+}
+.fushi-cards-list { display: flex; flex-direction: column; gap: 6px; }
+.fushi-card-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+.fushi-card-word { flex: 1 1 auto; min-width: 0; display: flex; align-items: baseline; gap: 8px; }
+.fushi-card-word b { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fushi-card-word small { font-size: 11.5px; color: var(--muted); }
+.fushi-card-due { flex: none; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.fushi-card-del {
+  flex: none; border: none; background: transparent; color: var(--muted);
+  font-size: 15px; cursor: pointer; padding: 2px 5px;
+}
+.fushi-card-del:hover { color: var(--danger, #c0392b); }
+
+/* 导出弹窗 */
+.fushi-export-sheet { max-width: 460px; }
+
+@media (max-width: 720px) {
+  .fushi-head { padding: 12px 14px 6px; }
+  .fushi-tabs { padding: 0 14px 8px; }
+  .fushi-main { padding: 12px 14px 18px; }
+  .fushi-grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 10px; }
+  .fushi-video-main { flex-direction: column; }
+  .fushi-video-list {
+    width: 100%;
+    max-height: 38vh;
+    border-left: none;
+    border-top: 1px solid var(--line);
+  }
+  .fushi-video-sub { bottom: 52px; }
+  .fushi-review-word { font-size: 24px; }
+  .fushi-grade { min-width: 78px; }
+  .fushi-side-panel { top: 48px; bottom: 42px; }
+  .fushi-audio-row { flex-wrap: wrap; }
+  .fushi-audio-row select { max-width: 100%; flex: 1 1 140px; }
+}

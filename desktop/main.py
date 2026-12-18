@@ -176,7 +176,8 @@ def _music_name_re():
         import re
         MUSIC_NAME_RE = re.compile(
             r"[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp"
-            r"|epub|pdf|mobi|azw3|fb2|cbz|txt|md)")
+            r"|epub|pdf|mobi|azw3|fb2|cbz|txt|md"
+            r"|mp4|mov|m4v|mkv|srt|vtt|ass|zip)")
     return MUSIC_NAME_RE
 
 
@@ -775,7 +776,8 @@ class Bridge:
     # ---- 本地媒体库（<MD名>.music/ 音频、<MD名>.ebooks/ 书籍，本体永不进 git） ----
 
     MEDIA_NAME_PATTERN = (r"[0-9a-f]{16}\.(mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp"
-                          r"|epub|pdf|mobi|azw3|fb2|cbz|txt|md)")
+                          r"|epub|pdf|mobi|azw3|fb2|cbz|txt|md"
+                          r"|mp4|mov|m4v|mkv|srt|vtt|ass|zip)")
     MUSIC_MIME = {
         "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac", "flac": "audio/flac",
         "ogg": "audio/ogg", "opus": "audio/ogg", "wav": "audio/wav", "webm": "audio/webm",
@@ -784,6 +786,11 @@ class Bridge:
         "mobi": "application/x-mobipocket-ebook", "azw3": "application/vnd.amazon.ebook",
         "fb2": "application/x-fictionbook+xml", "cbz": "application/vnd.comicbook+zip",
         "txt": "text/plain", "md": "text/markdown",
+        # Fushi 沉浸学习：视频 / 字幕 / Yomitan 词典 zip。
+        "mp4": "video/mp4", "mov": "video/quicktime", "m4v": "video/x-m4v",
+        "mkv": "video/x-matroska",
+        "srt": "application/x-subrip", "vtt": "text/vtt", "ass": "text/x-ssa",
+        "zip": "application/zip",
     }
 
     def _music_base(self) -> Path:
