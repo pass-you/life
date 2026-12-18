@@ -3371,13 +3371,6 @@ body.modal-open {
   color: var(--muted);
 }
 
-.expense-hint {
-  margin: 14px 0 0;
-  font-size: 11.5px;
-  line-height: 1.6;
-  color: var(--muted);
-}
-
 /* 分类列表弹层：主题色浅底，列表内选中 / × 删除 / ＋ 新增（日/月/年共用一份分类列表） */
 .cat-picker {
   position: fixed;

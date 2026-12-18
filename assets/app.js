@@ -8719,7 +8719,6 @@
       '<div class="expense-list" id="expense-list"></div>' +
       '<div class="expense-undo" id="expense-undo" hidden></div>' +
       '<button type="button" class="expense-add">＋ 添加一笔</button>' +
-      '<p class="expense-hint">输入物品名自动识别分类（✦ 标记），点分类可手动更改 / 新增 / 删除（日/月/年同步）；点 −¥ 可切换成 +¥ 记进账（退款、报销等）；误删一笔可点「撤销」（或 Ctrl+Z）恢复；月收入在月页面填写，记账内容会随日历一起同步。</p>'
       '</div>';
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
