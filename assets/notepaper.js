@@ -1,7 +1,8 @@
 /* 花笺：Floral Notepaper（开源便签应用）的网页移植，入口与记账同款小圆按钮。
  *
  * 保留原项目核心功能，存储 / 同步 / 图片全部改走宿主链路：
- *   - 便签 CRUD + 分类管理（新建 / 重命名 / 删除，便签随分类迁移，支持拖拽移动）；
+ *   - 便签 CRUD + 分类管理（无限层级嵌套：新建子分类 / 重命名 / 移动 / 删除子树，
+ *     便签随分类迁移，支持拖拽移动，像文件管理器一样逐级展开）；
  *   - 搜索（标题 / 预览 / 正文）、按分类分组列表、钉住置顶；
  *   - Markdown 编辑：与全站日记 / 记录框共用同一套 Vditor IR 即时渲染编辑器
  *     （宿主 bindVditorField 注入），边输入边见排版效果，没有视图切换；
@@ -357,14 +358,16 @@ window.LifeNotepaper = (function () {
   }
 
   function catOptionsHtml(selected) {
-    return '<option value="">未分类</option>' + data().cats.map(function (cat) {
-      return '<option value="' + esc(cat) + '"' + (cat === selected ? ' selected' : '') + '>' + esc(cat) + '</option>';
+    return '<option value="">未分类</option>' + R.orderedCats(data().cats).map(function (cat) {
+      var indent = new Array(R.catSegments(cat).length).join('　');
+      return '<option value="' + esc(cat) + '"' + (cat === selected ? ' selected' : '') + '>' +
+        indent + esc(R.catLeaf(cat)) + '</option>';
     }).join('') + '<option value="' + NEW_CATEGORY + '">＋ 新建分类…</option>';
   }
 
   /* ---------------- 图谱状态联动 ---------------- */
 
-  // 与 notepaper-graph.js 的 storageKey 同键：分类增 / 删 / 改名时迁移图谱的
+  // 与 notepaper-graph.js 的 storageKey 同键：分类增 / 删 / 改名 / 移动时迁移图谱的
   // 勾选分类与详情卡指针，否则图谱按旧键筛选会空图、详情卡恢复到错误分类。
   var GRAPH_STATE_KEY = 'notepaper_graph_state';
   function patchGraphState(fn) {
@@ -389,7 +392,7 @@ window.LifeNotepaper = (function () {
       category: activeCat && activeCat !== UNCATEGORIZED ? activeCat : ''
     }, fields || {}));
     d.notes.unshift(note);
-    if (note.category && d.cats.indexOf(note.category) < 0) d.cats.push(note.category);
+    if (note.category) registerCatPath(d, note.category);
     touch();
     return note;
   }
@@ -444,62 +447,119 @@ window.LifeNotepaper = (function () {
     note.category = cat;
     note.updatedAt = R.nowStamp();
     var d = data();
-    if (cat && d.cats.indexOf(cat) < 0) d.cats.push(cat);
+    if (cat) registerCatPath(d, cat);
     touch();
   }
 
-  function addCategory(name) {
-    var cat = R.cleanCat(name);
-    if (!cat) { notice('分类名不能为空', true); return false; }
+  // 注册分类路径：缺失的祖先链一并补进 cats（树形渲染 / 查重都依赖完整链）。
+  function registerCatPath(d, cat) {
+    var prefix = '';
+    R.catSegments(cat).forEach(function (seg) {
+      prefix = prefix ? prefix + '/' + seg : seg;
+      if (d.cats.indexOf(prefix) < 0) d.cats.push(prefix);
+    });
+  }
+
+  // parent 为空建顶级分类；返回完整路径（失败返回 ''）。名字可含「/」一次建多层。
+  function addCategory(name, parent) {
+    var leaf = R.cleanCat(name);
+    if (!leaf) { notice('分类名不能为空', true); return ''; }
+    var cat = parent ? parent + '/' + leaf : leaf;
     var d = data();
-    if (d.cats.indexOf(cat) >= 0) { notice('分类「' + cat + '」已存在', true); return false; }
-    d.cats.push(cat);
+    if (d.cats.indexOf(cat) >= 0) { notice('分类「' + cat + '」已存在', true); return ''; }
+    registerCatPath(d, cat);
     // 图谱已有勾选集时把新分类并入，避免新建分类在图谱里被旧筛选隐藏。
     patchGraphState(function (s) {
-      var key = 'c:' + cat;
-      if (Array.isArray(s.kinds) && s.kinds.indexOf(key) < 0) s.kinds.push(key);
+      if (!Array.isArray(s.kinds)) return;
+      var prefix = '';
+      R.catSegments(cat).forEach(function (seg) {
+        prefix = prefix ? prefix + '/' + seg : seg;
+        var key = 'c:' + prefix;
+        if (s.kinds.indexOf(key) < 0) s.kinds.push(key);
+      });
     });
     touch();
-    return true;
+    return cat;
   }
 
-  function renameCategory(oldName, newName) {
-    var cat = R.cleanCat(newName);
+  // 子树迁移（重命名 / 移动共用）：分类、便签、回收站、选中态、展开态、
+  // 图谱勾选与详情指针全部按前缀改写；键匹配带「/」边界，避免「工作」误配「工作坊」。
+  function migrateSubtree(oldPath, newPath) {
     var d = data();
-    if (!cat || cat === oldName) return false;
-    if (d.cats.indexOf(cat) >= 0) { notice('分类「' + cat + '」已存在', true); return false; }
-    d.cats = d.cats.map(function (name) { return name === oldName ? cat : name; });
+    function map(path) {
+      return R.catWithin(path, oldPath) ? newPath + path.slice(oldPath.length) : path;
+    }
+    d.cats = d.cats.map(map);
     getData().cats = d.cats;
-    d.notes.forEach(function (note) { if (note.category === oldName) note.category = cat; });
-    d.trash.forEach(function (note) { if (note.category === oldName) note.category = cat; });
-    if (activeCat === oldName) activeCat = cat;
-    if (expandedCats[oldName]) { expandedCats[cat] = true; delete expandedCats[oldName]; }
-    patchGraphState(function (s) {
-      var oldKey = 'c:' + oldName;
-      var newKey = 'c:' + cat;
-      if (Array.isArray(s.kinds)) {
-        s.kinds = s.kinds.map(function (k) { return k === oldKey ? newKey : k; });
+    d.notes.forEach(function (note) { note.category = map(note.category); });
+    d.trash.forEach(function (note) { note.category = map(note.category); });
+    if (R.catWithin(activeCat, oldPath)) activeCat = map(activeCat);
+    Object.keys(expandedCats).forEach(function (key) {
+      if (R.catWithin(key, oldPath)) {
+        if (expandedCats[key]) expandedCats[map(key)] = true;
+        delete expandedCats[key];
       }
-      if (s.detailNodeId === 'cat-' + oldKey) s.detailNodeId = 'cat-' + newKey;
     });
+    patchGraphState(function (s) {
+      var oldKey = 'c:' + oldPath;
+      var newKey = 'c:' + newPath;
+      function mapKey(k) {
+        if (k.indexOf(oldKey) !== 0) return k;
+        var rest = k.slice(oldKey.length);
+        return rest && rest.charAt(0) !== '/' ? k : newKey + rest;
+      }
+      if (Array.isArray(s.kinds)) s.kinds = s.kinds.map(mapKey);
+      if (typeof s.detailNodeId === 'string' && s.detailNodeId.indexOf('cat-c:') === 0) {
+        s.detailNodeId = 'cat-' + mapKey(s.detailNodeId.slice(4));
+      }
+    });
+  }
+
+  function renameCategory(oldPath, newName) {
+    var leaf = R.cleanCat(newName);
+    if (!leaf) return false;
+    if (leaf.indexOf('/') >= 0) { notice('分类名不能包含「/」（层级请用「移动」）', true); return false; }
+    var parent = R.catParent(oldPath);
+    var cat = parent ? parent + '/' + leaf : leaf;
+    if (cat === oldPath) return false;
+    if (data().cats.indexOf(cat) >= 0) { notice('分类「' + cat + '」已存在', true); return false; }
+    migrateSubtree(oldPath, cat);
     touch();
     return true;
   }
 
-  function deleteCategory(name) {
+  // 移动到新的父分类（'' = 顶级）；整棵子树随迁，禁止移入自身或后代（防循环）。
+  function moveCategory(cat, newParent) {
+    if (newParent && R.catWithin(newParent, cat)) { notice('不能移动到它自己或它的子分类里', true); return false; }
+    var target = newParent ? newParent + '/' + R.catLeaf(cat) : R.catLeaf(cat);
+    if (target === cat) return false;
+    if (data().cats.indexOf(target) >= 0) { notice('分类「' + target + '」已存在', true); return false; }
+    migrateSubtree(cat, target);
+    if (newParent) expandedCats[newParent] = true;
+    touch();
+    return true;
+  }
+
+  function deleteCategory(path) {
     var d = data();
-    d.cats = d.cats.filter(function (cat) { return cat !== name; });
+    d.cats = d.cats.filter(function (cat) { return !R.catWithin(cat, path); });
     getData().cats = d.cats;
-    d.notes.forEach(function (note) { if (note.category === name) note.category = ''; });
-    if (activeCat === name) activeCat = '';
-    delete expandedCats[name];
+    d.notes.concat(d.trash).forEach(function (note) {
+      if (R.catWithin(note.category, path)) note.category = '';
+    });
+    if (R.catWithin(activeCat, path)) activeCat = '';
+    Object.keys(expandedCats).forEach(function (key) {
+      if (R.catWithin(key, path)) delete expandedCats[key];
+    });
     patchGraphState(function (s) {
-      var key = 'c:' + name;
+      var prefix = 'c:' + path;
+      function gone(k) { return k === prefix || k.indexOf(prefix + '/') === 0; }
       if (Array.isArray(s.kinds)) {
-        s.kinds = s.kinds.filter(function (k) { return k !== key; });
+        s.kinds = s.kinds.filter(function (k) { return !gone(k); });
         if (!s.kinds.length) s.kinds = null;   // 勾选集因删除变空：回落「全部」，避免空图
       }
-      if (s.detailNodeId === 'cat-' + key) s.detailNodeId = null;
+      if (typeof s.detailNodeId === 'string' && s.detailNodeId.indexOf('cat-') === 0 &&
+          gone(s.detailNodeId.slice(4))) s.detailNodeId = null;
     });
     touch();
   }
@@ -648,7 +708,8 @@ window.LifeNotepaper = (function () {
     var query = search.trim().toLowerCase();
     return d.notes.filter(function (note) {
       if (activeCat === UNCATEGORIZED && note.category) return false;
-      if (activeCat && activeCat !== UNCATEGORIZED && note.category !== activeCat) return false;
+      // 选中分类 = 整棵子树聚合（文件管理器语义）：含自身与所有后代分类的便签。
+      if (activeCat && activeCat !== UNCATEGORIZED && !R.catWithin(note.category, activeCat)) return false;
       if (!query) return true;
       var haystack = (note.title + ' ' + R.buildPreview(note.content) + ' ' + note.content).toLowerCase();
       return haystack.indexOf(query) >= 0;
@@ -752,12 +813,21 @@ window.LifeNotepaper = (function () {
     if (listObserver) { listObserver.disconnect(); listObserver = null; }
     updateCount();
     var d = data();
+    // 计数：侧栏显示子树聚合（父分类含所有后代便签）。
     var counts = {};
     d.notes.forEach(function (note) {
-      var key = note.category || UNCATEGORIZED;
-      counts[key] = (counts[key] || 0) + 1;
+      if (!note.category) {
+        counts[UNCATEGORIZED] = (counts[UNCATEGORIZED] || 0) + 1;
+        return;
+      }
+      var prefix = '';
+      R.catSegments(note.category).forEach(function (seg) {
+        prefix = prefix ? prefix + '/' + seg : seg;
+        counts[prefix] = (counts[prefix] || 0) + 1;
+      });
     });
-    function catGroupHtml(key, label, count, named) {
+    var ordered = R.orderedCats(d.cats);
+    function catGroupHtml(key, label, count, named, depth) {
       var open = !!expandedCats[key];
       var rows = '';
       if (open) {
@@ -766,9 +836,9 @@ window.LifeNotepaper = (function () {
           if (key === UNCATEGORIZED) return !note.category;
           return note.category === key;
         });
-        var ordered = sortNotes(list.filter(function (note) { return note.pinned; }))
+        var orderedNotes = sortNotes(list.filter(function (note) { return note.pinned; }))
           .concat(sortNotes(list.filter(function (note) { return !note.pinned; })));
-        rows = ordered.map(function (note) {
+        rows = orderedNotes.map(function (note) {
           return '<div class="np-cat-note" draggable="true" data-np-row-id="' + note.id +
             '" role="button" tabindex="0" aria-label="打开花笺 ' + esc(R.displayTitle(note)) + '">' +
             (note.pinned ? '<span class="np-cat-note-pin" aria-hidden="true">📌</span>' : '') +
@@ -780,11 +850,11 @@ window.LifeNotepaper = (function () {
         '<span class="np-cat-dot" style="background:' + (named ? catColor(key) : 'var(--muted)') + '" aria-hidden="true"></span>';
       return '<div class="np-cat-group"' + (key === '' ? '' : ' data-cat-drop="' + esc(key) + '"') + '>' +
         '<div class="np-cat' + (activeCat === key ? ' is-active' : '') + '" data-cat="' + esc(key) + '"' +
-        (named ? ' data-cat-named="' + esc(key) + '"' : '') + ' role="button" tabindex="0">' +
+        (named ? ' data-cat-named="' + esc(key) + '"' : '') + ' style="--np-depth:' + depth + '" role="button" tabindex="0">' +
         '<button type="button" class="np-cat-toggle" data-cat-toggle="' + esc(key) + '" aria-expanded="' + open +
         '" aria-label="' + (open ? '收起' : '展开') + esc(label) + '列表">▸</button>' +
         dot +
-        '<span class="np-cat-name">' + esc(label) + '</span>' +
+        '<span class="np-cat-name"' + (named ? ' title="' + esc(key) + '"' : '') + '>' + esc(label) + '</span>' +
         '<span class="np-cat-count">' + count + '</span>' +
         (named ? '<button type="button" class="np-cat-more" data-cat-more="' + esc(key) +
           '" aria-label="管理分类 ' + esc(label) + '" title="管理分类">⋯</button>' : '') +
@@ -792,9 +862,17 @@ window.LifeNotepaper = (function () {
         (open ? '<div class="np-cat-notes">' + rows + '</div>' : '') +
         '</div>';
     }
-    var cats = catGroupHtml('', '全部', d.notes.length, false) +
-      catGroupHtml(UNCATEGORIZED, '未分类', counts[UNCATEGORIZED] || 0, false);
-    d.cats.forEach(function (cat) { cats += catGroupHtml(cat, cat, counts[cat] || 0, true); });
+    var cats = catGroupHtml('', '全部', d.notes.length, false, 0) +
+      catGroupHtml(UNCATEGORIZED, '未分类', counts[UNCATEGORIZED] || 0, false, 0);
+    // DFS 平铺 + 缩进：祖先收起时整棵子树隐藏；子分类行紧跟父分类的便签行之后。
+    ordered.forEach(function (cat) {
+      var p = R.catParent(cat);
+      while (p) {
+        if (!expandedCats[p]) return;
+        p = R.catParent(p);
+      }
+      cats += catGroupHtml(cat, R.catLeaf(cat), counts[cat] || 0, true, R.catSegments(cat).length - 1);
+    });
     box.innerHTML =
       '<div class="np-layout">' +
       '  <aside class="np-side">' +
@@ -835,6 +913,8 @@ window.LifeNotepaper = (function () {
       var btn = event.target.closest('[data-cat]');
       if (!btn) return;
       activeCat = btn.getAttribute('data-cat');
+      // 点选分类自动展开其子树（文件管理器语义），子分类行随即可见。
+      if (activeCat && activeCat !== UNCATEGORIZED) expandedCats[activeCat] = true;
       renderList();
     });
     catsBox.addEventListener('keydown', function (event) {
@@ -894,20 +974,39 @@ window.LifeNotepaper = (function () {
 
   function categoryMenu(cat, x, y) {
     openMenu(x, y, [
+      { label: '新建子分类', run: function () { newCategoryDialog(cat); } },
       { label: '重命名分类', run: function () { renameCategoryDialog(cat); } },
+      { label: '移动到…', run: function () { moveCategoryMenu(cat, x, y); } },
       { label: '管理分类', run: function () { showView('cats'); } },
-      { label: '删除分类（便签移入未分类）', danger: true, run: function () { deleteCategoryDialog(cat); } }
+      { label: '删除分类（含子分类，便签移入未分类）', danger: true, run: function () { deleteCategoryDialog(cat); } }
     ]);
   }
 
-  function newCategoryDialog(afterCreate) {
+  // 移动目标挑选：顶级 + 所有分类（自身与后代除外），DFS 缩进呈现层级。
+  function moveCategoryMenu(cat, x, y) {
+    var items = [{ label: '顶级（根目录）', active: !R.catParent(cat), run: function () {
+      if (moveCategory(cat, '')) refreshCurrentView();
+    } }];
+    R.orderedCats(data().cats).forEach(function (target) {
+      if (R.catWithin(target, cat)) return;
+      var indent = new Array(R.catSegments(target).length).join('　');
+      items.push({ label: indent + R.catLeaf(target), active: R.catParent(cat) === target, run: function () {
+        if (moveCategory(cat, target)) refreshCurrentView();
+      } });
+    });
+    openMenu(x, y, items);
+  }
+
+  function newCategoryDialog(parent, afterCreate) {
     openDialog({
-      title: '新建分类',
-      input: { placeholder: '分类名（最多 40 字）', maxLength: 40 },
+      title: parent ? '在「' + R.catLeaf(parent) + '」下新建子分类' : '新建分类',
+      input: { placeholder: '分类名（每级最多 40 字）', maxLength: 40 },
       confirmLabel: '创建',
       onConfirm: function (value) {
-        if (!addCategory(value)) return;
-        if (afterCreate) afterCreate(R.cleanCat(value));
+        var cat = addCategory(value, parent || '');
+        if (!cat) return;
+        if (parent) expandedCats[parent] = true;
+        if (afterCreate) afterCreate(cat);
         refreshCurrentView();
       }
     });
@@ -916,7 +1015,7 @@ window.LifeNotepaper = (function () {
   function renameCategoryDialog(cat) {
     openDialog({
       title: '重命名分类',
-      input: { value: cat, maxLength: 40 },
+      input: { value: R.catLeaf(cat), maxLength: 40 },
       confirmLabel: '保存',
       onConfirm: function (value) {
         if (renameCategory(cat, value)) refreshCurrentView();
@@ -925,10 +1024,13 @@ window.LifeNotepaper = (function () {
   }
 
   function deleteCategoryDialog(cat) {
-    var count = data().notes.filter(function (note) { return note.category === cat; }).length;
+    var d = data();
+    var subCats = d.cats.filter(function (c) { return c !== cat && R.catWithin(c, cat); }).length;
+    var count = d.notes.filter(function (note) { return R.catWithin(note.category, cat); }).length;
     openDialog({
-      title: '删除分类「' + cat + '」',
-      message: count ? '其中的 ' + count + ' 张便签会移入「未分类」，不会被删除。' : '这个分类是空的，可以放心删除。',
+      title: '删除分类「' + R.catLeaf(cat) + '」',
+      message: (subCats ? '它的 ' + subCats + ' 个子分类会一并删除。' : '') +
+        (count ? '其中的 ' + count + ' 张便签会移入「未分类」，不会被删除。' : '这个分类（含子分类）没有便签，可以放心删除。'),
       confirmLabel: '删除', danger: true,
       onConfirm: function () {
         deleteCategory(cat);
@@ -949,12 +1051,15 @@ window.LifeNotepaper = (function () {
       var key = note.category || UNCATEGORIZED;
       counts[key] = (counts[key] || 0) + 1;
     });
-    var rows = d.cats.map(function (cat) {
-      return '<div class="np-catrow" data-catrow="' + esc(cat) + '">' +
+    var rows = R.orderedCats(d.cats).map(function (cat) {
+      var depth = R.catSegments(cat).length - 1;
+      return '<div class="np-catrow" data-catrow="' + esc(cat) + '" style="--np-depth:' + depth + '">' +
         '<span class="np-catrow-dot" style="background:' + catColor(cat) + '" aria-hidden="true"></span>' +
-        '<span class="np-catrow-name">' + esc(cat) + '</span>' +
+        '<span class="np-catrow-name" title="' + esc(cat) + '">' + esc(R.catLeaf(cat)) + '</span>' +
         '<span class="np-catrow-count">' + (counts[cat] || 0) + ' 笺</span>' +
+        '<button type="button" class="btn btn-sm" data-catrow-sub>＋子</button>' +
         '<button type="button" class="btn btn-sm" data-catrow-rename>重命名</button>' +
+        '<button type="button" class="btn btn-sm" data-catrow-move>移动</button>' +
         '<button type="button" class="btn btn-sm np-danger" data-catrow-del>删除</button>' +
         '</div>';
     }).join('');
@@ -966,7 +1071,7 @@ window.LifeNotepaper = (function () {
       '<div class="np-catrow is-fixed"><span class="np-catrow-dot np-catrow-dot-uncat" aria-hidden="true"></span>' +
       '<span class="np-catrow-name">未分类</span>' +
       '<span class="np-catrow-count">' + (counts[UNCATEGORIZED] || 0) + ' 笺</span></div>' +
-      (rows || '<p class="np-empty">还没有分类。点「＋ 新建分类」创建第一个分类；便签可拖拽或经「⋯」菜单移入分类。</p>') +
+      (rows || '<p class="np-empty">还没有分类。点「＋ 新建分类」创建第一个分类；分类可无限嵌套（「＋子」建子分类），便签可拖拽或经「⋯」菜单移入分类。</p>') +
       '</div>';
     box.querySelector('[data-np-back]').addEventListener('click', function () { showView('list'); });
     box.querySelector('[data-np-cat-new]').addEventListener('click', function () { newCategoryDialog(); });
@@ -974,7 +1079,13 @@ window.LifeNotepaper = (function () {
       var row = event.target.closest('[data-catrow]');
       if (!row) return;
       var cat = row.getAttribute('data-catrow');
-      if (event.target.closest('[data-catrow-rename]')) renameCategoryDialog(cat);
+      if (event.target.closest('[data-catrow-sub]')) newCategoryDialog(cat);
+      else if (event.target.closest('[data-catrow-rename]')) renameCategoryDialog(cat);
+      else if (event.target.closest('[data-catrow-move]')) {
+        var btn = event.target.closest('[data-catrow-move]');
+        var rect = btn.getBoundingClientRect();
+        moveCategoryMenu(cat, rect.left, rect.bottom + 4);
+      }
       else if (event.target.closest('[data-catrow-del]')) deleteCategoryDialog(cat);
     });
   }
@@ -1099,8 +1210,9 @@ window.LifeNotepaper = (function () {
     if (!note) return;
     var d = data();
     var moveSub = [{ label: '未分类', active: !note.category, run: function () { moveNote(id, UNCATEGORIZED); refreshCurrentView(); } }];
-    d.cats.forEach(function (cat) {
-      moveSub.push({ label: cat, active: note.category === cat, run: function () { moveNote(id, cat); refreshCurrentView(); } });
+    R.orderedCats(d.cats).forEach(function (cat) {
+      var indent = new Array(R.catSegments(cat).length).join('　');
+      moveSub.push({ label: indent + R.catLeaf(cat), active: note.category === cat, run: function () { moveNote(id, cat); refreshCurrentView(); } });
     });
     var colorSub = TILE_COLORS.map(function (color) {
       return {
@@ -1370,7 +1482,7 @@ window.LifeNotepaper = (function () {
       if (select.value === NEW_CATEGORY) {
         // 「＋ 新建分类…」：还原当前值，建好后直接移入新分类。
         select.value = noteNow.category;
-        newCategoryDialog(function (cat) { moveNote(id, cat); refreshCurrentView(); });
+        newCategoryDialog('', function (cat) { moveNote(id, cat); refreshCurrentView(); });
         return;
       }
       if (hooks.flushEditors) hooks.flushEditors();

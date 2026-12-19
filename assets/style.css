@@ -14039,6 +14039,8 @@ body.modal-open .np-modal {
   gap: 8px;
   width: 100%;
   padding: 7px 12px;
+  /* 树形层级缩进：--np-depth 由 JS 按分类路径深度注入（无限嵌套） */
+  padding-left: calc(12px + var(--np-depth, 0) * 14px);
   border: 1px solid transparent;
   border-radius: 10px;
   background: transparent;
@@ -14283,9 +14285,12 @@ body.modal-open .np-modal {
 .np-catrow {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   padding: 10px 14px;
   margin-bottom: 8px;
+  /* 管理页树形缩进（同侧栏 --np-depth 语义） */
+  margin-left: calc(var(--np-depth, 0) * 22px);
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--surface);

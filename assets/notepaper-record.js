@@ -2,7 +2,7 @@
  * 纯函数、node 可测，与 meal-record / lang-record 同一套约定。
  *
  * 「## 花笺」章节：
- *   - 分类：工作,生活
+ *   - 分类：工作,工作/项目A,生活（「/」分隔层级，无限嵌套；旧扁平名即顶级分类）
  *   - 偏好：字号=15 · 磁贴渲染=开
  *   ### 标题 · np-xxxx · 分类=工作 · 创建=2026-12-14 10:00 · 更新=2026-12-14 10:05 · 钉住=1 · 颜色=#f6f3ec
  *   - 内容：
@@ -45,9 +45,32 @@
     return max ? text.slice(0, max) : text;
   }
 
-  // 分类名进「- 分类：a,b」逗号清单：逗号 / 顿号一律替换成空格。
+  // 分类路径进「- 分类：a,b/c」逗号清单：逗号 / 顿号替换成空格；
+  // 「/」（含全角）分隔层级，无限嵌套，逐段清洗（每段 ≤40 字），空段丢弃。
   function cleanCat(value) {
-    return lineText(String(value == null ? '' : value).replace(/[,，]/g, ' '), CAT_MAX);
+    return String(value == null ? '' : value).split(/[/／]/).map(function (seg) {
+      return lineText(seg.replace(/[,，]/g, ' '), CAT_MAX);
+    }).filter(Boolean).join('/');
+  }
+
+  function catSegments(path) {
+    return String(path || '').split('/').filter(Boolean);
+  }
+
+  function catParent(path) {
+    const segs = catSegments(path);
+    segs.pop();
+    return segs.join('/');
+  }
+
+  function catLeaf(path) {
+    const segs = catSegments(path);
+    return segs.length ? segs[segs.length - 1] : '';
+  }
+
+  // path 是否等于 ancestor 或位于其子树内（ancestor 为空恒 false）。
+  function catWithin(path, ancestor) {
+    return !!ancestor && (path === ancestor || String(path || '').indexOf(ancestor + '/') === 0);
   }
 
   function validStamp(value) {
@@ -106,8 +129,29 @@
     const out = [];
     (Array.isArray(list) ? list : []).forEach(function (name) {
       const cat = cleanCat(name);
-      if (cat && out.indexOf(cat) < 0) out.push(cat);
+      if (!cat) return;
+      // 祖先链自动补全：手改文件 / 旧数据缺中间层也不丢树。
+      let prefix = '';
+      catSegments(cat).forEach(function (seg) {
+        prefix = prefix ? prefix + '/' + seg : seg;
+        if (out.indexOf(prefix) < 0) out.push(prefix);
+      });
     });
+    return out;
+  }
+
+  // DFS 序（兄弟保持注册顺序），祖先先于后代；侧栏 / 下拉 / 图谱共用。
+  function orderedCats(list) {
+    const cats = uniqueCats(list);
+    const out = [];
+    function walk(parent) {
+      cats.forEach(function (path) {
+        if (out.indexOf(path) >= 0 || catParent(path) !== parent) return;
+        out.push(path);
+        walk(path);
+      });
+    }
+    walk('');
     return out;
   }
 
@@ -140,10 +184,12 @@
       if (!note.deletedAt) note.deletedAt = note.updatedAt;
       return note;
     });
-    // 正文里出现过的分类自动注册：手改文件 / 旧文件缺「- 分类」行也不丢分组。
+    // 正文里出现过的分类自动注册（含祖先链）：手改文件 / 旧文件缺「- 分类」行也不丢树。
+    const all = data.cats.slice();
     data.notes.concat(data.trash).forEach(function (note) {
-      if (note.category && data.cats.indexOf(note.category) < 0) data.cats.push(note.category);
+      if (note.category) all.push(note.category);
     });
+    data.cats = uniqueCats(all);
     data.prefs = normalizePrefs(raw.prefs);
     return data;
   }
@@ -309,6 +355,11 @@
     newId: newId,
     nowStamp: nowStamp,
     cleanCat: cleanCat,
+    catSegments: catSegments,
+    catParent: catParent,
+    catLeaf: catLeaf,
+    catWithin: catWithin,
+    orderedCats: orderedCats,
     emptyData: emptyData,
     normalizeNote: normalizeNote,
     normalizePrefs: normalizePrefs,

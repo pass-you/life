@@ -3,13 +3,15 @@
  * 入口：NotepaperGraph.open({ data, renderMarkdown, onClose })
  *   data  当前花笺数据（state.notepaper，只读，不修改；回收站不入图）
  *
- * 分类：便签所属分类（含「未分类」），色 = MiCo 未知类别 hash 色；
- * 分类 = 方形根节点（社区聚簇中心），便签 = 圆形节点，边 = 「归属」。
- * 空分类也成根节点（孤立方形）；「未分类」根只在有未分类便签时出现。
- * 时间档：按便签 createdAt 过滤（分类根恒可见）；「最近一次」= 最新创建的
- * 便签（列表首位）及其分类根。
- * 详情卡：便签 = 标题+「花笺」徽标 / 钉住·分类 + 字数 / Markdown 正文 /
- * 创建·更新时间行；分类 = 标题+「分类」徽标 / 笺数 + 总字数 / 成员清单。
+ * 分类为路径式无限层级（「工作/项目A/子项」）：
+ * 分类 = 方形节点（顶级与子分类同形），边 = 父分类→子分类「包含」、分类→便签「归属」；
+ * 聚簇按顶级祖先（整棵树一个社区），色 = MiCo 未知类别 hash 色（按完整路径）。
+ * 空分类也成节点（孤立方形）；「未分类」根只在有未分类便签时出现。
+ * 筛选勾选父分类 = 整棵子树（kindMatches 前缀匹配，边界带「/」）。
+ * 时间档：按便签 createdAt 过滤（分类恒可见）；「最近一次」= 最新创建的
+ * 便签（列表首位）及其分类根与祖先链。
+ * 详情卡：便签 = 标题+「花笺」徽标 / 钉住·分类路径 + 字数 / Markdown 正文 /
+ * 创建·更新时间行；分类 = 标题+「分类」徽标 / 路径 / 子树笺数 + 总字数 / 成员清单。
  */
 (function (root) {
   'use strict';
@@ -28,35 +30,48 @@
   function buildGraph(data) {
     var R = root.NotepaperRecord;
     var nodes = [], links = [];
-    var cats = data.cats || [];
+    var ordered = R.orderedCats(data.cats || []);
     var notes = data.notes || [];
     var latestNote = null;   // 「最近一次」= 创建时间最新的便签
     notes.forEach(function (note) {
       if (!latestNote || note.createdAt > latestNote.createdAt) latestNote = note;
     });
-    var rootIndexOf = new Map();   // 分类名（''=未分类）→ 根节点 id
-    var rootCidOf = new Map();     // 根节点 id → 社区 id（布局聚簇用）
+    var rootIndexOf = new Map();   // 分类路径（''=未分类）→ 节点 id
+    var rootCidOf = new Map();     // 节点 id → 社区 id（按顶级祖先聚簇）
 
-    // 根节点 id 含分类名（cat-c:名称 / cat-u）：增删分类不再让其他根 id 位移，
-    // 图谱勾选状态 / 详情卡指针跨会话稳定；改名 / 删除由 notepaper.js 同步迁移。
-    function addRoot(name, cid) {
-      var id = 'cat-' + catKey(name);
-      rootIndexOf.set(name, id);
+    // 顶级祖先 → 社区 id：整棵分类树聚成一簇（文件管理器语义）。
+    var topCid = new Map();
+    ordered.forEach(function (path) {
+      var top = R.catSegments(path)[0];
+      if (!topCid.has(top)) topCid.set(top, topCid.size);
+    });
+
+    // 节点 id 含分类路径（cat-c:路径 / cat-u）：增删分类不再让其他节点 id 位移，
+    // 图谱勾选状态 / 详情卡指针跨会话稳定；改名 / 移动 / 删除由 notepaper.js 同步迁移。
+    function addRoot(path) {
+      var id = 'cat-' + catKey(path);
+      var top = path ? R.catSegments(path)[0] : '';
+      var cid = path ? topCid.get(top) : topCid.size;
+      rootIndexOf.set(path, id);
       rootCidOf.set(id, cid);
       nodes.push({
-        id: id, title: name || '未分类', kind: catKey(name),
+        id: id, title: path ? R.catLeaf(path) : '未分类', kind: catKey(path),
         isRoot: true, communityId: cid,
-        data: { category: name }
+        data: { category: path }
       });
       return id;
     }
-    cats.forEach(function (name, i) { addRoot(name, i); });
+    ordered.forEach(function (path) {
+      var id = addRoot(path);
+      var parent = R.catParent(path);
+      if (parent) links.push({ source: 'cat-' + catKey(parent), target: id, label: '包含' });
+    });
     var hasUncat = notes.some(function (note) { return !note.category; });
-    if (hasUncat) addRoot('', cats.length);
+    if (hasUncat) addRoot('');
 
     notes.forEach(function (note) {
       var rid = rootIndexOf.get(note.category);
-      if (rid == null) rid = addRoot(note.category, nodes.length);   // 兜底：分类列表缺项
+      if (rid == null) rid = addRoot(note.category);   // 兜底：分类列表缺项
       nodes.push({
         id: note.id, title: R.displayTitle(note), kind: catKey(note.category),
         isRoot: false, communityId: rootCidOf.get(rid),
@@ -74,21 +89,36 @@
     var esc = root.LifeGraph.esc;
     var raw = buildGraph(data);
 
-    // 类型表 = 分类表（未分类在前，与花笺列表侧栏同序）。
-    var kindKeys = [UNCAT_KEY].concat((data.cats || []).map(function (name) { return 'c:' + name; }));
+    // 类型表 = 分类表（DFS 序，未分类在前）；label 用完整路径区分同名子分类。
+    var ordered = R.orderedCats(data.cats || []);
+    var kindKeys = [UNCAT_KEY].concat(ordered.map(function (path) { return 'c:' + path; }));
     var kinds = kindKeys.map(function (key) {
       var label = catLabel(key);
       return { key: key, label: label, color: root.LifeGraph.hashColor(label), weight: 1 };
     });
 
-    function notesOf(name) {
-      return (data.notes || []).filter(function (note) { return (note.category || '') === name; });
+    // 子树聚合：分类自身 + 所有后代分类的便签。
+    function notesOf(path) {
+      return (data.notes || []).filter(function (note) {
+        return path ? R.catWithin(note.category || '', path) : !note.category;
+      });
+    }
+    function subCatCount(path) {
+      return ordered.filter(function (c) { return c !== path && R.catWithin(c, path); }).length;
     }
 
     return root.LifeGraph.open({
       storageKey: 'notepaper_graph_state',
       eyebrow: '花笺', title: '花笺图谱', canvasLabel: '花笺关系网络图',
       kinds: kinds, kindMenuLabel: '分类',
+      // 勾选父分类 = 整棵子树可见（前缀匹配带「/」边界，「工作」不误配「工作坊」）。
+      kindMatches: function (kind, selected) {
+        var hit = false;
+        selected.forEach(function (k) {
+          if (kind === k || kind.indexOf(k + '/') === 0) hit = true;
+        });
+        return hit;
+      },
       buildGraph: function () { return raw; },
       nodeColor: function (n, kindColor) { return kindColor(n.kind); },
       timeVisible: function (n, t, windowMs) {
@@ -102,7 +132,10 @@
         return !(created !== null && created < Date.now() - windowMs);
       },
       tipMeta: function (n) {
-        if (n.isRoot) return '分类 · ' + notesOf(n.data.category).length + ' 笺';
+        if (n.isRoot) {
+          var path = n.data.category;
+          return '分类 · ' + (path || '未分类') + ' · ' + notesOf(path).length + ' 笺';
+        }
         var note = n.data.note;
         return (note.pinned ? '钉住 · ' : '') + '花笺 · ' + (note.category || '未分类');
       },
@@ -118,12 +151,15 @@
           '<span style="width:92%"></span><span style="width:84%"></span><span style="width:68%"></span></div>' +
           '</div>';
         if (n.isRoot) {
-          var list = notesOf(n.data.category);
+          var path = n.data.category;
+          var list = notesOf(path);
           var chars = list.reduce(function (sum, note) { return sum + R.countChars(note.content); }, 0);
+          var subs = path ? subCatCount(path) : 0;
           return head +
             '<div class="graph-detail-statusrow">' +
-            '<span class="graph-detail-cd">' + list.length + ' 笺</span>' +
-            '<span class="graph-detail-percent">共 ' + chars + ' 字</span></div>' + body;
+            '<span class="graph-detail-cd">' + list.length + ' 笺' + (subs ? ' · ' + subs + ' 个子分类' : '') + '</span>' +
+            '<span class="graph-detail-percent">共 ' + chars + ' 字</span></div>' +
+            (path && path.indexOf('/') >= 0 ? '<p class="graph-detail-time">' + esc(path) + '</p>' : '') + body;
         }
         var note = n.data.note;
         return head +
@@ -134,10 +170,12 @@
       },
       detailSource: function (n) {
         if (!n.isRoot) return n.data.note.content;
-        var list = notesOf(n.data.category);
+        var path = n.data.category;
+        var list = notesOf(path);
         if (!list.length) return '';
         return list.map(function (note) {
-          return '- ' + (note.pinned ? '📌 ' : '') + R.displayTitle(note);
+          var rel = path ? (note.category === path ? '' : note.category.slice(path.length + 1)) : '';
+          return '- ' + (note.pinned ? '📌 ' : '') + R.displayTitle(note) + (rel ? '（' + rel + '）' : '');
         }).join('\n');
       },
       statsText: function (s) {

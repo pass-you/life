@@ -863,7 +863,10 @@
     /* ----- 过滤语义（时间档的具体含义由适配器定义） ----- */
 
     function kindVisible(n) {
-      return selectedKinds === null || selectedKinds.has(n.kind);
+      if (selectedKinds === null) return true;
+      // 适配器可给子树语义（花笺：勾选父分类 = 整棵子树）；默认精确匹配。
+      if (adapter.kindMatches) return adapter.kindMatches(n.kind, selectedKinds);
+      return selectedKinds.has(n.kind);
     }
     function timeVisible(n) {
       return filterTime === 'all' || adapter.timeVisible(n, filterTime, TIME_MS[filterTime]);
