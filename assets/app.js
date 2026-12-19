@@ -2150,7 +2150,13 @@
       onChange: markDirty,
       notice: setNotice,
       hash: sha256Hex,
-      onClose: function () { refreshBookEntry(); }
+      onClose: function () { refreshBookEntry(); },
+      openSettings: function () {
+        // Fushi 模块内「设置」导航 → 全站设置页 Fushi 栏目（全站只有三个设置入口）。
+        openSettings();
+        const btn = document.querySelector('.settings-modal [data-tab="fushi"]');
+        if (btn) btn.click();
+      }
     };
   }
 
@@ -9428,7 +9434,8 @@
     if (window.LifeFushi) return Promise.resolve();
     if (fushiLoadTask) return fushiLoadTask;
     const files = ['assets/fushi-dict.js', 'assets/fushi-reader.js',
-      'assets/fushi-video.js', 'assets/fushi-srs.js', 'assets/fushi.js'];
+      'assets/fushi-video.js', 'assets/fushi-srs.js',
+      'assets/fushi-manga.js', 'assets/fushi-music.js', 'assets/fushi.js'];
     fushiLoadTask = files.reduce(function (chain, src) {
       return chain.then(function () {
         return new Promise(function (resolve, reject) {
@@ -19093,7 +19100,8 @@
       link.remove();
       setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
 
-      if (!isCopy && !fileName) fileName = name;
+      // 导出名（带日期）绝不回写 fileName：媒体库目录 <MD名>.ebooks/.music 跟随
+      // fileName，回写会让已入库文件全部 404（未连接状态导出一次即触发的缺陷）。
       const stats = countData();
       setNotice((isCopy ? '已下载副本 ' : '已导出 ') + name + ' · ' +
         stats.years + ' 年 · ' + stats.days + ' 天记录' + missingNote, false);

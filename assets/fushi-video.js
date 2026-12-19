@@ -136,6 +136,7 @@
   async function open(item) {
     close();
     const token = openSeq;
+    const openedAt = Date.now();
     if (!root.BookLocal || !item) return null;
     const src = await root.BookLocal.mediaSrc(item);
     if (token !== openSeq) return null;
@@ -336,6 +337,19 @@
       const msg = err && err.code === 4 ? '浏览器不支持该视频编码（建议 MP4/H.264 或 WebM）' : '视频加载失败';
       notice(msg, true);
     });
+    // 字幕 overlay 点词即查（原版：点画面字幕上的词直接弹词典）。
+    subEl.addEventListener('click', function (event) {
+      if (!root.FushiDict) return;
+      const text = subEl.textContent || '';
+      const rect = subEl.getBoundingClientRect();
+      const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width)));
+      const word = pickWord(text, Math.floor(ratio * text.length));
+      if (!word) return;
+      root.FushiDict.openPopup({
+        text: word, sentence: text, source: state.item.title,
+        x: event.clientX, y: event.clientY
+      });
+    });
 
     /* ---- 工具栏 ---- */
     layer.querySelector('[data-fv-close]').addEventListener('click', closePlayer);
@@ -451,6 +465,9 @@
     function closePlayer() {
       if (state.closed) return;
       state.closed = true;
+      if (root.FushiSrs && root.FushiSrs.logMinutes) {
+        root.FushiSrs.logMinutes('w', Math.max(1, (Date.now() - openedAt) / 60000));
+      }
       clearTimeout(state.progressTimer);
       persistProgress();
       document.removeEventListener('keydown', onKey, true);

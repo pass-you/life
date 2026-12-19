@@ -191,6 +191,7 @@
     if (!root || !root.BookLocal || !item || !item.hash) return null;
     close();
     const token = openSeq;
+    const openedAt = Date.now();
     hooks = hooks || {};
     const file = await BookLocal.bookFile(item);
     if (token !== openSeq) return null;
@@ -591,7 +592,7 @@
           '<p class="settings-hint">这本 EPUB 自带逐句音频（media overlay），播放时自动高亮跟读。</p>';
       }
       if (!audio) {
-        html += '<p class="fushi-side-empty">还没有绑定有声书。到 Fushi「有声」页导入音频并绑定这本书，再回来标记同步点。</p>';
+        html += '<p class="fushi-side-empty">还没有绑定有声书。到「书架 → 导入书籍」同时选择音频文件（或在导入对话框补选音频），再回来标记同步点。</p>';
       } else {
         html += '<div class="fushi-audio-bar">' +
           '<button type="button" class="btn btn-sm btn-primary" data-fr-audio-toggle>' + (playing ? '⏸ 暂停' : '▶ 播放') + '</button>' +
@@ -698,6 +699,10 @@
     function closeReader() {
       if (state.closed) return;
       state.closed = true;
+      // 阅读分钟打卡（首页「今日」口径；不足 1 分钟按 1 分钟计）。
+      if (root.FushiSrs && root.FushiSrs.logMinutes) {
+        root.FushiSrs.logMinutes('m', Math.max(1, (Date.now() - openedAt) / 60000));
+      }
       if (state.progressTimer) {
         clearTimeout(state.progressTimer);
         state.progressTimer = 0;

@@ -431,8 +431,11 @@
     layer.innerHTML =
       '<div class="fushi-pop-head">' +
       '<span class="fushi-pop-query">' + esc(ctx.text) + '</span>' +
+      '<span class="fushi-pop-tools">' +
+      '<button type="button" class="fushi-pop-tool" data-pop-fav aria-label="收藏这个词" aria-pressed="false">☆</button>' +
+      '<button type="button" class="fushi-pop-tool" data-pop-speak aria-label="朗读">🔊</button>' +
       '<button type="button" class="fushi-pop-close" aria-label="关闭查词">×</button>' +
-      '</div>' +
+      '</span></div>' +
       '<div class="fushi-pop-body"><p class="fushi-pop-loading">查询中…</p></div>';
     document.body.appendChild(layer);
     popup = layer;
@@ -445,6 +448,22 @@
     layer.style.left = left + 'px';
     layer.style.top = top + 'px';
     layer.querySelector('.fushi-pop-close').addEventListener('click', closePopup);
+    // ☆ 收藏（原版查词弹窗收藏词，随 MD 同步）。
+    const favBtn = layer.querySelector('[data-pop-fav]');
+    function paintFav() {
+      const on = root.FushiSrs && root.FushiSrs.isFav && root.FushiSrs.isFav(ctx.text);
+      favBtn.textContent = on ? '★' : '☆';
+      favBtn.classList.toggle('is-on', !!on);
+      favBtn.setAttribute('aria-pressed', String(!!on));
+    }
+    paintFav();
+    favBtn.addEventListener('click', function () {
+      if (!root.FushiSrs || !root.FushiSrs.toggleFav) return;
+      const on = root.FushiSrs.toggleFav(ctx.text, '');
+      paintFav();
+      notice(on ? '已收藏「' + ctx.text + '」' : '已取消收藏');
+    });
+    layer.querySelector('[data-pop-speak]').addEventListener('click', function () { speak(ctx.text); });
 
     let res;
     try { res = await lookup(ctx.text); }
@@ -470,13 +489,14 @@
         (entry.reading && entry.reading !== entry.word ? '<span class="fushi-pop-reading">' + esc(entry.reading) + '</span>' : '') +
         '<button type="button" class="fushi-pop-speak" data-speak="' + esc(entry.word) + '" aria-label="朗读">🔊</button>' +
         '</div>' +
-        (entry.reasons && entry.reasons.length ? '<p class="fushi-pop-reason">还原：' + esc(entry.reasons.join(' + ')) + '</p>' : '') +
+        (entry.reasons && entry.reasons.length ? '<div class="fushi-pop-chain">' +
+          entry.reasons.map(function (reason) { return '<span>' + esc(reason) + '</span>'; }).join('') + '</div>' : '') +
         '<ul class="fushi-pop-defs">' + entry.defs.slice(0, 6).map(function (def) {
           return '<li>' + esc(def) + '</li>';
         }).join('') + '</ul>' +
         (entry.ex && entry.ex.length ? '<p class="fushi-pop-ex">' + esc(entry.ex[0].ja) +
           (entry.ex[0].zh ? '<span>' + esc(entry.ex[0].zh) + '</span>' : '') + '</p>' : '') +
-        '<div class="fushi-pop-meta"><span>' + esc(entry.source) + '</span>' +
+        '<div class="fushi-pop-meta"><span class="fushi-pop-src-tag">' + esc(entry.source) + '</span>' +
         '<button type="button" class="btn btn-sm btn-primary" data-mine="' + i + '">＋ 制卡</button></div>' +
         '</div>';
     });

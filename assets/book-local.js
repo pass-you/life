@@ -20,7 +20,7 @@
   const BOOK_EXTS = ['epub', 'pdf', 'mobi', 'azw3', 'fb2', 'cbz', 'txt', 'md'];
   // Fushi 沉浸学习复用同一套存储：视频 / 有声 / 字幕 / Yomitan 词典 zip 也按哈希入库。
   const MEDIA_EXTS = ['mp4', 'webm', 'mov', 'm4v', 'mkv', 'mp3', 'm4a', 'aac',
-    'flac', 'ogg', 'opus', 'wav', 'srt', 'vtt', 'ass', 'zip'];
+    'flac', 'ogg', 'opus', 'wav', 'srt', 'vtt', 'ass', 'zip', 'lrc'];
   const ALL_EXTS = BOOK_EXTS.concat(MEDIA_EXTS);
   const BOOK_MIME = {
     epub: 'application/epub+zip', pdf: 'application/pdf',
@@ -32,7 +32,7 @@
     mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac',
     flac: 'audio/flac', ogg: 'audio/ogg', opus: 'audio/ogg', wav: 'audio/wav',
     srt: 'application/x-subrip', vtt: 'text/vtt', ass: 'text/x-ssa',
-    zip: 'application/zip'
+    zip: 'application/zip', lrc: 'text/plain'
   };
   const NAME_RE = new RegExp('^[0-9a-f]{16}\\.(' + ALL_EXTS.join('|') + '|jpg|png|webp)$');
   const MAX_DOWNLOAD = 200 * 1024 * 1024; // 与桥 dataUrl 传输能力一致的硬上限

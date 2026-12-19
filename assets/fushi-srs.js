@@ -1,9 +1,10 @@
-/* fushi-srs.js —— Fushi 制卡 + SM-2 复习 + 学习统计 + Anki 导出
+/* fushi-srs.js —— Fushi 制卡 + SM-2 复习 + 牌组 + 热力图 + Anki 导出
  *
+ * 界面对照原版复习页：牌组卡（新卡/到期/总量 + 复习这个牌组）+ 学习热力图 +
+ * 未来 7 天到期；答题页左词头/原句/来源、右释义，四档评分（重来/困难/良好/简单）。
  * 卡片存 MD「## Fushi」### 卡片（fushi-record.js 编解码），SM-2 与语言学习同口径。
- * 制卡入口：阅读器选词 / 查词弹窗 / 视频字幕整句 / 查词页手动。
- * 复习：到期卡队列，忘了(1) / 模糊(3) / 认识(4)；每日新卡上限在设置调。
- * 导出：AnkiConnect（addNotes，需 Anki 开 AnkiConnect 并放行本站来源）或 TSV 文本。
+ * 制卡入口：阅读器选词 / 查词弹窗 / 视频字幕整句 / 查词页 / 游戏台词 / 歌词。
+ * 导出：AnkiConnect（addNotes）或 TSV 文本。
  */
 (function (root, factory) {
   const api = factory(root);
@@ -53,16 +54,60 @@
     const d = data();
     if (!d) return;
     const day = today();
-    if (!d.days[day]) d.days[day] = { n: 0, r: 0, l: 0 };
-    d.days[day][field] += 1;
+    if (!d.days[day]) d.days[day] = { n: 0, r: 0, l: 0, m: 0, w: 0 };
+    d.days[day][field] = (d.days[day][field] || 0) + 1;
     changed();
     if (cfg && cfg.onStats) cfg.onStats();
   }
-  function logLookup() { bump('l'); }
+
+  // 查词打卡 + 历史记录（原版查词历史）。
+  function logLookup(text) {
+    bump('l');
+    const d = data();
+    if (!d || !text) return;
+    const t = root.FushiRecord.lineText(text, 60);
+    d.history = d.history.filter(function (h) { return h.t !== t; });
+    d.history.push({ t: t, d: today() });
+    if (d.history.length > 200) d.history = d.history.slice(-200);
+    changed();
+  }
+
+  // 阅读 / 观看分钟打卡（首页「今日」与热力图口径）。
+  function logMinutes(field, minutes) {
+    const d = data();
+    if (!d || (field !== 'm' && field !== 'w')) return;
+    const n = Math.round(minutes);
+    if (!Number.isFinite(n) || n <= 0) return;
+    const day = today();
+    if (!d.days[day]) d.days[day] = { n: 0, r: 0, l: 0, m: 0, w: 0 };
+    d.days[day][field] = Math.min(1440, (d.days[day][field] || 0) + n);
+    changed();
+    if (cfg && cfg.onStats) cfg.onStats();
+  }
+
+  // 收藏词（原版查词弹窗 ☆）。返回收藏后状态。
+  function toggleFav(word, reading) {
+    const d = data();
+    if (!d || !word) return false;
+    const w = root.FushiRecord.lineText(word, 60);
+    const r = root.FushiRecord.lineText(reading || '', 60);
+    const at = d.favs.findIndex(function (f) { return f.w === w; });
+    if (at >= 0) { d.favs.splice(at, 1); changed(); return false; }
+    d.favs.push({ w: w, r: r, d: today() });
+    if (d.favs.length > 500) d.favs = d.favs.slice(-500);
+    changed();
+    return true;
+  }
+  function isFav(word) {
+    const d = data();
+    if (!d || !word) return false;
+    const w = root.FushiRecord.lineText(word, 60);
+    return d.favs.some(function (f) { return f.w === w; });
+  }
 
   /* ---------------- 制卡 ---------------- */
 
-  // payload: { word, reading, defs[], sentence, source, sentenceOnly }
+  // payload: { word, reading, defs[], sentence, source, sentenceOnly, deck }
   function mine(payload) {
     const d = data();
     if (!d) return false;
@@ -72,6 +117,7 @@
     if (!word && sentence) word = sentence.slice(0, 40); // 整句卡：句首做正面
     if (!word) { notice('没有可制卡的内容', true); return false; }
     const id = root.FushiRecord.cardId(word, reading);
+    const deck = root.FushiRecord.lineText(payload.deck || '', 60) || 'Default';
     if (d.cards[id]) {
       // 已存在：补语境不重置进度。
       const card = d.cards[id];
@@ -85,10 +131,11 @@
       s: sentence,
       tr: root.FushiRecord.lineText(defs, 300),
       src: root.FushiRecord.lineText(payload.source || '', 120),
+      deck: deck,
       added: today()
     };
     bump('n');
-    notice('已制卡「' + word + '」，今天复习');
+    notice('「' + word + '」已制卡 · ' + deck + '，今天复习');
     return true;
   }
 
@@ -99,10 +146,36 @@
     changed();
   }
 
+  /* ---------------- 牌组 ---------------- */
+
+  function decks() {
+    const d = data();
+    const map = new Map();
+    if (d) {
+      Object.keys(d.cards).forEach(function (id) {
+        const c = d.cards[id];
+        const name = c.deck || 'Default';
+        let g = map.get(name);
+        if (!g) { g = { name: name, total: 0, due: 0, fresh: 0 }; map.set(name, g); }
+        g.total += 1;
+        if (c.due <= today()) {
+          if (c.reps === 0 && c.iv === 0) g.fresh += 1;
+          else g.due += 1;
+        }
+      });
+    }
+    if (!map.has('Default')) map.set('Default', { name: 'Default', total: 0, due: 0, fresh: 0 });
+    return Array.from(map.values()).sort(function (a, b) {
+      if (a.name === 'Default') return -1;
+      if (b.name === 'Default') return 1;
+      return a.name.localeCompare(b.name);
+    });
+  }
+
   /* ---------------- 复习队列 ---------------- */
 
-  // 到期卡（含今天新卡），新卡按每日上限截断；返回 [{id, card, isNew}]。
-  function dueQueue() {
+  // 到期卡（含今天新卡），新卡按每日上限截断；deck 为空时全部牌组。
+  function dueQueue(deck) {
     const d = data();
     if (!d) return [];
     const t = today();
@@ -111,6 +184,7 @@
     const fresh = [];
     Object.keys(d.cards).forEach(function (id) {
       const card = d.cards[id];
+      if (deck && (card.deck || 'Default') !== deck) return;
       if (card.due > t) return;
       if (card.reps === 0 && card.iv === 0 && card.added === t) fresh.push({ id: id, card: card, isNew: true });
       else due.push({ id: id, card: card, isNew: card.reps === 0 });
@@ -141,10 +215,106 @@
     };
   }
 
-  /* ---------------- 复习界面（渲染进 Fushi 外壳「复习」页） ---------------- */
+  /* ---------------- 复习页：牌组列表 + 热力图（原版布局） ---------------- */
 
-  function renderReview(box) {
-    const queue = dueQueue();
+  function heatmapHtml() {
+    const d = data();
+    const days = (d && d.days) || {};
+    // 近 12 周（84 天），列 = 周，行 = 周一到周日。
+    const cells = [];
+    const now = new Date();
+    now.setHours(0, 0, 0, 0);
+    const dow = (now.getDay() + 6) % 7; // 周一=0
+    const start = new Date(now.getTime() - (83 + dow) * 86400000);
+    let max = 1;
+    for (let i = 0; i < 84 + dow + 1; i += 1) {
+      const day = new Date(start.getTime() + i * 86400000);
+      if (day > now) break;
+      const key = root.FushiRecord.dayKey(day.getTime());
+      const rec = days[key];
+      const n = rec ? rec.n + rec.r : 0;
+      if (n > max) max = n;
+      cells.push({ key: key, n: n });
+    }
+    const level = function (n) {
+      if (!n) return 0;
+      const ratio = n / max;
+      return ratio > 0.75 ? 4 : ratio > 0.5 ? 3 : ratio > 0.25 ? 2 : 1;
+    };
+    return '<div class="fushi-heatmap" role="img" aria-label="近三个月学习热力图">' +
+      cells.map(function (cell) {
+        return '<span class="fushi-heat-cell lv' + level(cell.n) + '" title="' + cell.key + ' · ' + cell.n + ' 张"></span>';
+      }).join('') + '</div>' +
+      '<p class="fushi-heat-legend">少 <span class="fushi-heat-cell lv0"></span><span class="fushi-heat-cell lv1"></span><span class="fushi-heat-cell lv2"></span><span class="fushi-heat-cell lv3"></span><span class="fushi-heat-cell lv4"></span> 多</p>';
+  }
+
+  function next7Html() {
+    const d = data();
+    if (!d) return '';
+    const rows = [];
+    for (let i = 0; i < 7; i += 1) {
+      const day = root.FushiRecord.dayKey(Date.now() + i * 86400000);
+      let n = 0;
+      Object.keys(d.cards).forEach(function (id) { if (d.cards[id].due === day) n += 1; });
+      rows.push({ day: day.slice(5), n: n });
+    }
+    const max = Math.max(1, ...rows.map(function (r) { return r.n; }));
+    return '<div class="fushi-next7">' + rows.map(function (r) {
+      return '<span class="fushi-next7-col" title="' + r.day + ' 到期 ' + r.n + ' 张">' +
+        '<span class="fushi-next7-bar" style="height:' + Math.round(r.n / max * 44 + 2) + 'px"></span>' +
+        '<small>' + r.day + '</small></span>';
+    }).join('') + '</div>';
+  }
+
+  // renderReview(box, deck)：deck 空 → 牌组页；有值 → 答题页。
+  function renderReview(box, deck) {
+    if (deck) return renderSession(box, deck);
+    const groups = decks();
+    const s = stats();
+    box.innerHTML =
+      '<header class="fushi-page-title"><div class="fushi-page-title-row">' +
+      '<h2>复习</h2>' + (s.due ? '<span class="fushi-title-badge">' + s.due + '</span>' : '') +
+      '</div><div class="fushi-page-actions">' +
+      '<button type="button" class="btn btn-sm" data-fsr-export>导出到 Anki</button>' +
+      '</div></header>' +
+      '<div class="fushi-deck-grid">' + groups.map(function (g) {
+        const actionable = g.due + g.fresh;
+        return '<section class="fushi-deck-card">' +
+          '<h3>' + esc(g.name) + '</h3>' +
+          '<div class="fushi-deck-counts">' +
+          '<span class="fushi-deck-new">' + g.fresh + '<small>新卡</small></span>' +
+          '<span class="fushi-deck-due">' + g.due + '<small>到期</small></span>' +
+          '<span>' + g.total + '<small>总量</small></span>' +
+          '</div>' +
+          '<div class="settings-actions">' +
+          '<button type="button" class="btn btn-sm' + (actionable ? ' btn-primary' : '') + '" data-fsr-deck="' + esc(g.name) + '"' +
+          (actionable ? '' : ' disabled') + '>复习这个牌组</button>' +
+          '<button type="button" class="btn btn-sm" data-fsr-browse>浏览卡片</button>' +
+          '</div></section>';
+      }).join('') + '</div>' +
+      '<div class="fushi-review-stats">' +
+      '<section class="fushi-dash-card"><h3>学习活动</h3>' + heatmapHtml() +
+      '<p class="fushi-dash-note">连续打卡 ' + s.streak + ' 天 · 今日新卡 ' + s.todayNew + ' · 复习 ' + s.todayReview + ' · 查词 ' + s.todayLookup + '</p></section>' +
+      '<section class="fushi-dash-card"><h3>未来 7 天到期</h3>' + next7Html() + '</section>' +
+      '</div>';
+    box.querySelectorAll('[data-fsr-deck]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        if (cfg && cfg.onReviewDeck) cfg.onReviewDeck(btn.getAttribute('data-fsr-deck'));
+      });
+    });
+    box.querySelectorAll('[data-fsr-browse]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        if (cfg && cfg.onManageCards) cfg.onManageCards();
+      });
+    });
+    box.querySelector('[data-fsr-export]').addEventListener('click', exportDialog);
+    return null;
+  }
+
+  /* ---------------- 答题页（原版：左词头/原句，右释义，四档评分） ---------------- */
+
+  function renderSession(box, deck) {
+    const queue = dueQueue(deck);
     let idx = 0;
     let revealed = false;
     let done = { ok: 0, fuzzy: 0, fail: 0 };
@@ -155,10 +325,11 @@
         box.innerHTML =
           '<div class="fushi-review-done">' +
           '<p class="fushi-review-emoji">🎉</p>' +
-          '<h3>' + (queue.length ? '本轮复习完成' : '今天没有到期卡片') + '</h3>' +
-          (queue.length ? '<p>认识 ' + done.ok + ' · 模糊 ' + done.fuzzy + ' · 忘了 ' + done.fail + '</p>' : '') +
+          '<h3>' + (queue.length ? '本轮复习完成' : '「' + esc(deck) + '」没有到期卡片') + '</h3>' +
+          (queue.length ? '<p>良好 ' + done.ok + ' · 困难 ' + done.fuzzy + ' · 重来 ' + done.fail + '</p>' : '') +
           '<p class="settings-hint">卡片 ' + s.total + ' 张 · 连续打卡 ' + s.streak + ' 天 · 今日查词 ' + s.todayLookup + ' 次</p>' +
           '<div class="settings-actions">' +
+          '<button type="button" class="btn btn-sm btn-primary" data-fsr-back-decks>返回牌组</button>' +
           '<button type="button" class="btn btn-sm" data-fsr-cards>管理卡片</button>' +
           '<button type="button" class="btn btn-sm" data-fsr-export>导出到 Anki</button>' +
           '</div></div>';
@@ -172,23 +343,29 @@
       const card = entry.card;
       box.innerHTML =
         '<div class="fushi-review-card">' +
-        '<div class="fushi-review-progress">' + (idx + 1) + ' / ' + queue.length +
-        (entry.isNew ? ' · 新卡' : ' · 复习') + '</div>' +
+        '<div class="fushi-review-progress">' +
+        '<button type="button" class="btn btn-sm" data-fsr-back-decks>‹ 牌组</button>' +
+        '<span>' + esc(deck) + ' · ' + (idx + 1) + ' / ' + queue.length + (entry.isNew ? ' · 新卡' : ' · 复习') + '</span>' +
+        '<button type="button" class="fushi-review-speak" data-fsr-speak aria-label="朗读">🔊</button>' +
+        '</div>' +
+        '<div class="fushi-review-cols">' +
         '<div class="fushi-review-front">' +
         '<p class="fushi-review-word">' + esc(word) + '</p>' +
         (revealed && reading && reading !== word ? '<p class="fushi-review-reading">' + esc(reading) + '</p>' : '') +
-        '<button type="button" class="fushi-review-speak" data-fsr-speak aria-label="朗读">🔊</button>' +
+        (card.s ? '<p class="fushi-review-sentence">' + highlightWord(card.s, word) + '</p>' : '') +
+        (card.src ? '<p class="fushi-review-src">来源：' + esc(card.src) + '</p>' : '') +
         '</div>' +
         (revealed ?
           '<div class="fushi-review-back">' +
           (card.tr ? '<p class="fushi-review-defs">' + esc(card.tr) + '</p>' : '<p class="fushi-review-defs fushi-muted">（无释义，自评记忆）</p>') +
-          (card.s ? '<p class="fushi-review-sentence">' + esc(card.s) + '</p>' : '') +
-          (card.src ? '<p class="fushi-review-src">来源：' + esc(card.src) + '</p>' : '') +
-          '</div>' +
+          '</div>' : '') +
+        '</div>' +
+        (revealed ?
           '<div class="fushi-review-grades">' +
-          '<button type="button" class="btn fushi-grade fushi-grade-fail" data-fsr-q="1">忘了<small>重来</small></button>' +
-          '<button type="button" class="btn fushi-grade fushi-grade-fuzzy" data-fsr-q="3">模糊<small>明天再见</small></button>' +
-          '<button type="button" class="btn fushi-grade fushi-grade-ok" data-fsr-q="4">认识<small>' + nextIvLabel(card, 4) + '</small></button>' +
+          '<button type="button" class="btn fushi-grade fushi-grade-fail" data-fsr-q="1">重来<small>' + nextIvLabel(card, 1) + '</small></button>' +
+          '<button type="button" class="btn fushi-grade fushi-grade-fuzzy" data-fsr-q="3">困难<small>' + nextIvLabel(card, 3) + '</small></button>' +
+          '<button type="button" class="btn fushi-grade fushi-grade-ok" data-fsr-q="4">良好<small>' + nextIvLabel(card, 4) + '</small></button>' +
+          '<button type="button" class="btn fushi-grade fushi-grade-easy" data-fsr-q="5">简单<small>' + nextIvLabel(card, 5) + '</small></button>' +
           '</div>'
           :
           '<div class="fushi-review-grades">' +
@@ -197,6 +374,11 @@
         '</div>';
       box.querySelector('[data-fsr-speak]').addEventListener('click', function () {
         if (root.FushiDict) root.FushiDict.speak(word);
+      });
+      box.querySelectorAll('[data-fsr-back-decks]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          if (cfg && cfg.onReviewDeck) cfg.onReviewDeck('');
+        });
       });
       const revealBtn = box.querySelector('[data-fsr-reveal]');
       if (revealBtn) revealBtn.addEventListener('click', function () { revealed = true; paint(); });
@@ -207,9 +389,15 @@
         });
       });
     }
+    function highlightWord(sentence, word) {
+      const at = sentence.indexOf(word);
+      if (at < 0 || !word) return esc(sentence);
+      return esc(sentence.slice(0, at)) + '<mark>' + esc(word) + '</mark>' + esc(sentence.slice(at + word.length));
+    }
     function nextIvLabel(card, q) {
       const next = sm2(card, q);
-      return next.iv <= 1 ? '1 天后' : next.iv + ' 天后';
+      if (q === 1) return '本轮再见';
+      return next.iv <= 1 ? '1 天' : next.iv + ' 天';
     }
     function grade(entry, q) {
       const d = data();
@@ -221,7 +409,7 @@
       bump('r');
       if (q === 1) {
         done.fail += 1;
-        queue.push(entry); // 忘了的卡本轮末尾重现
+        queue.push(entry); // 重来的卡本轮末尾重现
       } else if (q === 3) done.fuzzy += 1;
       else done.ok += 1;
       idx += 1;
@@ -229,6 +417,11 @@
       paint();
     }
     function wireTail() {
+      box.querySelectorAll('[data-fsr-back-decks]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          if (cfg && cfg.onReviewDeck) cfg.onReviewDeck('');
+        });
+      });
       const cardsBtn = box.querySelector('[data-fsr-cards]');
       if (cardsBtn) cardsBtn.addEventListener('click', function () {
         if (cfg && cfg.onManageCards) cfg.onManageCards();
@@ -240,13 +433,14 @@
     return null;
   }
 
-  /* ---------------- 卡片管理 ---------------- */
+  /* ---------------- 卡片浏览（原版 srs_browse：表格 + 牌组筛选） ---------------- */
 
   function renderCards(box) {
     const d = data();
     const ids = d ? Object.keys(d.cards).sort() : [];
     box.innerHTML =
       '<div class="fushi-cards-head">' +
+      '<button type="button" class="btn btn-sm" data-fsr-back-review>‹ 复习</button>' +
       '<b>卡片库 · ' + ids.length + ' 张</b>' +
       '<div class="settings-actions">' +
       '<button type="button" class="btn btn-sm" data-fsr-export>导出到 Anki</button>' +
@@ -260,10 +454,14 @@
         return '<div class="fushi-card-row">' +
           '<span class="fushi-card-word"><b>' + esc(word) + '</b>' +
           (reading && reading !== word ? '<small>' + esc(reading) + '</small>' : '') + '</span>' +
+          '<span class="fushi-card-deck">' + esc(card.deck || 'Default') + '</span>' +
           '<span class="fushi-card-due">' + esc(card.due) + ' · ' + card.iv + '天</span>' +
           '<button type="button" class="fushi-card-del" data-fsr-del="' + esc(id) + '" aria-label="删除卡片">×</button>' +
           '</div>';
       }).join('') + '</div>' : '<p class="fushi-side-empty">还没有卡片。阅读 / 看视频时点词制卡，或在查词页手动添加。</p>');
+    box.querySelector('[data-fsr-back-review]').addEventListener('click', function () {
+      if (cfg && cfg.onReviewDeck) cfg.onReviewDeck('');
+    });
     box.querySelector('[data-fsr-export]').addEventListener('click', exportDialog);
     box.querySelector('[data-fsr-tsv]').addEventListener('click', exportTsv);
     box.querySelectorAll('[data-fsr-del]').forEach(function (btn) {
@@ -312,10 +510,20 @@
     const d = data();
     const notes = cardNotes();
     if (!notes.length) throw new Error('没有可导出的卡片');
-    await ankiInvoke('createDeck', { deck: d.prefs.deck });
+    // 按 Fushi 牌组映射到 Anki 牌组：设置牌组::卡片牌组（Default 直接用设置牌组）。
+    const deckNames = [];
+    notes.forEach(function (n) {
+      const sub = n.card.deck || 'Default';
+      const name = sub === 'Default' ? d.prefs.deck : d.prefs.deck + '::' + sub;
+      if (deckNames.indexOf(name) < 0) deckNames.push(name);
+    });
+    for (let i = 0; i < deckNames.length; i += 1) {
+      await ankiInvoke('createDeck', { deck: deckNames[i] });
+    }
     const payload = notes.map(function (n) {
+      const sub = n.card.deck || 'Default';
       return {
-        deckName: d.prefs.deck,
+        deckName: sub === 'Default' ? d.prefs.deck : d.prefs.deck + '::' + sub,
         modelName: d.prefs.model,
         fields: { Front: n.front, Back: n.back },
         tags: ['fushi'],
@@ -331,7 +539,7 @@
     const notes = cardNotes();
     if (!notes.length) { notice('没有可导出的卡片', true); return; }
     const rows = notes.map(function (n) {
-      return [n.word, n.reading, n.card.tr.replace(/<br>/g, ' '), n.card.s, n.card.src]
+      return [n.word, n.reading, n.card.tr.replace(/<br>/g, ' '), n.card.s, n.card.src, n.card.deck || 'Default']
         .map(function (cell) { return String(cell || '').replace(/\t/g, ' '); }).join('\t');
     });
     const blob = new Blob(['\uFEFF' + rows.join('\n')], { type: 'text/tab-separated-values;charset=utf-8' });
@@ -358,7 +566,7 @@
       '<div class="settings-top"><h2>导出到 Anki</h2>' +
       '<button type="button" class="expense-close" data-fsr-export-close aria-label="关闭">×</button></div>' +
       '<section class="settings-section">' +
-      '<p class="settings-hint">通过 AnkiConnect 推送到电脑上的 Anki（需安装 AnkiConnect 插件并把本站来源加入 webCorsOriginList）。牌组 / 模板在设置「Fushi」栏目修改。</p>' +
+      '<p class="settings-hint">通过 AnkiConnect 推送到电脑上的 Anki（需安装 AnkiConnect 插件并把本站来源加入 webCorsOriginList）。牌组 / 模板在设置「Fushi」栏目修改；Fushi 牌组映射为子牌组。</p>' +
       '<p class="settings-status" data-fsr-export-status role="status" aria-live="polite">' +
       '目标：' + esc(d.prefs.deck) + ' · ' + esc(d.prefs.model) + ' · ' + Object.keys(d.cards).length + ' 张</p>' +
       '<div class="settings-actions">' +
@@ -387,9 +595,13 @@
     sm2: sm2,
     mine: mine,
     removeCard: removeCard,
+    decks: decks,
     dueQueue: dueQueue,
     stats: stats,
     logLookup: logLookup,
+    logMinutes: logMinutes,
+    toggleFav: toggleFav,
+    isFav: isFav,
     renderReview: renderReview,
     renderCards: renderCards,
     exportTsv: exportTsv,

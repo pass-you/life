@@ -70,12 +70,12 @@ MUSIC_MIME = {
     ".mp4": "video/mp4", ".mov": "video/quicktime", ".m4v": "video/x-m4v",
     ".mkv": "video/x-matroska",
     ".srt": "application/x-subrip", ".vtt": "text/vtt", ".ass": "text/x-ssa",
-    ".zip": "application/zip",
+    ".zip": "application/zip", ".lrc": "text/plain",
 }
 MUSIC_NAME_RE = re.compile(
     r"[0-9a-f]{16}\.(?:mp3|m4a|aac|flac|ogg|opus|wav|webm|jpg|png|webp"
     r"|epub|pdf|mobi|azw3|fb2|cbz|txt|md"
-    r"|mp4|mov|m4v|mkv|srt|vtt|ass|zip)")
+    r"|mp4|mov|m4v|mkv|srt|vtt|ass|zip|lrc)")
 MUSIC_DIR_RE = re.compile(r"^[^\\/]{1,80}\.music$|^[^\\/]{1,80}\.ebooks(?:/(?:ebooks|pictures|files|covers))?$")
 LAN_PORT_DEFAULT = 8766
 MUSIC_KEY_FILE = BASE_DIR / ".run" / "music-key"
