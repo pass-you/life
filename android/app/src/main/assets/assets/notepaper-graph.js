@@ -35,10 +35,14 @@
       if (!latestNote || note.createdAt > latestNote.createdAt) latestNote = note;
     });
     var rootIndexOf = new Map();   // 分类名（''=未分类）→ 根节点 id
+    var rootCidOf = new Map();     // 根节点 id → 社区 id（布局聚簇用）
 
+    // 根节点 id 含分类名（cat-c:名称 / cat-u）：增删分类不再让其他根 id 位移，
+    // 图谱勾选状态 / 详情卡指针跨会话稳定；改名 / 删除由 notepaper.js 同步迁移。
     function addRoot(name, cid) {
-      var id = 'cat-' + cid;
+      var id = 'cat-' + catKey(name);
       rootIndexOf.set(name, id);
+      rootCidOf.set(id, cid);
       nodes.push({
         id: id, title: name || '未分类', kind: catKey(name),
         isRoot: true, communityId: cid,
@@ -55,12 +59,11 @@
       if (rid == null) rid = addRoot(note.category, nodes.length);   // 兜底：分类列表缺项
       nodes.push({
         id: note.id, title: R.displayTitle(note), kind: catKey(note.category),
-        isRoot: false, communityId: cidOf(rid),
+        isRoot: false, communityId: rootCidOf.get(rid),
         data: { note: note }
       });
       links.push({ source: rid, target: note.id, label: '归属' });
     });
-    function cidOf(rid) { return Number(rid.slice(4)); }
 
     return { nodes: nodes, links: links, latestNote: latestNote, rootIndexOf: rootIndexOf };
   }

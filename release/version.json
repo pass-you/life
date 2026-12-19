@@ -1,23 +1,23 @@
 {
-  "version": "1.2.58",
-  "notes": "启动脚本 defer 加载提速；记账弹窗提示文案精简",
+  "version": "1.2.60",
+  "notes": "Fushi 模块对照原版 3.4.2 重做（漫画/音乐/视频/词典）＋导出后媒体库 404 修复；花笺分类管理三端统一",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 25997995,
-    "sha256": "8a30c6fbc7853d83e6a024b886635e542978ca8b3e29fc7f30295c0493a1a8d3",
+    "size": 29984674,
+    "sha256": "b1f6f3018e9fb6b711d60082e9646d5545fadbe82a9b07dfed3098a2b26abb7f",
     "delta": {
-      "base": "1.2.57",
+      "base": "1.2.58",
       "file": "人生日历-delta.zip",
       "url": "release/人生日历-delta.zip",
-      "size": 327328,
-      "sha256": "465ed824c4a8a4e9245863bb3428310f1161fc398b24477a45a7b956ec08fcc4"
+      "size": 10962616,
+      "sha256": "24de0fe232fdab23c5b8ad0be5bd32ba68ace5498cd56b229e75fcbedd213fee"
     }
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 11146431,
-    "sha256": "f05f978d88f6d2c7012cbb0b4885bb2c4c5947f9590312ae0266fd69e8f2fb9e"
+    "size": 11231780,
+    "sha256": "ce33db0e54baa9f9ed0b24e190a5b2e94e6b319c31eba55ae62db36bda9d4955"
   }
 }
