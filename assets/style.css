@@ -14177,21 +14177,149 @@ body.modal-open .np-modal {
   transform: translateX(-50%);
 }
 
-.np-cat-add {
-  display: flex;
-  gap: 6px;
+.np-cat-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
 }
 
-.np-cat-add input {
+.np-cat-more {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.np-cat:hover .np-cat-more,
+.np-cat-more:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .np-cat-more { opacity: 0.65; }
+}
+
+.np-cat-tools {
+  display: flex;
+  gap: 6px;
+  margin-top: auto;
+}
+
+.np-cat-tools .btn {
   flex: 1;
   min-width: 0;
-  padding: 6px 10px;
+}
+
+/* 站内对话框（替代 window.prompt / confirm：安卓 WebView 未实现 onJsPrompt） */
+.np-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1300;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(26, 26, 24, 0.32);
+}
+
+.np-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-width: 340px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.np-dialog-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.np-dialog-msg {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.np-dialog-input {
+  padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: 10px;
-  background: var(--surface);
+  background: var(--bg);
   color: inherit;
   font: inherit;
+  font-size: 14px;
+}
+
+.np-dialog-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.np-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* 分类管理子页行 */
+.np-catrow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.np-catrow.is-fixed {
+  background: transparent;
+  border-style: dashed;
+}
+
+.np-catrow-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.np-catrow-dot-uncat {
+  background: var(--muted);
+}
+
+.np-catrow-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+
+.np-catrow-count {
+  flex: none;
   font-size: 12px;
+  color: var(--muted);
 }
 
 .np-list {
@@ -14750,10 +14878,15 @@ body.modal-open .np-modal {
   .np-head-actions .btn { padding: 5px 9px; font-size: 12px; }
   .np-layout { flex-direction: column; gap: 10px; }
   .np-side { width: 100%; overflow: visible; padding: 0; border: none; border-radius: 0; background: transparent; }
-  .np-cats { flex-direction: column; }
-  .np-cat { width: 100%; padding: 5px 10px; border: 1px solid var(--line); }
-  .np-cat-toggle { width: 24px; height: 24px; }
-  .np-cat-add { display: none; }
+  /* 手机端：分类改横向滑动 chips 条（参考 Keep 标签条），管理入口常驻可见 */
+  .np-cats { flex-direction: row; overflow-x: auto; gap: 6px; padding-bottom: 4px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .np-cats::-webkit-scrollbar { display: none; }
+  .np-cat-group { flex: none; }
+  .np-cat { width: auto; gap: 6px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); }
+  .np-cat.is-active { box-shadow: none; }
+  .np-cat-toggle, .np-cat-notes { display: none; }
+  .np-cat-more { width: 20px; height: 20px; }
+  .np-cat-tools { margin-top: 0; }
   .np-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
   .np-card { min-height: 110px; max-height: 200px; }
   .np-stamps { display: none; }

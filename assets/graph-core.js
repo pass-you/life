@@ -686,9 +686,16 @@
       if (!raw) return defaultState();
       var s = JSON.parse(raw);
       var validTimes = TIME_OPTIONS.map(function (o) { return o.value; });
+      // 勾选集里的键全部失效（宿主删除了对应分类等）：回落「全部」，避免空图；
+      // 原本就是空集（用户主动全不选）保持空集语义。
+      var keptKinds = null;
+      if (Array.isArray(s.kinds)) {
+        var kept = s.kinds.filter(function (k) { return kindOrder.indexOf(k) >= 0; });
+        keptKinds = s.kinds.length && !kept.length ? null : kept;
+      }
       return {
         time: validTimes.indexOf(s.time) >= 0 ? s.time : 'all',
-        kinds: Array.isArray(s.kinds) ? s.kinds.filter(function (k) { return kindOrder.indexOf(k) >= 0; }) : null,
+        kinds: keptKinds,
         searchKeyword: typeof s.searchKeyword === 'string' ? s.searchKeyword : '',
         detailNodeId: typeof s.detailNodeId === 'string' && s.detailNodeId ? s.detailNodeId : null
       };
