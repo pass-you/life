@@ -2,7 +2,7 @@
  *
  * 保留原项目核心功能，存储 / 同步 / 图片全部改走宿主链路：
  *   - 便签 CRUD + 分类管理（无限层级嵌套：新建子分类 / 重命名 / 移动 / 删除子树，
- *     便签随分类迁移；分类本身也可拖拽——拖到另一分类上即成其子分类，
+ *     便签随分类迁移；分类本身也可拖拽——拖到另一分类中部即成其子分类，拖到行上/下边缘同级排序，
  *     拖到「全部 / 顶级」行移回顶级，像文件管理器一样逐级展开）；
  *   - 搜索（标题 / 预览 / 正文）、按分类分组列表、钉住置顶；
  *   - Markdown 编辑：与全站日记 / 记录框共用同一套 Vditor IR 即时渲染编辑器
@@ -541,7 +541,7 @@ window.LifeNotepaper = (function () {
     return true;
   }
 
-  // 拖拽落点统一入口：拖到命名分类 = 成为其子分类；拖到「全部 / 顶级」行 = 移回顶级。
+  // 拖拽落点统一入口（行中部）：拖到命名分类 = 成为其子分类；拖到「全部 / 顶级」行 = 移回顶级。
   function applyCatDrop(cat, target) {
     if (!cat || data().cats.indexOf(cat) < 0) return;
     if (target === cat) return;
@@ -550,6 +550,46 @@ window.LifeNotepaper = (function () {
       notice(target ? '已把「' + R.catLeaf(cat) + '」移入「' + target + '」' : '已把「' + R.catLeaf(cat) + '」移回顶级');
       refreshCurrentView();
     }
+  }
+
+  // 边缘落点：成为 anchor 的同级并插到其前/后；跨父级时先整棵子树迁移再排序。
+  // 兄弟顺序 = cats 注册序（orderedCats DFS 保持），排序随 MD「- 分类：」行持久化。
+  function reorderCategory(cat, anchor, before) {
+    var d = data();
+    var newParent = R.catParent(anchor);
+    var target = newParent ? newParent + '/' + R.catLeaf(cat) : R.catLeaf(cat);
+    if (target !== cat) {
+      if (d.cats.indexOf(target) >= 0) { notice('分类「' + target + '」已存在', true); return false; }
+      migrateSubtree(cat, target);
+    }
+    // 整棵子树作为一个块移动；DFS 渲染只依赖兄弟相对序，块内顺序保持不变。
+    var block = d.cats.filter(function (c) { return R.catWithin(c, target); });
+    var rest = d.cats.filter(function (c) { return !R.catWithin(c, target); });
+    var idx = rest.indexOf(anchor);
+    if (idx < 0) return false;
+    rest.splice.apply(rest, [idx + (before ? 0 : 1), 0].concat(block));
+    d.cats = rest;
+    getData().cats = d.cats;
+    if (newParent) expandedCats[newParent] = true;
+    touch();
+    return true;
+  }
+
+  function applyCatReorder(cat, anchor, before) {
+    if (!cat || !anchor || cat === anchor) return;
+    if (data().cats.indexOf(cat) < 0) return;
+    if (R.catWithin(anchor, cat)) { notice('不能移动到它自己或它的子分类里', true); return; }
+    if (reorderCategory(cat, anchor, before)) {
+      notice('已把「' + R.catLeaf(cat) + '」排到「' + R.catLeaf(anchor) + '」' + (before ? '之前' : '之后'));
+      refreshCurrentView();
+    }
+  }
+
+  // 拖拽边缘判定：竖排上/下 25% = 插前/插后，窄屏横向 chips 左/右 25%；中部 = 嵌套。
+  function narrowChips() { return window.matchMedia('(max-width: 720px)').matches; }
+  function catEdgeMode(rect, x, y, horizontal) {
+    var f = horizontal ? (x - rect.left) / Math.max(1, rect.width) : (y - rect.top) / Math.max(1, rect.height);
+    return f < 0.25 ? 'before' : f > 0.75 ? 'after' : 'into';
   }
 
   function deleteCategory(path) {
@@ -819,20 +859,23 @@ window.LifeNotepaper = (function () {
     }, true);
   }
 
-  // 分类行长按拖拽（与便签行同一套 380ms 提起语义）：落到命名分类 = 变子分类，
-  // 落到「全部 / 未分类 / 空白区」（侧栏）/ 顶级行（管理页）= 移回顶级；自身子树不高亮，落点防循环。
+  // 分类行长按拖拽（与便签行同一套 380ms 提起语义）：落到命名分类中部 = 变子分类，
+  // 上/下边缘（横向 chips 左/右边缘）= 同级排序；落到「全部 / 未分类 / 空白区」（侧栏）/
+  // 顶级行（管理页）= 移回顶级；自身子树不高亮，落点防循环。
   function installCatTouchDrag(el, cat) {
     var timer = null;
     var ghost = null;
     var dropEl = null;
     var dropKey;            // undefined 无落点 / null 顶级 / 路径 命名分类
+    var dropMode = 'into';  // into 嵌套 / before 插前 / after 插后
     var startX = 0;
     var startY = 0;
     function blockTouch(event) { event.preventDefault(); }
     function clearDrop() {
-      if (dropEl) dropEl.classList.remove('is-drop');
+      if (dropEl) dropEl.classList.remove('is-drop', 'is-insert-before', 'is-insert-after');
       dropEl = null;
       dropKey = undefined;
+      dropMode = 'into';
     }
     function positionGhost(x, y) {
       ghost.style.left = x + 'px';
@@ -858,11 +901,13 @@ window.LifeNotepaper = (function () {
       ghost = null;
       el.classList.remove('is-lifted');
       var target = dropKey;
+      var mode = dropMode;
       clearDrop();
       dragSuppressClick = true;
       setTimeout(function () { dragSuppressClick = false; }, 0);
       if (!commitMove || target === undefined) return;
-      applyCatDrop(cat, target === null ? '' : target);
+      if (target !== null && mode !== 'into') applyCatReorder(cat, target, mode === 'before');
+      else applyCatDrop(cat, target === null ? '' : target);
     }
     el.addEventListener('pointerdown', function (event) {
       if (event.pointerType === 'mouse' || ghost || timer) return;
@@ -881,20 +926,26 @@ window.LifeNotepaper = (function () {
       var under = document.elementFromPoint(event.clientX, event.clientY);
       var zone = under && under.closest ? under.closest('[data-catdrop], [data-catdrop-root]') : null;
       var key;
+      var mode = 'into';
       var target = null;
       if (zone) {
         if (zone.hasAttribute('data-catdrop-root')) { key = null; target = zone.querySelector('[data-cat]') || zone; }
         else {
           key = zone.getAttribute('data-catdrop');
           // 自身与后代不接受高亮；仍记录落点，松手时给防循环提示。
-          if (!R.catWithin(key, cat)) target = zone.querySelector('[data-cat]') || zone;
+          if (!R.catWithin(key, cat)) {
+            target = zone.querySelector('[data-cat]') || zone;
+            mode = catEdgeMode(target.getBoundingClientRect(), event.clientX, event.clientY,
+              !!el.closest('.np-cats') && narrowChips());
+          }
         }
       }
-      if (target === dropEl && key === dropKey) return;
-      if (dropEl) dropEl.classList.remove('is-drop');
+      if (target === dropEl && key === dropKey && mode === dropMode) return;
+      if (dropEl) dropEl.classList.remove('is-drop', 'is-insert-before', 'is-insert-after');
       dropEl = target;
       dropKey = key;
-      if (target) target.classList.add('is-drop');
+      dropMode = mode;
+      if (target) target.classList.add(mode === 'into' ? 'is-drop' : mode === 'before' ? 'is-insert-before' : 'is-insert-after');
     });
     el.addEventListener('pointerup', function () { finish(true); });
     el.addEventListener('pointercancel', function () { finish(false); });
@@ -1040,12 +1091,15 @@ window.LifeNotepaper = (function () {
       categoryMenu(btn.getAttribute('data-cat-named'), event.clientX, event.clientY);
     });
     // 桌面原生拖拽：便签卡片 / 侧栏展开行拖到「未分类 / 命名分类」分组；
-    // 分类行（文件夹）拖到命名分类 = 变子分类，拖到「全部 / 未分类 / 空白区」= 移回顶级。
+    // 分类行（文件夹）拖到命名分类中部 = 变子分类，上/下边缘（窄屏 chips 左/右边缘）= 同级排序，
+    // 拖到「全部 / 未分类 / 空白区」= 移回顶级。
     var dropHead = null;
+    var dropMode = 'into';
     var dragCat = null;      // 正在拖的分类路径：自身子树不高亮、不接受落点
     function clearDropHead() {
-      if (dropHead) dropHead.classList.remove('is-drop');
+      if (dropHead) dropHead.classList.remove('is-drop', 'is-insert-before', 'is-insert-after');
       dropHead = null;
+      dropMode = 'into';
     }
     catsBox.addEventListener('dragstart', function (event) {
       var row = event.target.closest('[data-np-row-id]');
@@ -1076,10 +1130,15 @@ window.LifeNotepaper = (function () {
       event.preventDefault();
       event.dataTransfer.dropEffect = 'move';
       var head = zone.querySelector('[data-cat]');
-      if (head !== dropHead) {
+      var mode = 'into';
+      if (isCat && zone.hasAttribute('data-catdrop')) {
+        mode = catEdgeMode(head.getBoundingClientRect(), event.clientX, event.clientY, narrowChips());
+      }
+      if (head !== dropHead || mode !== dropMode) {
         clearDropHead();
         dropHead = head;
-        head.classList.add('is-drop');
+        dropMode = mode;
+        head.classList.add(mode === 'into' ? 'is-drop' : mode === 'before' ? 'is-insert-before' : 'is-insert-after');
       }
     });
     catsBox.addEventListener('dragleave', function (event) {
@@ -1087,13 +1146,18 @@ window.LifeNotepaper = (function () {
     });
     catsBox.addEventListener('drop', function (event) {
       var zone = event.target.closest('[data-cat-drop], [data-catdrop], [data-catdrop-root]');
+      var mode = dropMode;
       clearDropHead();
       if (!zone) return;
       var cat = event.dataTransfer.getData('text/np-cat');
       if (cat) {
         if (!zone.hasAttribute('data-catdrop') && !zone.hasAttribute('data-catdrop-root')) return;
         event.preventDefault();
-        applyCatDrop(cat, zone.hasAttribute('data-catdrop-root') ? '' : zone.getAttribute('data-catdrop'));
+        if (zone.hasAttribute('data-catdrop') && mode !== 'into') {
+          applyCatReorder(cat, zone.getAttribute('data-catdrop'), mode === 'before');
+        } else {
+          applyCatDrop(cat, zone.hasAttribute('data-catdrop-root') ? '' : zone.getAttribute('data-catdrop'));
+        }
         return;
       }
       var id = event.dataTransfer.getData('text/np-id');
@@ -1222,7 +1286,7 @@ window.LifeNotepaper = (function () {
       '<div class="np-catrow is-fixed" data-catdrop-root title="把分类拖到这里＝移回顶级"><span class="np-catrow-dot np-catrow-dot-uncat" aria-hidden="true"></span>' +
       '<span class="np-catrow-name">未分类</span>' +
       '<span class="np-catrow-count">' + (counts[UNCATEGORIZED] || 0) + ' 笺 · 拖分类到此移回顶级</span></div>' +
-      (rows || '<p class="np-empty">还没有分类。点「＋ 新建分类」创建第一个分类；分类可无限嵌套（「＋子」建子分类，或把一个分类拖到另一个上变成子分类），便签可拖拽或经「⋯」菜单移入分类。</p>') +
+      (rows || '<p class="np-empty">还没有分类。点「＋ 新建分类」创建第一个分类；分类可无限嵌套（「＋子」建子分类，或把一个分类拖到另一个中部变成子分类，拖到行上/下边缘调整顺序），便签可拖拽或经「⋯」菜单移入分类。</p>') +
       '</div>';
     box.querySelector('[data-np-back]').addEventListener('click', function () { showView('list'); });
     box.querySelector('[data-np-cat-new]').addEventListener('click', function () { newCategoryDialog(); });
@@ -1239,28 +1303,38 @@ window.LifeNotepaper = (function () {
       }
       else if (event.target.closest('[data-catrow-del]')) deleteCategoryDialog(cat);
     });
-    // 文件夹拖拽（与侧栏同一套语义）：桌面原生拖拽＋触屏长按；顶级行落点 = 移回根。
+    // 文件夹拖拽（与侧栏同一套语义）：桌面原生拖拽＋触屏长按；中部 = 嵌套，上/下边缘 = 同级排序，
+    // 顶级行落点 = 移回根。
     var dropRow = null;
+    var dropMode = 'into';
+    var dragCat = null;
     function clearDropRow() {
-      if (dropRow) dropRow.classList.remove('is-drop');
+      if (dropRow) dropRow.classList.remove('is-drop', 'is-insert-before', 'is-insert-after');
       dropRow = null;
+      dropMode = 'into';
     }
     box.addEventListener('dragstart', function (event) {
       var row = event.target.closest('[data-catrow]');
       if (!row) return;
-      event.dataTransfer.setData('text/np-cat', row.getAttribute('data-catrow'));
+      dragCat = row.getAttribute('data-catrow');
+      event.dataTransfer.setData('text/np-cat', dragCat);
       event.dataTransfer.effectAllowed = 'move';
     });
     box.addEventListener('dragover', function (event) {
       if (event.dataTransfer.types.indexOf('text/np-cat') < 0) return;
       var row = event.target.closest('[data-catdrop], [data-catdrop-root]');
       if (!row) { clearDropRow(); return; }
+      var key = row.getAttribute('data-catdrop');
+      // 自身子树不高亮、不接受落点（与侧栏同语义）。
+      if (key && dragCat && R.catWithin(key, dragCat)) { clearDropRow(); return; }
       event.preventDefault();
       event.dataTransfer.dropEffect = 'move';
-      if (row !== dropRow) {
+      var mode = key ? catEdgeMode(row.getBoundingClientRect(), event.clientX, event.clientY, false) : 'into';
+      if (row !== dropRow || mode !== dropMode) {
         clearDropRow();
         dropRow = row;
-        row.classList.add('is-drop');
+        dropMode = mode;
+        row.classList.add(mode === 'into' ? 'is-drop' : mode === 'before' ? 'is-insert-before' : 'is-insert-after');
       }
     });
     box.addEventListener('dragleave', function (event) {
@@ -1268,14 +1342,19 @@ window.LifeNotepaper = (function () {
     });
     box.addEventListener('drop', function (event) {
       var row = event.target.closest('[data-catdrop], [data-catdrop-root]');
+      var mode = dropMode;
       clearDropRow();
       if (!row) return;
       var cat = event.dataTransfer.getData('text/np-cat');
       if (!cat) return;
       event.preventDefault();
-      applyCatDrop(cat, row.hasAttribute('data-catdrop-root') ? '' : row.getAttribute('data-catdrop'));
+      if (row.hasAttribute('data-catdrop') && mode !== 'into') {
+        applyCatReorder(cat, row.getAttribute('data-catdrop'), mode === 'before');
+      } else {
+        applyCatDrop(cat, row.hasAttribute('data-catdrop-root') ? '' : row.getAttribute('data-catdrop'));
+      }
     });
-    box.addEventListener('dragend', clearDropRow);
+    box.addEventListener('dragend', function () { clearDropRow(); dragCat = null; });
     box.querySelectorAll('[data-catrow]').forEach(function (row) {
       installCatTouchDrag(row, row.getAttribute('data-catrow'));
     });

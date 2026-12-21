@@ -14035,6 +14035,7 @@ body.modal-open .np-modal {
 }
 
 .np-cat {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -14088,6 +14089,26 @@ body.modal-open .np-modal {
   border-color: var(--accent);
   background: var(--accent-soft);
 }
+
+/* 拖拽排序插入线：行上/下边缘落点显示主题色横线（窄屏 chips 为竖线，见下方媒体查询） */
+.np-cat.is-insert-before::before,
+.np-cat.is-insert-after::after,
+.np-catrow.is-insert-before::before,
+.np-catrow.is-insert-after::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.np-cat.is-insert-before::before { top: -3px; }
+.np-cat.is-insert-after::after { bottom: -3px; }
+.np-catrow.is-insert-before::before { top: -5px; }
+.np-catrow.is-insert-after::after { bottom: -5px; }
 
 .np-cat-group {
   display: flex;
@@ -14299,6 +14320,7 @@ body.modal-open .np-modal {
 
 /* 分类管理子页行 */
 .np-catrow {
+  position: relative;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -14909,6 +14931,9 @@ body.modal-open .np-modal {
   .np-cat.is-active { box-shadow: none; }
   .np-cat-toggle, .np-cat-notes { display: none; }
   .np-cat-more { width: 20px; height: 20px; }
+  /* chips 横排：排序插入线改左/右竖线 */
+  .np-cats .np-cat.is-insert-before::before { left: -4px; right: auto; top: 2px; bottom: 2px; width: 2px; height: auto; }
+  .np-cats .np-cat.is-insert-after::after { right: -4px; left: auto; top: 2px; bottom: 2px; width: 2px; height: auto; }
   .np-cat-tools { margin-top: 0; }
   .np-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
   .np-card { min-height: 110px; max-height: 200px; }
