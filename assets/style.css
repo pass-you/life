@@ -14127,8 +14127,9 @@ body.modal-open .np-modal {
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
-  /* 长按提起前禁原生平移手势：否则安卓把长按后的移动当滚动并发 pointercancel */
-  touch-action: none;
+  /* 允许平移滚动：手指划动交给系统滚动；长按提起后由 JS 捕获 touchmove
+     preventDefault 屏蔽滚动（touch-action 在手势开始时就定死，不能拖拽中切换） */
+  touch-action: pan-x pan-y;
 }
 
 .np-cat-count {
@@ -14236,7 +14237,7 @@ body.modal-open .np-modal {
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
-  touch-action: none;
+  touch-action: pan-x pan-y;
 }
 
 .np-cat-note:hover {
@@ -14398,7 +14399,7 @@ body.modal-open .np-modal {
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--surface);
-  touch-action: none;
+  touch-action: pan-x pan-y;
 }
 
 .np-catrow.is-fixed {
@@ -14469,7 +14470,7 @@ body.modal-open .np-modal {
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
-  touch-action: none;
+  touch-action: pan-x pan-y;
   transition: box-shadow 0.25s ease, transform 0.18s ease, border-color 0.18s ease;
 }
 
