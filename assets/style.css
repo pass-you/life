@@ -14146,7 +14146,8 @@ body.modal-open .np-modal {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin: 0 0 4px 14px;
+  /* 竖线对准本行折叠三角中心（1px 边框 + 12px 内边距 + 9px 半三角 − 1px 半线宽），随层级缩进 */
+  margin: 0 0 4px calc(21px + var(--np-depth, 0) * 14px);
   padding-left: 8px;
   border-left: 2px solid var(--line);
 }
