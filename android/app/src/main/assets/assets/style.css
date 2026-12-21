@@ -14074,6 +14074,17 @@ body.modal-open .np-modal {
   background: var(--accent-soft);
 }
 
+/* 文件夹拖拽：分类行 / 管理页行的落点高亮与提起态（同便签拖拽语义） */
+.np-cat.is-lifted,
+.np-catrow.is-lifted {
+  opacity: 0.45;
+}
+
+.np-catrow.is-drop {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .np-cat-group {
   display: flex;
   flex-direction: column;

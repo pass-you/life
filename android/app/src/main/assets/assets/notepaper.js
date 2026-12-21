@@ -2,7 +2,8 @@
  *
  * 保留原项目核心功能，存储 / 同步 / 图片全部改走宿主链路：
  *   - 便签 CRUD + 分类管理（无限层级嵌套：新建子分类 / 重命名 / 移动 / 删除子树，
- *     便签随分类迁移，支持拖拽移动，像文件管理器一样逐级展开）；
+ *     便签随分类迁移；分类本身也可拖拽——拖到另一分类上即成其子分类，
+ *     拖到「全部 / 顶级」行移回顶级，像文件管理器一样逐级展开）；
  *   - 搜索（标题 / 预览 / 正文）、按分类分组列表、钉住置顶；
  *   - Markdown 编辑：与全站日记 / 记录框共用同一套 Vditor IR 即时渲染编辑器
  *     （宿主 bindVditorField 注入），边输入边见排版效果，没有视图切换；
@@ -540,6 +541,17 @@ window.LifeNotepaper = (function () {
     return true;
   }
 
+  // 拖拽落点统一入口：拖到命名分类 = 成为其子分类；拖到「全部 / 顶级」行 = 移回顶级。
+  function applyCatDrop(cat, target) {
+    if (!cat || data().cats.indexOf(cat) < 0) return;
+    if (target === cat) return;
+    if (target && R.catWithin(target, cat)) { notice('不能移动到它自己或它的子分类里', true); return; }
+    if (moveCategory(cat, target)) {
+      notice(target ? '已把「' + R.catLeaf(cat) + '」移入「' + target + '」' : '已把「' + R.catLeaf(cat) + '」移回顶级');
+      refreshCurrentView();
+    }
+  }
+
   function deleteCategory(path) {
     var d = data();
     d.cats = d.cats.filter(function (cat) { return !R.catWithin(cat, path); });
@@ -807,6 +819,90 @@ window.LifeNotepaper = (function () {
     }, true);
   }
 
+  // 分类行长按拖拽（与便签行同一套 380ms 提起语义）：落到命名分类 = 变子分类，
+  // 落到「全部」（侧栏）/ 顶级行（管理页）= 移回顶级；自身子树不高亮，落点防循环。
+  function installCatTouchDrag(el, cat) {
+    var timer = null;
+    var ghost = null;
+    var dropEl = null;
+    var dropKey;            // undefined 无落点 / null 顶级 / 路径 命名分类
+    var startX = 0;
+    var startY = 0;
+    function blockTouch(event) { event.preventDefault(); }
+    function clearDrop() {
+      if (dropEl) dropEl.classList.remove('is-drop');
+      dropEl = null;
+      dropKey = undefined;
+    }
+    function positionGhost(x, y) {
+      ghost.style.left = x + 'px';
+      ghost.style.top = (y - 40) + 'px';
+    }
+    function begin() {
+      timer = null;
+      if (!el.isConnected) return;
+      ghost = document.createElement('div');
+      ghost.className = 'np-drag-ghost';
+      ghost.textContent = '📁 ' + R.catLeaf(cat);
+      document.body.appendChild(ghost);
+      positionGhost(startX, startY);
+      el.classList.add('is-lifted');
+      // 提起后屏蔽页面滚动；触摸指针有隐式 capture，move/up 仍发回原元素。
+      document.addEventListener('touchmove', blockTouch, { passive: false, capture: true });
+    }
+    function finish(commitMove) {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (!ghost) return;
+      document.removeEventListener('touchmove', blockTouch, true);
+      ghost.remove();
+      ghost = null;
+      el.classList.remove('is-lifted');
+      var target = dropKey;
+      clearDrop();
+      dragSuppressClick = true;
+      setTimeout(function () { dragSuppressClick = false; }, 0);
+      if (!commitMove || target === undefined) return;
+      applyCatDrop(cat, target === null ? '' : target);
+    }
+    el.addEventListener('pointerdown', function (event) {
+      if (event.pointerType === 'mouse' || ghost || timer) return;
+      if (event.target.closest('button')) return;   // ▸ / ⋯ / ＋子 / 重命名等按钮不触发拖拽
+      startX = event.clientX;
+      startY = event.clientY;
+      timer = setTimeout(begin, 380);
+    });
+    el.addEventListener('pointermove', function (event) {
+      if (timer && Math.abs(event.clientX - startX) + Math.abs(event.clientY - startY) > 10) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (!ghost) return;
+      positionGhost(event.clientX, event.clientY);
+      var under = document.elementFromPoint(event.clientX, event.clientY);
+      var zone = under && under.closest ? under.closest('[data-catdrop], [data-catdrop-root]') : null;
+      var key;
+      var target = null;
+      if (zone) {
+        if (zone.hasAttribute('data-catdrop-root')) { key = null; target = zone.querySelector('[data-cat]') || zone; }
+        else {
+          key = zone.getAttribute('data-catdrop');
+          // 自身与后代不接受高亮；仍记录落点，松手时给防循环提示。
+          if (!R.catWithin(key, cat)) target = zone.querySelector('[data-cat]') || zone;
+        }
+      }
+      if (target === dropEl && key === dropKey) return;
+      if (dropEl) dropEl.classList.remove('is-drop');
+      dropEl = target;
+      dropKey = key;
+      if (target) target.classList.add('is-drop');
+    });
+    el.addEventListener('pointerup', function () { finish(true); });
+    el.addEventListener('pointercancel', function () { finish(false); });
+    el.addEventListener('contextmenu', function (event) {
+      if (ghost || timer) { event.preventDefault(); event.stopPropagation(); }
+    }, true);
+  }
+
   function renderList() {
     var box = main();
     if (!box) return;
@@ -845,12 +941,15 @@ window.LifeNotepaper = (function () {
             '<span class="np-cat-note-title">' + esc(R.displayTitle(note)) + '</span></div>';
         }).join('') || '<p class="np-cat-note-empty">（空）</p>';
       }
-      // 「全部」不是真实分类，不接受拖放；未分类与命名分类是便签的拖放目标。
+      // 「全部」不是真实分类，不接受便签拖放，但是「分类移回顶级」的落点；
+      // 未分类与命名分类是便签的拖放目标，命名分类同时也是文件夹拖拽源 / 落点。
       var dot = key === '' ? '' :
         '<span class="np-cat-dot" style="background:' + (named ? catColor(key) : 'var(--muted)') + '" aria-hidden="true"></span>';
-      return '<div class="np-cat-group"' + (key === '' ? '' : ' data-cat-drop="' + esc(key) + '"') + '>' +
+      return '<div class="np-cat-group"' + (key === '' ? ' data-catdrop-root' : ' data-cat-drop="' + esc(key) + '"') +
+        (named ? ' data-catdrop="' + esc(key) + '"' : '') + '>' +
         '<div class="np-cat' + (activeCat === key ? ' is-active' : '') + '" data-cat="' + esc(key) + '"' +
-        (named ? ' data-cat-named="' + esc(key) + '"' : '') + ' style="--np-depth:' + depth + '" role="button" tabindex="0">' +
+        (named ? ' data-cat-named="' + esc(key) + '" data-catdrag="' + esc(key) + '" draggable="true"' : '') +
+        ' style="--np-depth:' + depth + '" role="button" tabindex="0">' +
         '<button type="button" class="np-cat-toggle" data-cat-toggle="' + esc(key) + '" aria-expanded="' + open +
         '" aria-label="' + (open ? '收起' : '展开') + esc(label) + '列表">▸</button>' +
         dot +
@@ -937,35 +1036,72 @@ window.LifeNotepaper = (function () {
       event.preventDefault();
       categoryMenu(btn.getAttribute('data-cat-named'), event.clientX, event.clientY);
     });
-    // 桌面原生拖拽：主列表卡片与侧栏展开行都可拖到「未分类 / 命名分类」分组。
+    // 桌面原生拖拽：便签卡片 / 侧栏展开行拖到「未分类 / 命名分类」分组；
+    // 分类行（文件夹）拖到命名分类 = 变子分类，拖到「全部」= 移回顶级。
+    var dropHead = null;
+    function clearDropHead() {
+      if (dropHead) dropHead.classList.remove('is-drop');
+      dropHead = null;
+    }
     catsBox.addEventListener('dragstart', function (event) {
       var row = event.target.closest('[data-np-row-id]');
-      if (!row) return;
-      event.dataTransfer.setData('text/np-id', row.getAttribute('data-np-row-id'));
+      if (row) {
+        event.dataTransfer.setData('text/np-id', row.getAttribute('data-np-row-id'));
+        event.dataTransfer.effectAllowed = 'move';
+        return;
+      }
+      var head = event.target.closest('[data-catdrag]');
+      if (!head) return;
+      event.dataTransfer.setData('text/np-cat', head.getAttribute('data-catdrag'));
       event.dataTransfer.effectAllowed = 'move';
     });
     catsBox.addEventListener('dragover', function (event) {
-      var group = event.target.closest('[data-cat-drop]');
-      if (!group) return;
+      var types = event.dataTransfer.types;
+      var isCat = types.indexOf('text/np-cat') >= 0;
+      if (!isCat && types.indexOf('text/np-id') < 0) { clearDropHead(); return; }
+      var zone = event.target.closest('[data-cat-drop], [data-catdrop], [data-catdrop-root]');
+      if (zone) {
+        if (isCat) {
+          if (!zone.hasAttribute('data-catdrop') && !zone.hasAttribute('data-catdrop-root')) zone = null;
+        } else if (!zone.hasAttribute('data-cat-drop')) zone = null;
+      }
+      if (!zone) { clearDropHead(); return; }
       event.preventDefault();
-      group.querySelector('[data-cat]').classList.add('is-drop');
-    });
-    catsBox.addEventListener('dragleave', function (event) {
-      var group = event.target.closest('[data-cat-drop]');
-      if (group && !group.contains(event.relatedTarget)) {
-        group.querySelector('[data-cat]').classList.remove('is-drop');
+      event.dataTransfer.dropEffect = 'move';
+      var head = zone.querySelector('[data-cat]');
+      if (head !== dropHead) {
+        clearDropHead();
+        dropHead = head;
+        head.classList.add('is-drop');
       }
     });
-    catsBox.addEventListener('drop', function (event) {
-      var group = event.target.closest('[data-cat-drop]');
-      if (!group) return;
-      event.preventDefault();
-      group.querySelector('[data-cat]').classList.remove('is-drop');
-      var id = event.dataTransfer.getData('text/np-id');
-      if (id) { moveNote(id, group.getAttribute('data-cat-drop')); renderList(); }
+    catsBox.addEventListener('dragleave', function (event) {
+      if (dropHead && !catsBox.contains(event.relatedTarget)) clearDropHead();
     });
+    catsBox.addEventListener('drop', function (event) {
+      var zone = event.target.closest('[data-cat-drop], [data-catdrop], [data-catdrop-root]');
+      clearDropHead();
+      if (!zone) return;
+      var cat = event.dataTransfer.getData('text/np-cat');
+      if (cat) {
+        if (!zone.hasAttribute('data-catdrop') && !zone.hasAttribute('data-catdrop-root')) return;
+        event.preventDefault();
+        applyCatDrop(cat, zone.hasAttribute('data-catdrop-root') ? '' : zone.getAttribute('data-catdrop'));
+        return;
+      }
+      var id = event.dataTransfer.getData('text/np-id');
+      if (id && zone.hasAttribute('data-cat-drop')) {
+        event.preventDefault();
+        moveNote(id, zone.getAttribute('data-cat-drop'));
+        renderList();
+      }
+    });
+    catsBox.addEventListener('dragend', clearDropHead);
     catsBox.querySelectorAll('[data-np-row-id]').forEach(function (row) {
       installTouchDrag(row, row.getAttribute('data-np-row-id'));
+    });
+    catsBox.querySelectorAll('[data-catdrag]').forEach(function (head) {
+      installCatTouchDrag(head, head.getAttribute('data-catdrag'));
     });
     box.querySelector('[data-np-cat-new]').addEventListener('click', function () { newCategoryDialog(); });
     box.querySelector('[data-np-cat-manage]').addEventListener('click', function () { showView('cats'); });
@@ -1053,7 +1189,7 @@ window.LifeNotepaper = (function () {
     });
     var rows = R.orderedCats(d.cats).map(function (cat) {
       var depth = R.catSegments(cat).length - 1;
-      return '<div class="np-catrow" data-catrow="' + esc(cat) + '" style="--np-depth:' + depth + '">' +
+      return '<div class="np-catrow" data-catrow="' + esc(cat) + '" data-catdrop="' + esc(cat) + '" draggable="true" style="--np-depth:' + depth + '">' +
         '<span class="np-catrow-dot" style="background:' + catColor(cat) + '" aria-hidden="true"></span>' +
         '<span class="np-catrow-name" title="' + esc(cat) + '">' + esc(R.catLeaf(cat)) + '</span>' +
         '<span class="np-catrow-count">' + (counts[cat] || 0) + ' 笺</span>' +
@@ -1068,10 +1204,10 @@ window.LifeNotepaper = (function () {
       '<div class="np-subpage-head"><button type="button" class="btn btn-sm" data-np-back>‹ 返回</button>' +
       '<h3>管理分类</h3>' +
       '<button type="button" class="btn btn-sm btn-primary" data-np-cat-new>＋ 新建分类</button></div>' +
-      '<div class="np-catrow is-fixed"><span class="np-catrow-dot np-catrow-dot-uncat" aria-hidden="true"></span>' +
+      '<div class="np-catrow is-fixed" data-catdrop-root title="把分类拖到这里＝移回顶级"><span class="np-catrow-dot np-catrow-dot-uncat" aria-hidden="true"></span>' +
       '<span class="np-catrow-name">未分类</span>' +
-      '<span class="np-catrow-count">' + (counts[UNCATEGORIZED] || 0) + ' 笺</span></div>' +
-      (rows || '<p class="np-empty">还没有分类。点「＋ 新建分类」创建第一个分类；分类可无限嵌套（「＋子」建子分类），便签可拖拽或经「⋯」菜单移入分类。</p>') +
+      '<span class="np-catrow-count">' + (counts[UNCATEGORIZED] || 0) + ' 笺 · 拖分类到此移回顶级</span></div>' +
+      (rows || '<p class="np-empty">还没有分类。点「＋ 新建分类」创建第一个分类；分类可无限嵌套（「＋子」建子分类，或把一个分类拖到另一个上变成子分类），便签可拖拽或经「⋯」菜单移入分类。</p>') +
       '</div>';
     box.querySelector('[data-np-back]').addEventListener('click', function () { showView('list'); });
     box.querySelector('[data-np-cat-new]').addEventListener('click', function () { newCategoryDialog(); });
@@ -1087,6 +1223,46 @@ window.LifeNotepaper = (function () {
         moveCategoryMenu(cat, rect.left, rect.bottom + 4);
       }
       else if (event.target.closest('[data-catrow-del]')) deleteCategoryDialog(cat);
+    });
+    // 文件夹拖拽（与侧栏同一套语义）：桌面原生拖拽＋触屏长按；顶级行落点 = 移回根。
+    var dropRow = null;
+    function clearDropRow() {
+      if (dropRow) dropRow.classList.remove('is-drop');
+      dropRow = null;
+    }
+    box.addEventListener('dragstart', function (event) {
+      var row = event.target.closest('[data-catrow]');
+      if (!row) return;
+      event.dataTransfer.setData('text/np-cat', row.getAttribute('data-catrow'));
+      event.dataTransfer.effectAllowed = 'move';
+    });
+    box.addEventListener('dragover', function (event) {
+      if (event.dataTransfer.types.indexOf('text/np-cat') < 0) return;
+      var row = event.target.closest('[data-catdrop], [data-catdrop-root]');
+      if (!row) { clearDropRow(); return; }
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'move';
+      if (row !== dropRow) {
+        clearDropRow();
+        dropRow = row;
+        row.classList.add('is-drop');
+      }
+    });
+    box.addEventListener('dragleave', function (event) {
+      if (dropRow && !box.contains(event.relatedTarget)) clearDropRow();
+    });
+    box.addEventListener('drop', function (event) {
+      var row = event.target.closest('[data-catdrop], [data-catdrop-root]');
+      clearDropRow();
+      if (!row) return;
+      var cat = event.dataTransfer.getData('text/np-cat');
+      if (!cat) return;
+      event.preventDefault();
+      applyCatDrop(cat, row.hasAttribute('data-catdrop-root') ? '' : row.getAttribute('data-catdrop'));
+    });
+    box.addEventListener('dragend', clearDropRow);
+    box.querySelectorAll('[data-catrow]').forEach(function (row) {
+      installCatTouchDrag(row, row.getAttribute('data-catrow'));
     });
   }
 
