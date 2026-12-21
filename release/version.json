@@ -1,23 +1,23 @@
 {
-  "version": "1.2.61",
-  "notes": "花笺分类拖拽嵌套/同级排序/拖出还原＋父分类（空）修复＋安卓长按防手势打断＋图谱分类树同步（三端实测）",
+  "version": "1.2.62",
+  "notes": "同步恢复修复：不再静默用旧文件覆盖页面与云端（2026-12-21 数据回退事故）＋花笺 Fushi 同款左侧可折叠分类导航栏＋竖线层级对齐",
   "windows": {
     "file": "人生日历-update.zip",
     "url": "release/人生日历-update.zip",
-    "size": 29991117,
-    "sha256": "86bde3e55c7404c5fab5088f8cc9860e40feefa4b0ffe971487ad551feadac12",
+    "size": 29994416,
+    "sha256": "ba9e65e9b67e01a724efa529ad856cc6274633d47ba7c02c47082384ce04a24a",
     "delta": {
-      "base": "1.2.60",
+      "base": "1.2.61",
       "file": "人生日历-delta.zip",
       "url": "release/人生日历-delta.zip",
-      "size": 161940,
-      "sha256": "9248230086ed3b78f0e8b613263787eafef46eb04b13280413531f8d74607f90"
+      "size": 367618,
+      "sha256": "1929ea631eda9b5f7b356c6ae9112e5834181e4884a119770086e183e9ce8219"
     }
   },
   "android": {
     "file": "人生日历.apk",
     "url": "release/人生日历.apk",
-    "size": 11238108,
-    "sha256": "12c0f6ee64d3718631e9583c2928bb65a174f771733900c6e78046f1bcd61923"
+    "size": 11241332,
+    "sha256": "9ed00f57e164c57f3caa7c44c56b629659c76e31f37a1f1cf37d275f6c46e38e"
   }
 }

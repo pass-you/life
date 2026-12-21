@@ -1819,6 +1819,9 @@
   let fileName = '';
   let fileHandle = null;
   let pendingHandle = null;
+  // 最近一次从文件载入内容的摘要：页面内容仍等于它且记录数少于云端基线时，
+  // 视为疑似旧文件回退，推送/拉取都交给冲突确认，绝不当作「本地新改动」直推。
+  let fileLoadedDigest = '';
   let noticeText = '';
   let noticeIsError = false;
   let syncState = 'idle'; // idle | saving | error
@@ -2230,6 +2233,7 @@
       }
       if (cloudTextHasContent(diskText)) {
         applyParsedContent(await parseMarkdownAsync(diskText));
+        fileLoadedDigest = LifeGithubSync.digest(await buildMarkdownAsync());
         currentKey = '';
         dirty = false;
         syncQueued = false;
@@ -2290,15 +2294,25 @@
 
   // 记录单元计数（与 hasLocalContent 同源）：空文件推送闸用它判断
   // 「这次推送会不会删掉已有记录」；纯新增不会触发闸。
+  // 花笺 / Fushi / 书架同样算记录：只剩这些模块时页面绝不是「空」。
   function localRecordUnits() {
     const stats = countData();
     const counts = libraryCounts();
     const music = musicCounts();
     const meals = mealCounts();
+    const np = state.notepaper || {};
+    const fu = state.fushi || {};
+    const fushiUnits = Object.keys(fu.cards || {}).length +
+      ['dicts', 'videos', 'audio', 'manga', 'music', 'games', 'history', 'favs', 'marks']
+        .reduce(function (sum, key) { return sum + (fu[key] || []).length; }, 0);
+    const bookUnits = (state.books ? state.books.length : 0) +
+      ((state.bookLibrary || {}).wish || []).length +
+      ((state.bookLibrary || {}).read || []).length;
     return stats.entries + counts.wish + counts.watched + music.wish + music.listened +
       meals.wish + meals.cooked + myRecipeList().length + filmNoteList().length + localMusicList().length +
       (state.plans ? state.plans.length : 0) + (state.passthrough ? state.passthrough.length : 0) +
-      (window.LangRecord && state.lang ? LangRecord.cardCount(state.lang) : 0);
+      (window.LangRecord && state.lang ? LangRecord.cardCount(state.lang) : 0) +
+      (np.notes || []).length + (np.trash || []).length + fushiUnits + bookUnits;
   }
 
   // 云端自动同步开关：只存本机（localStorage），不写进 MD、不随文件跨设备同步；
@@ -2521,7 +2535,14 @@
       }
       return;
     }
-    if (!force && CLOUD.sha && CLOUD.knownUnits > 0 && localUnits < CLOUD.knownUnits * 0.5) {
+    // 回退闸：页面内容仍等于刚从文件载入的版本（未编辑）、与云端基线不同、
+    // 且记录数不多于基线——疑似旧文件回退，不直推。文件领先云端（记录更多）
+    // 属正常多设备场景，放行直推；基线计数缺失时无法判方向，按回退处理。
+    const staleFileLoad = !!fileLoadedDigest && digest === fileLoadedDigest &&
+      digest !== CLOUD.knownDigest &&
+      (CLOUD.knownUnits === 0 || localUnits < CLOUD.knownUnits);
+    if (!force && CLOUD.sha &&
+        (staleFileLoad || (CLOUD.knownUnits > 0 && localUnits < CLOUD.knownUnits * 0.5))) {
       CLOUD.inflight = true;
       CLOUD.status = 'pulling';
       refreshCloudStatus();
@@ -2670,6 +2691,8 @@
   async function applyCloudContent(text, sha) {
     const parsed = await parseMarkdownAsync(text);
     applyParsedContent(parsed);
+    // 内容来自云端而非文件：清掉文件载入摘要，后续编辑按正常改动推送。
+    fileLoadedDigest = '';
     // 云端文件缺生日而本机已设置：下一次推送补进文件。
     if (birthdayPending) {
       birthdayPending = false;
@@ -2782,6 +2805,16 @@
       if (!hasLocalContent() && cloudTextHasContent(res.text)) {
         await applyCloudContent(res.text, res.sha);
         setNotice('本地为空 · 已恢复云端完整记录，未推送空内容', false);
+        return;
+      }
+      // 回退闸：页面内容仍是刚载入的文件版本（未编辑）、与云端基线不同且
+      // 记录数不多于基线——疑似旧文件回退，绝不能拿有效 sha 静默覆写云端。
+      if (cloudTextHasContent(res.text) && fileLoadedDigest && localDigest === fileLoadedDigest &&
+          (CLOUD.knownUnits === 0 || localRecordUnits() < CLOUD.knownUnits)) {
+        CLOUD.status = 'conflict';
+        CLOUD.lastError = '本地文件与云端上次同步的版本不同，疑似旧版本，请确认后再覆盖';
+        refreshCloudStatus();
+        openCloudConflict(res.text, res.sha, manual);
         return;
       }
       CLOUD.sha = res.sha;
@@ -4138,9 +4171,10 @@
   async function attachHandle(handle, loadContent, preloadedText) {
     let parsed = null;
     let needsSync = false;
+    let keepLocal = false;
+    let text = '';
 
     if (loadContent) {
-      let text = '';
       if (handle.bridge) {
         if (typeof preloadedText === 'string') {
           // 启动恢复已读过全文：直接复用，MB 级文件不再经桥双倍传输+解析。
@@ -4161,7 +4195,29 @@
         text = await file.text();
       }
       if (text.trim()) {
-        parsed = await parseMarkdownAsync(text);
+        // 数据安全闸（恢复同步半边）：页面已有记录且与文件内容不同时，
+        // 绝不静默用文件替换页面——2026-12-21「恢复同步」读入磁盘旧文件，
+        // 覆盖刚从云端恢复的新记录、再推回云端，正是这条通道。
+        if (hasLocalContent() && cloudTextHasContent(text) && window.LifeGithubSync) {
+          if (flushVditorEditors()) {
+            dirty = true;
+            editRevision += 1;
+          }
+          const localText = await buildMarkdownAsync();
+          if (LifeGithubSync.digest(text) !== LifeGithubSync.digest(localText)) {
+            const fileStats = summarizeMarkdown(text);
+            const localStats = summarizeMarkdown(localText);
+            if (!window.confirm(
+              '页面已有 ' + localStats.days + ' 天记录 / ' + localStats.chars + ' 字，文件里有 ' +
+              fileStats.days + ' 天记录 / ' + fileStats.chars + ' 字，两者内容不同。\n\n' +
+              '确定：用文件内容覆盖页面（页面未同步的改动会丢失）；\n' +
+              '取消：保留页面内容并写入文件。')) {
+              keepLocal = true;
+              needsSync = true;
+            }
+          }
+        }
+        if (!keepLocal) parsed = await parseMarkdownAsync(text);
       } else {
         // 与数据安全闸同源：我的食谱 / 本地音乐 / 计划都算记录，绝不因口径漏算被覆盖。
         needsSync = hasLocalContent();
@@ -4175,6 +4231,9 @@
         birthdayPending = false;
       }
     }
+    // 摘要必须用重建后的 Markdown（与推送/拉取同口径）：原始文件文本经
+    // 解析→重建有规范化差异，拿原文摘要比对永远不相等，闸会形同虚设。
+    fileLoadedDigest = parsed ? LifeGithubSync.digest(await buildMarkdownAsync()) : '';
 
     fileHandle = handle;
     fileName = handle.name;
@@ -4191,10 +4250,19 @@
     if (!handle.bridge) await storeHandle(handle);
 
     const stats = countData();
-    setNotice((loadContent ? '已打开 ' : '已连接 ') + fileName + ' · ' +
-      stats.years + ' 年 · ' + stats.days + ' 天记录', false);
+    setNotice(keepLocal
+      ? '已连接 ' + fileName + ' · 保留页面内容，正在写入文件'
+      : (loadContent ? '已打开 ' : '已连接 ') + fileName + ' · ' +
+        stats.years + ' 年 · ' + stats.days + ' 天记录', false);
     if (needsSync) scheduleSync();
     if (CLOUD.cfg && needsSync) scheduleCloudPush();
+    // 载入的文件与云端上次同步基线不同：立即对账（手动口径，绕过后台拉取
+    // 60 秒节流——启动拉取刚发生过，后台口径会被吞掉）。云端没变而文件是
+    // 旧版本时，回退闸交给冲突二选一，绝不直推。
+    if (parsed && CLOUD.cfg && CLOUD.knownDigest && fileLoadedDigest &&
+        fileLoadedDigest !== CLOUD.knownDigest) {
+      pullCloud(true);
+    }
   }
 
   async function attachBridgeFile(name, loadContent, preloadedText) {
@@ -4334,6 +4402,7 @@
 
   async function openCalendarFile() {
     if (bridgeReady()) {
+      if (dirty && !window.confirm('打开会替换当前未同步的内容，继续吗？')) return;
       setNotice('请选择要打开的 Markdown 文件…', false);
       const res = await bridgeCallChecked(function () {
         return LifeBridgeClient.openFile();
@@ -4355,6 +4424,7 @@
         setNotice('跳过 ' + parsed.warnings + ' 处异常日期', false);
       }
       applyParsedContent(parsed);
+      fileLoadedDigest = LifeGithubSync.digest(await buildMarkdownAsync());
       fileHandle = { bridge: true, name: res.name };
       fileName = res.name;
       pendingHandle = null;
@@ -18941,6 +19011,7 @@
     file.text().then(async function (text) {
       const parsed = await parseMarkdownAsync(text);
       applyParsedContent(parsed);
+      fileLoadedDigest = LifeGithubSync.digest(await buildMarkdownAsync());
       fileHandle = null;
       pendingHandle = null;
       updateReconnectButton();
