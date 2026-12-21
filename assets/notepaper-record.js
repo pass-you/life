@@ -22,7 +22,7 @@
   const ID_RE = /^np-[0-9a-z]{4,20}$/;
   const STAMP_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
   const COLOR_RE = /^#[0-9a-f]{6}$/;
-  const DEFAULT_PREFS = { fontSize: 15, tileMd: true };
+  const DEFAULT_PREFS = { fontSize: 15, tileMd: true, rail: false };
   const TITLE_MAX = 120;
   const CAT_MAX = 40;
 
@@ -100,7 +100,8 @@
     const src = raw && typeof raw === 'object' ? raw : {};
     return {
       fontSize: clampFontSize(src.fontSize),
-      tileMd: src.tileMd !== false
+      tileMd: src.tileMd !== false,
+      rail: src.rail === true
     };
   }
 
@@ -288,10 +289,11 @@
           prefs = {};
           match[1].split(/\s+·\s+/).forEach(function (bit) {
             // 旧文件的 视图 / 自动保存 / 滚动同步 键不再匹配，读回即忽略（三视图已删除）。
-            const kv = /^(字号|磁贴渲染)=(.+)$/.exec(bit.trim());
+            const kv = /^(字号|磁贴渲染|分类栏)=(.+)$/.exec(bit.trim());
             if (!kv) return;
             if (kv[1] === '字号') prefs.fontSize = Number(kv[2]);
             else if (kv[1] === '磁贴渲染') prefs.tileMd = kv[2] === '开';
+            else if (kv[1] === '分类栏') prefs.rail = kv[2] === '收起';
           });
         }
         return;
@@ -338,7 +340,8 @@
     if (normalized.cats.length) lines.push('- 分类：' + normalized.cats.join(','));
     const prefs = normalized.prefs;
     lines.push('- 偏好：字号=' + prefs.fontSize +
-      ' · 磁贴渲染=' + (prefs.tileMd ? '开' : '关'));
+      ' · 磁贴渲染=' + (prefs.tileMd ? '开' : '关') +
+      (prefs.rail ? ' · 分类栏=收起' : ''));
     if (normalized.cats.length || normalized.notes.length || normalized.trash.length) lines.push('');
     normalized.notes.forEach(function (note) {
       noteLines(note).forEach(function (line) { lines.push(line); });

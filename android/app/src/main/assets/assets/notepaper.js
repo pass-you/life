@@ -52,6 +52,15 @@ window.LifeNotepaper = (function () {
   var DEFAULT_HOTKEY = 'Alt+N';
   var TILE_COLORS = ['', '#f6f3ec', '#fde8e8', '#fdf3d8', '#e6f4ea', '#e8f0fe', '#f3e8fd', '#fce7f3', '#e0f2f1'];
 
+  // 导航栏图标（线描，与 fushi 导航栏同一套视觉语言）
+  var RAIL_TOGGLE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h10M4 17h16"/><path d="m19 10-3 2 3 2"/></svg>';
+  var RAIL_ICONS = {
+    plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
+    manage: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>',
+    import: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v10m0 0 4-4m-4 4-4-4"/><path d="M5 19h14"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V5h6v2m-8 0 1 12h8l1-12"/></svg>'
+  };
+
   function esc(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
@@ -585,7 +594,7 @@ window.LifeNotepaper = (function () {
     }
   }
 
-  // 拖拽边缘判定：竖排上/下 25% = 插前/插后，窄屏横向 chips 左/右 25%；中部 = 嵌套。
+  // 窄屏分类为横向 chips：左右边缘判定；桌面竖排用上/下边缘。
   function narrowChips() { return window.matchMedia('(max-width: 720px)').matches; }
   function catEdgeMode(rect, x, y, horizontal) {
     var f = horizontal ? (x - rect.left) / Math.max(1, rect.width) : (y - rect.top) / Math.max(1, rect.height);
@@ -628,24 +637,43 @@ window.LifeNotepaper = (function () {
     overlay.setAttribute('aria-label', '花笺');
     overlay.tabIndex = -1;
     overlay.innerHTML =
-      '<div class="np-shell">' +
-      '  <header class="np-head">' +
-      '    <h2 class="np-title-main">花笺</h2>' +
-      '    <span class="np-count" data-np-count></span>' +
-      '    <div class="np-head-actions">' +
-      '      <button type="button" class="btn btn-sm btn-primary" data-np-new>＋ 新笺</button>' +
-      '      <button type="button" class="btn btn-sm" data-np-import>导入</button>' +
-      '      <button type="button" class="btn btn-sm" data-np-graph>图谱</button>' +
-      '      <button type="button" class="btn btn-sm" data-np-trash>回收站</button>' +
-      '      <button type="button" class="np-close" data-np-close aria-label="关闭花笺">×</button>' +
+      '<div class="np-shell' + (data().prefs.rail ? ' rail-collapsed' : '') + '">' +
+      '  <aside class="np-rail" aria-label="花笺导航">' +
+      '    <div class="np-rail-top">' +
+      '      <button type="button" class="np-rail-toggle" data-np-rail-toggle aria-label="收起分类栏" title="收起 / 展开分类栏">' + RAIL_TOGGLE_SVG + '</button>' +
+      '      <button type="button" class="np-rail-close" data-np-close aria-label="关闭花笺" title="关闭花笺">×</button>' +
       '    </div>' +
-      '  </header>' +
-      '  <div class="np-main" data-np-main></div>' +
+      '    <input type="search" class="np-search" data-np-search placeholder="搜索标题或内容…" value="' + esc(search) + '" aria-label="搜索花笺">' +
+      '    <div class="np-rail-tree" data-np-cats data-catdrop-root></div>' +
+      '    <div class="np-rail-tools">' +
+      '      <button type="button" class="np-rail-tool" data-np-cat-new title="新建分类"><span class="np-rail-icon">' + RAIL_ICONS.plus + '</span><span class="np-rail-label">新建分类</span></button>' +
+      '      <button type="button" class="np-rail-tool" data-np-cat-manage title="管理分类"><span class="np-rail-icon">' + RAIL_ICONS.manage + '</span><span class="np-rail-label">管理分类</span></button>' +
+      '      <button type="button" class="np-rail-tool" data-np-import title="导入 .md"><span class="np-rail-icon">' + RAIL_ICONS.import + '</span><span class="np-rail-label">导入</span></button>' +
+      '      <button type="button" class="np-rail-tool" data-np-trash title="回收站"><span class="np-rail-icon">' + RAIL_ICONS.trash + '</span><span class="np-rail-label">回收站</span><span class="np-rail-badge" data-np-trash-count hidden></span></button>' +
+      '    </div>' +
+      '  </aside>' +
+      '  <div class="np-main">' +
+      '    <header class="np-page-head">' +
+      '      <div class="np-page-title"><h2 class="np-title-main" data-np-page-title>花笺</h2>' +
+      '      <span class="np-count" data-np-count></span></div>' +
+      '      <div class="np-head-actions">' +
+      '        <button type="button" class="btn btn-sm" data-np-graph>图谱</button>' +
+      '        <button type="button" class="btn btn-sm btn-primary" data-np-new>＋ 新笺</button>' +
+      '      </div>' +
+      '    </header>' +
+      '    <div class="np-body" data-np-main></div>' +
+      '  </div>' +
       '</div>';
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
     // × 与 Esc / 返回同层级：编辑 / 回收站先回列表，列表才关模块。
     overlay.querySelector('[data-np-close]').addEventListener('click', back);
+    overlay.querySelector('[data-np-rail-toggle]').addEventListener('click', function () {
+      var shell = overlay.querySelector('.np-shell');
+      shell.classList.toggle('rail-collapsed');
+      data().prefs.rail = shell.classList.contains('rail-collapsed');
+      touch();
+    });
     overlay.querySelector('[data-np-new]').addEventListener('click', function () {
       var note = createNote({});
       openEditor(note.id, true);
@@ -656,6 +684,19 @@ window.LifeNotepaper = (function () {
       openGraph(event.currentTarget);
     });
     overlay.querySelector('[data-np-trash]').addEventListener('click', function () { showView('trash'); });
+    overlay.querySelector('[data-np-cat-new]').addEventListener('click', function () { newCategoryDialog(); });
+    overlay.querySelector('[data-np-cat-manage]').addEventListener('click', function () { showView('cats'); });
+    var searchInput = overlay.querySelector('[data-np-search]');
+    var searchTimer = null;
+    searchInput.addEventListener('input', function () {
+      search = searchInput.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(function () {
+        if (view !== 'list') showView('list');
+        else renderNoteCards();
+      }, 120);
+    });
+    bindTree(overlay.querySelector('[data-np-cats]'));
     document.addEventListener('keydown', onKey);
     window.addEventListener('hashchange', close);
     view = 'list';
@@ -708,9 +749,25 @@ window.LifeNotepaper = (function () {
 
   function main() { return overlay ? overlay.querySelector('[data-np-main]') : null; }
 
-  function updateCount() {
-    var el = overlay && overlay.querySelector('[data-np-count]');
-    if (el) el.textContent = data().notes.length + ' 笺';
+  // 页头标题 / 计数 / 导航栏徽标与高亮：随视图与选中分类同步（fushi 同款页头）。
+  function syncChrome() {
+    if (!overlay) return;
+    var d = data();
+    var title = overlay.querySelector('[data-np-page-title]');
+    var count = overlay.querySelector('[data-np-count]');
+    var label = view === 'trash' ? '回收站' : view === 'cats' ? '管理分类' :
+      view === 'editor' ? '编辑花笺' :
+      activeCat === '' ? '全部花笺' : activeCat === UNCATEGORIZED ? '未分类' : R.catLeaf(activeCat);
+    if (title) title.textContent = label;
+    if (count) count.textContent = (view === 'trash' ? d.trash.length : d.notes.length) + ' 笺';
+    var badge = overlay.querySelector('[data-np-trash-count]');
+    if (badge) { badge.textContent = String(d.trash.length); badge.hidden = !d.trash.length; }
+    var manage = overlay.querySelector('[data-np-cat-manage]');
+    if (manage) manage.classList.toggle('is-active', view === 'cats');
+    var trash = overlay.querySelector('[data-np-trash]');
+    if (trash) trash.classList.toggle('is-active', view === 'trash');
+    var newBtn = overlay.querySelector('[data-np-new]');
+    if (newBtn) newBtn.hidden = view === 'trash';
   }
 
   function showView(next) {
@@ -720,6 +777,7 @@ window.LifeNotepaper = (function () {
     if (next === 'list') renderList();
     else if (next === 'trash') renderTrash();
     else if (next === 'cats') renderCatsManage();
+    syncChrome();
   }
 
   /* ---------------- 图谱二级页 ---------------- */
@@ -935,8 +993,7 @@ window.LifeNotepaper = (function () {
           // 自身与后代不接受高亮；仍记录落点，松手时给防循环提示。
           if (!R.catWithin(key, cat)) {
             target = zone.querySelector('[data-cat]') || zone;
-            mode = catEdgeMode(target.getBoundingClientRect(), event.clientX, event.clientY,
-              !!el.closest('.np-cats') && narrowChips());
+            mode = catEdgeMode(target.getBoundingClientRect(), event.clientX, event.clientY, narrowChips());
           }
         }
       }
@@ -954,15 +1011,10 @@ window.LifeNotepaper = (function () {
     }, true);
   }
 
-  function renderList() {
-    var box = main();
-    if (!box) return;
-    if (listObserver) { listObserver.disconnect(); listObserver = null; }
-    updateCount();
-    var d = data();
-    // 计数：侧栏显示子树聚合（父分类含所有后代便签）。
+  // 计数：侧栏显示子树聚合（父分类含所有后代便签）。
+  function catCounts() {
     var counts = {};
-    d.notes.forEach(function (note) {
+    data().notes.forEach(function (note) {
       if (!note.category) {
         counts[UNCATEGORIZED] = (counts[UNCATEGORIZED] || 0) + 1;
         return;
@@ -973,6 +1025,15 @@ window.LifeNotepaper = (function () {
         counts[prefix] = (counts[prefix] || 0) + 1;
       });
     });
+    return counts;
+  }
+
+  // 分类树（左侧导航栏，常驻不随视图重建）：DFS 平铺 + 缩进，祖先收起时整棵子树隐藏。
+  function renderTree() {
+    var box = overlay && overlay.querySelector('[data-np-cats]');
+    if (!box) return;
+    var d = data();
+    var counts = catCounts();
     var ordered = R.orderedCats(d.cats);
     function catGroupHtml(key, label, count, named, depth) {
       var open = !!expandedCats[key];
@@ -996,18 +1057,18 @@ window.LifeNotepaper = (function () {
       }
       // 「全部 / 未分类」不是便签落点，但都是「分类移回顶级」的落点（侧栏空白区同理）；
       // 未分类与命名分类是便签的拖放目标，命名分类同时也是文件夹拖拽源 / 落点。
-      var dot = key === '' ? '' :
-        '<span class="np-cat-dot" style="background:' + (named ? catColor(key) : 'var(--muted)') + '" aria-hidden="true"></span>';
+      var dot = '<span class="np-cat-dot" style="background:' +
+        (key === '' ? 'var(--accent)' : named ? catColor(key) : 'var(--muted)') + '" aria-hidden="true"></span>';
       return '<div class="np-cat-group"' + (key === '' ? '' : ' data-cat-drop="' + esc(key) + '"') +
         (key === '' || key === UNCATEGORIZED ? ' data-catdrop-root' : '') +
         (named ? ' data-catdrop="' + esc(key) + '"' : '') + '>' +
-        '<div class="np-cat' + (activeCat === key ? ' is-active' : '') + '" data-cat="' + esc(key) + '"' +
+        '<div class="np-cat' + (activeCat === key && view === 'list' ? ' is-active' : '') + '" data-cat="' + esc(key) + '"' +
         (named ? ' data-cat-named="' + esc(key) + '" data-catdrag="' + esc(key) + '" draggable="true"' : '') +
-        ' style="--np-depth:' + depth + '" role="button" tabindex="0">' +
+        ' style="--np-depth:' + depth + '" role="button" tabindex="0"' + (named ? ' title="' + esc(key) + '"' : '') + '>' +
         '<button type="button" class="np-cat-toggle" data-cat-toggle="' + esc(key) + '" aria-expanded="' + open +
         '" aria-label="' + (open ? '收起' : '展开') + esc(label) + '列表">▸</button>' +
         dot +
-        '<span class="np-cat-name"' + (named ? ' title="' + esc(key) + '"' : '') + '>' + esc(label) + '</span>' +
+        '<span class="np-cat-name">' + esc(label) + '</span>' +
         '<span class="np-cat-count">' + count + '</span>' +
         (named ? '<button type="button" class="np-cat-more" data-cat-more="' + esc(key) +
           '" aria-label="管理分类 ' + esc(label) + '" title="管理分类">⋯</button>' : '') +
@@ -1017,7 +1078,7 @@ window.LifeNotepaper = (function () {
     }
     var cats = catGroupHtml('', '全部', d.notes.length, false, 0) +
       catGroupHtml(UNCATEGORIZED, '未分类', counts[UNCATEGORIZED] || 0, false, 0);
-    // DFS 平铺 + 缩进：祖先收起时整棵子树隐藏；子分类行紧跟父分类的便签行之后。
+    // 子分类行紧跟父分类的便签行之后。
     ordered.forEach(function (cat) {
       var p = R.catParent(cat);
       while (p) {
@@ -1026,32 +1087,30 @@ window.LifeNotepaper = (function () {
       }
       cats += catGroupHtml(cat, R.catLeaf(cat), counts[cat] || 0, true, R.catSegments(cat).length - 1);
     });
-    box.innerHTML =
-      '<div class="np-layout">' +
-      '  <aside class="np-side">' +
-      '    <input type="search" class="np-search" data-np-search placeholder="搜索标题或内容…" value="' + esc(search) + '" aria-label="搜索花笺">' +
-      '    <div class="np-cats" data-np-cats data-catdrop-root>' + cats + '</div>' +
-      '    <div class="np-cat-tools">' +
-      '      <button type="button" class="btn btn-sm" data-np-cat-new>＋ 新建分类</button>' +
-      '      <button type="button" class="btn btn-sm" data-np-cat-manage>管理分类</button>' +
-      '    </div>' +
-      '  </aside>' +
-      '  <div class="np-list" data-np-list></div>' +
-      '</div>';
-    var searchInput = box.querySelector('[data-np-search]');
-    var searchTimer = null;
-    searchInput.addEventListener('input', function () {
-      search = searchInput.value;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(renderNoteCards, 120);
+    box.innerHTML = cats;
+    box.querySelectorAll('[data-np-row-id]').forEach(function (row) {
+      installTouchDrag(row, row.getAttribute('data-np-row-id'));
     });
-    var catsBox = box.querySelector('[data-np-cats]');
+    box.querySelectorAll('[data-catdrag]').forEach(function (head) {
+      installCatTouchDrag(head, head.getAttribute('data-catdrag'));
+    });
+  }
+
+  // 分类树事件只绑一次（导航栏常驻）：点选 / 展开 / 右键 / 桌面拖拽 / 触屏长按。
+  function bindTree(catsBox) {
+    // 落点区域：树内分组优先；导航栏空白（不含搜索 / 顶栏 / 工具）= 移回顶级。
+    function zoneAt(target) {
+      var zone = target.closest('[data-cat-drop], [data-catdrop], [data-catdrop-root]');
+      if (!zone && target.closest('.np-rail') &&
+          !target.closest('.np-rail-top, .np-rail-tools, .np-search')) zone = catsBox;
+      return zone;
+    }
     catsBox.addEventListener('click', function (event) {
       var toggle = event.target.closest('[data-cat-toggle]');
       if (toggle) {
         var key = toggle.getAttribute('data-cat-toggle');
         expandedCats[key] = !expandedCats[key];
-        renderList();
+        renderTree();
         return;
       }
       var more = event.target.closest('[data-cat-more]');
@@ -1068,7 +1127,8 @@ window.LifeNotepaper = (function () {
       activeCat = btn.getAttribute('data-cat');
       // 点选分类自动展开其子树（文件管理器语义），子分类行随即可见。
       if (activeCat && activeCat !== UNCATEGORIZED) expandedCats[activeCat] = true;
-      renderList();
+      if (view !== 'list') showView('list');
+      else renderList();
     });
     catsBox.addEventListener('keydown', function (event) {
       if (event.key !== 'Enter' && event.key !== ' ') return;
@@ -1091,7 +1151,7 @@ window.LifeNotepaper = (function () {
       categoryMenu(btn.getAttribute('data-cat-named'), event.clientX, event.clientY);
     });
     // 桌面原生拖拽：便签卡片 / 侧栏展开行拖到「未分类 / 命名分类」分组；
-    // 分类行（文件夹）拖到命名分类中部 = 变子分类，上/下边缘（窄屏 chips 左/右边缘）= 同级排序，
+    // 分类行（文件夹）拖到命名分类中部 = 变子分类，上/下边缘 = 同级排序，
     // 拖到「全部 / 未分类 / 空白区」= 移回顶级。
     var dropHead = null;
     var dropMode = 'into';
@@ -1118,7 +1178,7 @@ window.LifeNotepaper = (function () {
       var types = event.dataTransfer.types;
       var isCat = types.indexOf('text/np-cat') >= 0;
       if (!isCat && types.indexOf('text/np-id') < 0) { clearDropHead(); return; }
-      var zone = event.target.closest('[data-cat-drop], [data-catdrop], [data-catdrop-root]');
+      var zone = zoneAt(event.target);
       if (zone) {
         if (isCat) {
           if (!zone.hasAttribute('data-catdrop') && !zone.hasAttribute('data-catdrop-root')) zone = null;
@@ -1145,7 +1205,7 @@ window.LifeNotepaper = (function () {
       if (dropHead && !catsBox.contains(event.relatedTarget)) clearDropHead();
     });
     catsBox.addEventListener('drop', function (event) {
-      var zone = event.target.closest('[data-cat-drop], [data-catdrop], [data-catdrop-root]');
+      var zone = zoneAt(event.target);
       var mode = dropMode;
       clearDropHead();
       if (!zone) return;
@@ -1168,14 +1228,15 @@ window.LifeNotepaper = (function () {
       }
     });
     catsBox.addEventListener('dragend', function () { clearDropHead(); dragCat = null; });
-    catsBox.querySelectorAll('[data-np-row-id]').forEach(function (row) {
-      installTouchDrag(row, row.getAttribute('data-np-row-id'));
-    });
-    catsBox.querySelectorAll('[data-catdrag]').forEach(function (head) {
-      installCatTouchDrag(head, head.getAttribute('data-catdrag'));
-    });
-    box.querySelector('[data-np-cat-new]').addEventListener('click', function () { newCategoryDialog(); });
-    box.querySelector('[data-np-cat-manage]').addEventListener('click', function () { showView('cats'); });
+  }
+
+  function renderList() {
+    var box = main();
+    if (!box) return;
+    if (listObserver) { listObserver.disconnect(); listObserver = null; }
+    renderTree();
+    syncChrome();
+    box.innerHTML = '<div class="np-list" data-np-list></div>';
     renderNoteCards();
   }
 
@@ -1251,7 +1312,7 @@ window.LifeNotepaper = (function () {
   function renderCatsManage() {
     var box = main();
     if (!box) return;
-    updateCount();
+    syncChrome();
     var d = data();
     // 计数与侧栏同口径：子树聚合（父分类含所有后代便签）。
     var counts = {};
@@ -1280,15 +1341,13 @@ window.LifeNotepaper = (function () {
     }).join('');
     box.innerHTML =
       '<div class="np-subpage">' +
-      '<div class="np-subpage-head"><button type="button" class="btn btn-sm" data-np-back>‹ 返回</button>' +
-      '<h3>管理分类</h3>' +
+      '<div class="np-subpage-head">' +
       '<button type="button" class="btn btn-sm btn-primary" data-np-cat-new>＋ 新建分类</button></div>' +
       '<div class="np-catrow is-fixed" data-catdrop-root title="把分类拖到这里＝移回顶级"><span class="np-catrow-dot np-catrow-dot-uncat" aria-hidden="true"></span>' +
       '<span class="np-catrow-name">未分类</span>' +
       '<span class="np-catrow-count">' + (counts[UNCATEGORIZED] || 0) + ' 笺 · 拖分类到此移回顶级</span></div>' +
       (rows || '<p class="np-empty">还没有分类。点「＋ 新建分类」创建第一个分类；分类可无限嵌套（「＋子」建子分类，或把一个分类拖到另一个中部变成子分类，拖到行上/下边缘调整顺序），便签可拖拽或经「⋯」菜单移入分类。</p>') +
       '</div>';
-    box.querySelector('[data-np-back]').addEventListener('click', function () { showView('list'); });
     box.querySelector('[data-np-cat-new]').addEventListener('click', function () { newCategoryDialog(); });
     box.addEventListener('click', function (event) {
       var row = event.target.closest('[data-catrow]');
@@ -1509,6 +1568,7 @@ window.LifeNotepaper = (function () {
 
   function refreshCurrentView() {
     if (!overlay) return;
+    renderTree();
     // 列表整页重渲染：移动分类后侧栏计数 / 高亮同步刷新（renderList 末尾会调 renderNoteCards）。
     if (view === 'list') renderList();
     else if (view === 'trash') renderTrash();
@@ -1530,7 +1590,7 @@ window.LifeNotepaper = (function () {
         }
       }
     }
-    updateCount();
+    syncChrome();
   }
 
   /* ---------------- 导入 ---------------- */
@@ -1561,7 +1621,7 @@ window.LifeNotepaper = (function () {
           if (done === files.length) {
             notice('已导入 ' + files.length + ' 个文件');
             if (view === 'list') renderList();
-            updateCount();
+            syncChrome();
           }
         });
       });
@@ -1586,13 +1646,12 @@ window.LifeNotepaper = (function () {
     });
     box.innerHTML =
       '<div class="np-subpage">' +
-      '<div class="np-subpage-head"><button type="button" class="btn btn-sm" data-np-back>‹ 返回</button>' +
-      '<h3>回收站</h3>' +
+      '<div class="np-subpage-head">' +
       (d.trash.length ? '<button type="button" class="btn btn-sm np-danger" data-np-empty-trash>清空回收站</button>' : '') +
       '</div>' +
       (rows || '<p class="np-empty">回收站是空的。删除的花笺会先移到这里，可随时恢复。</p>') +
       '</div>';
-    box.querySelector('[data-np-back]').addEventListener('click', function () { showView('list'); });
+    syncChrome();
     var emptyBtn = box.querySelector('[data-np-empty-trash]');
     if (emptyBtn) emptyBtn.addEventListener('click', function () {
       if (!window.confirm('清空回收站？' + d.trash.length + ' 张花笺将被彻底删除，无法恢复。')) return;
@@ -1604,7 +1663,7 @@ window.LifeNotepaper = (function () {
       var row = event.target.closest('[data-np-id]');
       if (!row) return;
       var id = row.dataset.npId;
-      if (event.target.closest('[data-restore]')) { restoreNote(id); renderTrash(); updateCount(); }
+      if (event.target.closest('[data-restore]')) { restoreNote(id); renderTrash(); syncChrome(); }
       else if (event.target.closest('[data-purge]')) {
         var note = findTrash(id);
         if (!window.confirm('彻底删除「' + (note ? R.displayTitle(note) : '') + '」？无法恢复。')) return;
@@ -1621,6 +1680,8 @@ window.LifeNotepaper = (function () {
   // 偏好变更后同步已打开的花笺界面：字号即时生效，磁贴开关重渲染列表。
   function applyPrefsLive() {
     if (!overlay) return;
+    var shell = overlay.querySelector('.np-shell');
+    if (shell) shell.classList.toggle('rail-collapsed', !!data().prefs.rail);
     if (ed && ed.body) ed.body.style.setProperty('--np-font', data().prefs.fontSize + 'px');
     if (view === 'list') renderNoteCards();
   }
@@ -1637,6 +1698,7 @@ window.LifeNotepaper = (function () {
       '<span class="np-set-font"><input type="range" min="12" max="24" step="1" value="' + prefs.fontSize + '" data-np-font aria-label="编辑器字号">' +
       '<output data-np-font-out>' + prefs.fontSize + 'px</output></span></label>' +
       toggleRow('tileMd', '磁贴渲染 Markdown', '列表卡片渲染 Markdown（进视口才渲染）') +
+      toggleRow('rail', '收起分类栏', '左侧分类栏只留图标（同 Fushi 导航栏）') +
       '<div class="np-set-row"><span><b>快捷卡片快捷键</b><small>任意页面唤起悬浮花笺；选中文本时自动带入</small></span>' +
       '<button type="button" class="btn btn-sm np-hotkey" data-np-hotkey>' + esc(hotkeyLabel(hotkey)) + '</button></div>' +
       '<p class="np-set-note">偏好与便签随日历文件保存并同步；快捷键同时存本机。主题色跟随全站设置。</p>';
@@ -1704,7 +1766,6 @@ window.LifeNotepaper = (function () {
     box.innerHTML =
       '<div class="np-editor">' +
       '  <div class="np-editor-head">' +
-      '    <button type="button" class="btn btn-sm" data-np-back aria-label="返回列表">‹</button>' +
       '    <input type="text" class="np-title-input" data-np-title maxlength="120" placeholder="标题" value="' + esc(note.title) + '" aria-label="花笺标题" data-quick-skip="1">' +
       '    <button type="button" class="np-icon-btn' + (note.pinned ? ' is-on' : '') + '" data-np-pin title="' + (note.pinned ? '取消钉住' : '钉住置顶') + '" aria-pressed="' + note.pinned + '">📌</button>' +
       '    <button type="button" class="np-icon-btn" data-np-more title="更多操作">⋯</button>' +
@@ -1729,14 +1790,15 @@ window.LifeNotepaper = (function () {
       if (words) words.textContent = R.countChars(noteNow.content) + ' 字';
       var updated = overlay && overlay.querySelector('[data-np-updated]');
       if (updated) updated.textContent = shortStamp(noteNow.updatedAt);
-      updateCount();
+      syncChrome();
     }
     var field = hooks.bindEditor(host, function () {
       var noteNow = findNote(id);
       return noteNow ? noteNow.content : '';
     }, commit, Math.max(320, window.innerHeight - 220), '写点什么…支持 Markdown');
     ed = { id: id, field: field, host: host, body: box.querySelector('[data-np-body]') };
-    box.querySelector('[data-np-back]').addEventListener('click', function () { showView('list'); });
+    renderTree();
+    syncChrome();
     var titleInput = box.querySelector('[data-np-title]');
     titleInput.addEventListener('input', function () {
       var noteNow = findNote(id);
@@ -1986,7 +2048,7 @@ window.LifeNotepaper = (function () {
     var status = card.el.querySelector('[data-card-status]');
     if (status) status.textContent = '已保存 ' + R.nowStamp().slice(11);
     if (overlay && view === 'list') renderList();
-    updateCount();
+    syncChrome();
     return note.id;
   }
 
@@ -2025,7 +2087,7 @@ window.LifeNotepaper = (function () {
   function refresh() {
     if (card && card.noteId && !findNote(card.noteId)) { card.noteId = null; }
     if (!overlay) return;
-    updateCount();
+    syncChrome();
     if (view === 'list') renderList();
     else if (view === 'trash') renderTrash();
     else if (view === 'cats') renderCatsManage();
