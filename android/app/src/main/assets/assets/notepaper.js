@@ -820,7 +820,7 @@ window.LifeNotepaper = (function () {
   }
 
   // 分类行长按拖拽（与便签行同一套 380ms 提起语义）：落到命名分类 = 变子分类，
-  // 落到「全部」（侧栏）/ 顶级行（管理页）= 移回顶级；自身子树不高亮，落点防循环。
+  // 落到「全部 / 未分类 / 空白区」（侧栏）/ 顶级行（管理页）= 移回顶级；自身子树不高亮，落点防循环。
   function installCatTouchDrag(el, cat) {
     var timer = null;
     var ghost = null;
@@ -925,6 +925,8 @@ window.LifeNotepaper = (function () {
     var ordered = R.orderedCats(d.cats);
     function catGroupHtml(key, label, count, named, depth) {
       var open = !!expandedCats[key];
+      // 有子分类时即使没有直挂便签也不显示「(空)」——子分类行就是它的内容。
+      var hasKids = named && ordered.some(function (c) { return R.catParent(c) === key; });
       var rows = '';
       if (open) {
         var list = d.notes.filter(function (note) {
@@ -939,13 +941,14 @@ window.LifeNotepaper = (function () {
             '" role="button" tabindex="0" aria-label="打开花笺 ' + esc(R.displayTitle(note)) + '">' +
             (note.pinned ? '<span class="np-cat-note-pin" aria-hidden="true">📌</span>' : '') +
             '<span class="np-cat-note-title">' + esc(R.displayTitle(note)) + '</span></div>';
-        }).join('') || '<p class="np-cat-note-empty">（空）</p>';
+        }).join('') || (hasKids ? '' : '<p class="np-cat-note-empty">（空）</p>');
       }
-      // 「全部」不是真实分类，不接受便签拖放，但是「分类移回顶级」的落点；
+      // 「全部 / 未分类」不是便签落点，但都是「分类移回顶级」的落点（侧栏空白区同理）；
       // 未分类与命名分类是便签的拖放目标，命名分类同时也是文件夹拖拽源 / 落点。
       var dot = key === '' ? '' :
         '<span class="np-cat-dot" style="background:' + (named ? catColor(key) : 'var(--muted)') + '" aria-hidden="true"></span>';
-      return '<div class="np-cat-group"' + (key === '' ? ' data-catdrop-root' : ' data-cat-drop="' + esc(key) + '"') +
+      return '<div class="np-cat-group"' + (key === '' ? '' : ' data-cat-drop="' + esc(key) + '"') +
+        (key === '' || key === UNCATEGORIZED ? ' data-catdrop-root' : '') +
         (named ? ' data-catdrop="' + esc(key) + '"' : '') + '>' +
         '<div class="np-cat' + (activeCat === key ? ' is-active' : '') + '" data-cat="' + esc(key) + '"' +
         (named ? ' data-cat-named="' + esc(key) + '" data-catdrag="' + esc(key) + '" draggable="true"' : '') +
@@ -976,7 +979,7 @@ window.LifeNotepaper = (function () {
       '<div class="np-layout">' +
       '  <aside class="np-side">' +
       '    <input type="search" class="np-search" data-np-search placeholder="搜索标题或内容…" value="' + esc(search) + '" aria-label="搜索花笺">' +
-      '    <div class="np-cats" data-np-cats>' + cats + '</div>' +
+      '    <div class="np-cats" data-np-cats data-catdrop-root>' + cats + '</div>' +
       '    <div class="np-cat-tools">' +
       '      <button type="button" class="btn btn-sm" data-np-cat-new>＋ 新建分类</button>' +
       '      <button type="button" class="btn btn-sm" data-np-cat-manage>管理分类</button>' +
@@ -1037,8 +1040,9 @@ window.LifeNotepaper = (function () {
       categoryMenu(btn.getAttribute('data-cat-named'), event.clientX, event.clientY);
     });
     // 桌面原生拖拽：便签卡片 / 侧栏展开行拖到「未分类 / 命名分类」分组；
-    // 分类行（文件夹）拖到命名分类 = 变子分类，拖到「全部」= 移回顶级。
+    // 分类行（文件夹）拖到命名分类 = 变子分类，拖到「全部 / 未分类 / 空白区」= 移回顶级。
     var dropHead = null;
+    var dragCat = null;      // 正在拖的分类路径：自身子树不高亮、不接受落点
     function clearDropHead() {
       if (dropHead) dropHead.classList.remove('is-drop');
       dropHead = null;
@@ -1052,7 +1056,8 @@ window.LifeNotepaper = (function () {
       }
       var head = event.target.closest('[data-catdrag]');
       if (!head) return;
-      event.dataTransfer.setData('text/np-cat', head.getAttribute('data-catdrag'));
+      dragCat = head.getAttribute('data-catdrag');
+      event.dataTransfer.setData('text/np-cat', dragCat);
       event.dataTransfer.effectAllowed = 'move';
     });
     catsBox.addEventListener('dragover', function (event) {
@@ -1063,6 +1068,8 @@ window.LifeNotepaper = (function () {
       if (zone) {
         if (isCat) {
           if (!zone.hasAttribute('data-catdrop') && !zone.hasAttribute('data-catdrop-root')) zone = null;
+          else if (dragCat && zone.hasAttribute('data-catdrop') &&
+              R.catWithin(zone.getAttribute('data-catdrop'), dragCat)) zone = null;
         } else if (!zone.hasAttribute('data-cat-drop')) zone = null;
       }
       if (!zone) { clearDropHead(); return; }
@@ -1096,7 +1103,7 @@ window.LifeNotepaper = (function () {
         renderList();
       }
     });
-    catsBox.addEventListener('dragend', clearDropHead);
+    catsBox.addEventListener('dragend', function () { clearDropHead(); dragCat = null; });
     catsBox.querySelectorAll('[data-np-row-id]').forEach(function (row) {
       installTouchDrag(row, row.getAttribute('data-np-row-id'));
     });
@@ -1182,10 +1189,18 @@ window.LifeNotepaper = (function () {
     if (!box) return;
     updateCount();
     var d = data();
+    // 计数与侧栏同口径：子树聚合（父分类含所有后代便签）。
     var counts = {};
     d.notes.forEach(function (note) {
-      var key = note.category || UNCATEGORIZED;
-      counts[key] = (counts[key] || 0) + 1;
+      if (!note.category) {
+        counts[UNCATEGORIZED] = (counts[UNCATEGORIZED] || 0) + 1;
+        return;
+      }
+      var prefix = '';
+      R.catSegments(note.category).forEach(function (seg) {
+        prefix = prefix ? prefix + '/' + seg : seg;
+        counts[prefix] = (counts[prefix] || 0) + 1;
+      });
     });
     var rows = R.orderedCats(d.cats).map(function (cat) {
       var depth = R.catSegments(cat).length - 1;
