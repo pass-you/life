@@ -1012,7 +1012,7 @@ window.LifeNotepaper = (function () {
         (named ? '<button type="button" class="np-cat-more" data-cat-more="' + esc(key) +
           '" aria-label="管理分类 ' + esc(label) + '" title="管理分类">⋯</button>' : '') +
         '</div>' +
-        (open ? '<div class="np-cat-notes">' + rows + '</div>' : '') +
+        (open ? '<div class="np-cat-notes" style="--np-depth:' + depth + '">' + rows + '</div>' : '') +
         '</div>';
     }
     var cats = catGroupHtml('', '全部', d.notes.length, false, 0) +
