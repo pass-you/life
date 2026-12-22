@@ -1895,6 +1895,7 @@
 
     var overlay = document.createElement('div');
     overlay.className = 'expense-modal cast-modal';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-label', '互联');

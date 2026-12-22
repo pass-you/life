@@ -556,6 +556,7 @@ window.LangStudy = (function () {
     lastFocus = document.activeElement;
     overlay = document.createElement('div');
     overlay.className = 'expense-modal lang-modal';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-label', '语言学习');

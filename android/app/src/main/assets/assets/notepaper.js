@@ -656,6 +656,7 @@ window.LifeNotepaper = (function () {
     lastFocus = document.activeElement;
     overlay = document.createElement('div');
     overlay.className = 'expense-modal np-modal';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-label', '花笺');

@@ -843,6 +843,7 @@
 
     var overlay = document.createElement('div');
     overlay.className = 'expense-modal world-modal';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-label', '世界地图');

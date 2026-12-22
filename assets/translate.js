@@ -765,6 +765,7 @@ window.LifeTranslate = (function () {
     closeCard();
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal tr-modal';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'tr-title');

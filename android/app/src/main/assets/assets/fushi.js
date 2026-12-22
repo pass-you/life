@@ -85,6 +85,12 @@
     lastFocus = document.activeElement;
     overlay = document.createElement('div');
     overlay.className = 'expense-modal fushi-modal';
+    overlay.__hkClose = function () {
+      if (root.FushiDict && root.FushiDict.isPopupOpen()) root.FushiDict.closePopup();
+      if (root.FushiReader && root.FushiReader.isOpen()) root.FushiReader.close();
+      if (root.FushiVideo && root.FushiVideo.isOpen()) root.FushiVideo.close();
+      close();
+    };
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-label', 'Fushi 沉浸学习');

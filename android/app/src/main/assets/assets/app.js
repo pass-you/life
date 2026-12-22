@@ -3515,18 +3515,18 @@
     { id: 'settings', label: '打开 / 关闭设置', hint: '全站设置页（日 / 月 / 年顶栏齿轮）', group: '导航' },
     { id: 'prevDay', label: '昨天', hint: '跳到前一天；不在日页面时从今天起算', group: '导航' },
     { id: 'nextDay', label: '明天', hint: '跳到后一天；不在日页面时从今天起算', group: '导航' },
-    { id: 'movie', label: '打开找电影', hint: '找电影面板', group: '模块' },
-    { id: 'music', label: '打开音乐', hint: '音乐面板', group: '模块' },
-    { id: 'meal', label: '打开食谱', hint: '食谱面板', group: '模块' },
-    { id: 'book', label: '打开读书', hint: '书架', group: '模块' },
-    { id: 'expense', label: '打开记账', hint: '记账面板', group: '模块' },
-    { id: 'plan', label: '打开计划', hint: '计划面板', group: '模块' },
-    { id: 'world', label: '打开世界地图', hint: '世界地图与留学指南', group: '模块' },
-    { id: 'cast', label: '打开互联', hint: '投屏互控与局域网枢纽', group: '模块' },
-    { id: 'translate', label: '打开翻译', hint: '在线互译面板', group: '模块' },
-    { id: 'lang', label: '打开语言学习', hint: '雅思词汇与日语 N2', group: '模块' },
-    { id: 'notepaper', label: '打开花笺', hint: '便签与随手记', group: '模块' },
-    { id: 'fushi', label: '打开 Fushi', hint: '沉浸学习 · 读查记复习', group: '模块' }
+    { id: 'movie', label: '打开 / 关闭找电影', hint: '找电影面板', group: '模块' },
+    { id: 'music', label: '打开 / 关闭音乐', hint: '音乐面板', group: '模块' },
+    { id: 'meal', label: '打开 / 关闭食谱', hint: '食谱面板', group: '模块' },
+    { id: 'book', label: '打开 / 关闭读书', hint: '书架', group: '模块' },
+    { id: 'expense', label: '打开 / 关闭记账', hint: '记账面板', group: '模块' },
+    { id: 'plan', label: '打开 / 关闭计划', hint: '计划面板', group: '模块' },
+    { id: 'world', label: '打开 / 关闭世界地图', hint: '世界地图与留学指南', group: '模块' },
+    { id: 'cast', label: '打开 / 关闭互联', hint: '投屏互控与局域网枢纽', group: '模块' },
+    { id: 'translate', label: '打开 / 关闭翻译', hint: '在线互译面板', group: '模块' },
+    { id: 'lang', label: '打开 / 关闭语言学习', hint: '雅思词汇与日语 N2', group: '模块' },
+    { id: 'notepaper', label: '打开 / 关闭花笺', hint: '便签与随手记', group: '模块' },
+    { id: 'fushi', label: '打开 / 关闭 Fushi', hint: '沉浸学习 · 读查记复习', group: '模块' }
   ];
   const HOTKEY_ENTRY_SELECTORS = {
     movie: '[data-movies-open]', music: '[data-music-open]', meal: '[data-meals-open]',
@@ -3677,6 +3677,65 @@
     return { y: t.getFullYear(), m: t.getMonth() + 1, d: t.getDate() };
   }
 
+  // 模块面板识别：记账日 / 月 / 年面板是裸 expense-modal（无附加类）。
+  const HOTKEY_MODAL_SELECTORS = {
+    movie: '.movie-modal:not(.music-modal):not(.book-modal):not(.meal-modal)',
+    music: '.music-modal', meal: '.meal-modal', book: '.book-modal', plan: '.plan-modal:not(.graph-modal)',
+    world: '.world-modal', cast: '.cast-modal', translate: '.tr-modal',
+    lang: '.lang-modal', notepaper: '.np-modal', fushi: '.fushi-modal'
+  };
+  function hotkeyModalFor(id) {
+    if (id === 'expense') {
+      const all = document.querySelectorAll('.expense-modal');
+      for (let i = 0; i < all.length; i += 1) if (all[i].classList.length === 1) return all[i];
+      return null;
+    }
+    const sel = HOTKEY_MODAL_SELECTORS[id];
+    return sel ? document.querySelector(sel) : null;
+  }
+
+  // 真实关闭一个面板：优先模块自挂的 __hkClose（与 × 同一套落盘 / 确认），
+  // 兜底点关闭按钮；返回 false 表示用户在确认框里取消，面板仍在。
+  function hkDismiss(el) {
+    if (typeof el.__hkClose === 'function') el.__hkClose();
+    else {
+      const btn = el.querySelector('.expense-close');
+      if (btn) btn.click();
+    }
+    return !el.isConnected;
+  }
+
+  // 从最上层往下逐个真实关闭全部浮层；任一确认被取消即停止（不强关、不丢草稿）。
+  function hkClearBlockers() {
+    if (window.LifeTranslate && LifeTranslate.dismissCard()) { /* 悬浮翻译卡先收 */ }
+    const npFloat = document.querySelector('.np-card-float');
+    if (npFloat) {
+      const npFloatClose = npFloat.querySelector('[data-card-close]');
+      if (npFloatClose) npFloatClose.click();
+    }
+    const syncPanel = document.querySelector('.local-sync-overlay');
+    if (syncPanel) {
+      const syncClose = syncPanel.querySelector('[data-sync-close]');
+      if (syncClose) syncClose.click();
+    }
+    if (window.MusicPlayerUI && MusicPlayerUI.isPlayerOpen()) MusicPlayerUI.closePlayer();
+    const lightbox = document.querySelector('.img-lightbox');
+    if (lightbox) {
+      const lbClose = lightbox.querySelector('.img-lightbox-close');
+      if (lbClose) lbClose.click();
+    }
+    for (let guard = 0; guard < 8; guard += 1) {
+      const modals = document.querySelectorAll('.expense-modal');
+      if (!modals.length) return true;
+      const top = modals[modals.length - 1];
+      // 图谱自挂真实关闭（含落盘），避免兜底点到逐层 back。
+      if (top.classList.contains('graph-modal') && top.__graphClose) top.__graphClose();
+      else if (!hkDismiss(top)) return false;
+      if (top.isConnected) return false;
+    }
+    return !document.querySelector('.expense-modal');
+  }
+
   function runHotkeyAction(id) {
     if (id === 'back') { window.__lifeBack(); return; }
     if (id === 'settings') {
@@ -3691,6 +3750,10 @@
       if (next) location.hash = '#/' + next.y + '/' + next.m + '/' + next.d;
       return;
     }
+    // 模块开关：已打开 → 真实关闭退出（草稿落盘 / 未保存确认与点 × 一致）；
+    // 被其它面板占屏 → 先逐个真实关闭（用户取消放弃草稿则中止），再打开目标。
+    if (hotkeyModalFor(id)) { hkClearBlockers(); return; }
+    if (document.querySelector('.expense-modal') && !hkClearBlockers()) return;
     // 优先点当前页面的入口按钮：日 / 月 / 年各自的入口语义（清单范围等）保持一致。
     const sel = HOTKEY_ENTRY_SELECTORS[id];
     const btn = sel ? app.querySelector(sel) : null;
@@ -3745,7 +3808,8 @@
             '<button type="button" class="btn btn-sm" data-hk-clear="' + a.id + '" hidden>清除</button></span></div>';
         }).join('') + '</section>';
     }).join('') +
-      '<p class="settings-hint">点「录制」后按下新组合键（Esc 取消）：须带 Ctrl / Alt / ⌘，或用 F1–F12，' +
+      '<p class="settings-hint">模块快捷键是开关：按一下打开，再按一下退出（草稿自动保存，与点 × 一致）。' +
+      '点「录制」后按下新组合键（Esc 取消）：须带 Ctrl / Alt / ⌘，或用 F1–F12，' +
       '支持字母、数字、标点（, . / ; - = [ ] 等）、方向键与 Space / Home / End / PageUp / PageDown；与花笺 / 翻译快捷键自动查重。' +
       'Ctrl+S 保留给保存文件；浏览器自身保留的组合（如 Ctrl+W / Ctrl+T）无法被网页接管。' +
       '绑定随日历 MD 文件保存并同步，换设备导入即恢复。</p>';
@@ -8906,6 +8970,7 @@
 
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'finance-title');
@@ -9018,6 +9083,7 @@
 
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'finance-title');
@@ -9410,6 +9476,7 @@
 
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'expense-title');
@@ -10302,6 +10369,7 @@
     if (document.querySelector('.expense-modal')) return;
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal plan-modal';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'plan-title');
@@ -10905,6 +10973,14 @@
 
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal movie-modal movie-archive';
+    overlay.__hkClose = function () {
+      const page = detail.querySelector('.film-note-page');
+      if (page && !page.hidden) {
+        closeFilmNoteIfOpen(detail);
+        if (!page.hidden) return; // 用户取消放弃未保存笔记：留在原地
+      }
+      close();
+    };
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'movie-title');
@@ -11400,6 +11476,14 @@
 
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal movie-modal';
+    overlay.__hkClose = function () {
+      const page = detail.querySelector('.film-note-page');
+      if (page && !page.hidden) {
+        closeFilmNoteIfOpen(detail);
+        if (!page.hidden) return; // 用户取消放弃未保存笔记：留在原地
+      }
+      close();
+    };
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'movie-title');
@@ -13039,6 +13123,7 @@
 
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal movie-modal music-modal movie-archive';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'music-title');
@@ -13302,6 +13387,7 @@
 
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal movie-modal music-modal';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'music-title');
@@ -15125,6 +15211,10 @@
     const route = parseRoute();
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal movie-modal book-modal';
+    overlay.__hkClose = function () {
+      if (window.BookReader && BookReader.isOpen()) BookReader.close();
+      close();
+    };
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'book-title');
@@ -16560,6 +16650,7 @@
 
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal movie-modal meal-modal movie-archive';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'meal-title');
@@ -16839,6 +16930,7 @@
 
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal movie-modal meal-modal';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'meal-title');
@@ -17641,6 +17733,7 @@
     const known = {};
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal movie-modal meal-modal my-meal-modal';
+    overlay.__hkClose = close;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'my-meal-title');
@@ -17830,6 +17923,7 @@
 
     const overlay = document.createElement('div');
     overlay.className = 'expense-modal my-meal-editor';
+    overlay.__hkClose = cancel;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'myr-heading');
