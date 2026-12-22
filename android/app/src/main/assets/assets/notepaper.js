@@ -141,6 +141,10 @@ window.LifeNotepaper = (function () {
       notice('与翻译快捷键冲突，请换一个组合', true);
       return false;
     }
+    if (window.__lifeHotkeyOwner && window.__lifeHotkeyOwner(next)) {
+      notice('与' + window.__lifeHotkeyOwner(next) + '冲突，请换一个组合', true);
+      return false;
+    }
     hotkey = next;
     persistHotkey();
     window.dispatchEvent(new Event('life:notepaper-change'));

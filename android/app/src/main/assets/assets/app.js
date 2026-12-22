@@ -661,6 +661,9 @@
     // 界面字体：'default' 即 CSS 默认字体栈；其余 id 见 FONT_PRESETS。
     font: 'default',
     fontName: '', // 自定义导入字体的显示名（随 MD「界面字体名」行导出 / 恢复）
+    // 编辑框偏好（设置 →「编辑」）：打字机 / 专注模式与编辑框配色，随 MD「编辑偏好」行同步；
+    // 自定义背景图只存本机（与自定义字体同策略），不随 MD 走。
+    editorPrefs: { typewriter: false, focus: false, bg: '', text: '', opacity: 30 },
     birthday: null, // { y, m, d }；null 表示尚未设置，沿用默认范围
     birthdayType: 'solar', // 'solar' 阳历 | 'lunar' 阴历（农历月日）
     years: {},
@@ -3240,6 +3243,8 @@
   const SETTINGS_TABS = [
     { id: 'general', label: '通用', group: '应用', desc: '数据、同步与更新' },
     { id: 'appearance', label: '外观', group: '应用', desc: '主题色与界面字体' },
+    { id: 'hotkeys', label: '快捷键', group: '应用', desc: '导航与模块唤起' },
+    { id: 'editor', label: '编辑', group: '应用', desc: '打字机 · 专注 · 编辑框配色' },
     { id: 'diag', label: '诊断', group: '应用', desc: '卡顿采集与脱敏报告' },
     { id: 'notepaper', label: '花笺', group: '模块', desc: '便签与随手记' },
     { id: 'translate', label: '翻译', group: '模块', desc: '悬浮翻译与快捷键' },
@@ -3259,6 +3264,8 @@
   const SETTINGS_ICONS = {
     general: settingsIcon('<path d="M4 7.5h8M17.5 7.5H20M4 16.5h2.5M12 16.5h8"/><circle cx="14.8" cy="7.5" r="2.2"/><circle cx="9.2" cy="16.5" r="2.2"/>'),
     appearance: settingsIcon('<path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.4 0 2.2-.9 2.2-2 0-1.5-1.3-1.9-1.3-3.1 0-1.1.9-1.9 2.1-1.9h1.7c2.2 0 3.8-1.7 3.8-3.9C20.5 6 16.6 3.5 12 3.5Z"/><circle cx="7.6" cy="10.2" r="1.1"/><circle cx="11.2" cy="7.3" r="1.1"/><circle cx="15.6" cy="8.4" r="1.1"/>'),
+    hotkeys: settingsIcon('<rect x="3" y="7" width="18" height="11" rx="2"/><path d="M6 10.5h1M9.5 10.5h1M13 10.5h1M16.5 10.5h1M7 14.5h10"/>'),
+    editor: settingsIcon('<path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1Z"/><path d="M13.5 6.5l3 3"/>'),
     diag: settingsIcon('<path d="M3.5 12.5h4l2-5.5 3 10 2.5-7 1.5 2.5h4"/>'),
     notepaper: settingsIcon('<circle cx="12" cy="12" r="2.1"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(72 12 12)"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(144 12 12)"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(216 12 12)"/><path d="M12 9.9C10.4 8.4 10.4 5.2 12 3.6C13.6 5.2 13.6 8.4 12 9.9Z" transform="rotate(288 12 12)"/>'),
     translate: settingsIcon('<path d="M4 5.5h8M8 3.5v2M6.3 5.5c.8 3.4 3.1 6.2 6.2 8"/><path d="M10.8 5.5c-.9 3.7-3.5 6.9-7.3 8.7"/><path d="M13.5 20.5l4-9.5 4 9.5M14.9 17.2h5.2"/>'),
@@ -3497,6 +3504,553 @@
     return function () { clearInterval(timer); };
   }
 
+  /* ---------------- 快捷键（设置 →「快捷键」） ----------------
+   * 导航 / 设置 / 模块唤起 / 昨天 / 明天 的全局快捷键。录制规范与花笺 / 翻译一致：
+   * 必须 Ctrl / Alt / ⌘ 组合或 F1–F12，避免裸键打断输入；三方互相查重。
+   * 绑定随 MD 头部「快捷键」行导出 / 导入恢复，默认全空（不写行）。 */
+
+  const HOTKEYS_KEY = 'life.hotkeys';
+  const HOTKEY_ACTIONS = [
+    { id: 'back', label: '返回 / 退出当前页面', hint: '与 Esc / 安卓返回键一致，逐层退出', group: '导航' },
+    { id: 'settings', label: '打开 / 关闭设置', hint: '全站设置页（日 / 月 / 年顶栏齿轮）', group: '导航' },
+    { id: 'prevDay', label: '昨天', hint: '跳到前一天；不在日页面时从今天起算', group: '导航' },
+    { id: 'nextDay', label: '明天', hint: '跳到后一天；不在日页面时从今天起算', group: '导航' },
+    { id: 'movie', label: '打开找电影', hint: '找电影面板', group: '模块' },
+    { id: 'music', label: '打开音乐', hint: '音乐面板', group: '模块' },
+    { id: 'meal', label: '打开食谱', hint: '食谱面板', group: '模块' },
+    { id: 'book', label: '打开读书', hint: '书架', group: '模块' },
+    { id: 'expense', label: '打开记账', hint: '记账面板', group: '模块' },
+    { id: 'plan', label: '打开计划', hint: '计划面板', group: '模块' },
+    { id: 'world', label: '打开世界地图', hint: '世界地图与留学指南', group: '模块' },
+    { id: 'cast', label: '打开互联', hint: '投屏互控与局域网枢纽', group: '模块' },
+    { id: 'translate', label: '打开翻译', hint: '在线互译面板', group: '模块' },
+    { id: 'lang', label: '打开语言学习', hint: '雅思词汇与日语 N2', group: '模块' },
+    { id: 'notepaper', label: '打开花笺', hint: '便签与随手记', group: '模块' },
+    { id: 'fushi', label: '打开 Fushi', hint: '沉浸学习 · 读查记复习', group: '模块' }
+  ];
+  const HOTKEY_ENTRY_SELECTORS = {
+    movie: '[data-movies-open]', music: '[data-music-open]', meal: '[data-meals-open]',
+    book: '[data-books-open]', expense: '[data-expense-open]', plan: '[data-plan-open]',
+    world: '[data-world-open]', cast: '[data-cast-open]', translate: '[data-translate-open]',
+    lang: '[data-lang-open]', notepaper: '[data-notepaper-open]', fushi: '[data-fushi-open]'
+  };
+  // 应用自身固定占用的组合：录制时直接拒绝，避免静默覆盖既有功能。
+  const HK_RESERVED = { 'Ctrl+S': '保存文件', 'Meta+S': '保存文件' };
+
+  function hkParse(str) {
+    const parts = String(str || '').split('+');
+    const key = parts[parts.length - 1];
+    if (!key) return null;
+    return {
+      ctrl: parts.indexOf('Ctrl') !== -1,
+      alt: parts.indexOf('Alt') !== -1,
+      shift: parts.indexOf('Shift') !== -1,
+      meta: parts.indexOf('Meta') !== -1,
+      key: key.length === 1 ? key.toUpperCase() : key
+    };
+  }
+
+  function hkNormalize(str) {
+    const hk = hkParse(str);
+    if (!hk) return '';
+    const isF = /^F([1-9]|1[0-2])$/.test(hk.key);
+    if (!hk.ctrl && !hk.alt && !hk.meta && !isF) return '';
+    if (!/^([A-Z0-9]|F([1-9]|1[0-2])|Arrow(Left|Right|Up|Down)|Space|Home|End|PageUp|PageDown)$/.test(hk.key)) return '';
+    const parts = [];
+    if (hk.ctrl) parts.push('Ctrl');
+    if (hk.alt) parts.push('Alt');
+    if (hk.shift) parts.push('Shift');
+    if (hk.meta) parts.push('Meta');
+    parts.push(hk.key);
+    return parts.join('+');
+  }
+
+  function hkLabel(str) {
+    return String(str || '').split('+').map(function (part) {
+      return part === 'Meta' ? '⌘' : part;
+    }).join(' + ');
+  }
+
+  function hkMatch(event, hk) {
+    let key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
+    if (key !== hk.key && event.code) {
+      // Alt+字母在部分键盘布局下 event.key 会被改写成组合字符：回退物理键位。
+      if (/^Key[A-Z]$/.test(event.code)) key = event.code.slice(3);
+      else if (/^Digit[0-9]$/.test(event.code)) key = event.code.slice(5);
+      else if (/^(F([1-9]|1[0-2])|Arrow(Left|Right|Up|Down)|Space|Home|End|PageUp|PageDown)$/.test(event.code)) key = event.code;
+    }
+    return key === hk.key && !!event.ctrlKey === hk.ctrl && !!event.altKey === hk.alt &&
+      !!event.shiftKey === hk.shift && !!event.metaKey === hk.meta;
+  }
+
+  let hotkeyMap = {};
+  try {
+    const stored = JSON.parse(localStorage.getItem(HOTKEYS_KEY) || '{}');
+    if (stored && typeof stored === 'object') {
+      HOTKEY_ACTIONS.forEach(function (a) {
+        const combo = hkNormalize(stored[a.id]);
+        if (combo) hotkeyMap[a.id] = combo;
+      });
+    }
+  } catch (err) { /* 隐私模式沿用空绑定 */ }
+
+  function persistHotkeys() {
+    try { localStorage.setItem(HOTKEYS_KEY, JSON.stringify(hotkeyMap)); } catch (err) { /* 本次会话仍生效 */ }
+  }
+
+  function serializeHotkeys() {
+    return HOTKEY_ACTIONS.filter(function (a) { return hotkeyMap[a.id]; })
+      .map(function (a) { return a.id + '=' + hotkeyMap[a.id]; }).join(',');
+  }
+
+  function parseHotkeysLine(line) {
+    const map = {};
+    const used = {};
+    let any = false;
+    String(line || '').split(',').forEach(function (pair) {
+      const eq = pair.indexOf('=');
+      if (eq <= 0) return;
+      const id = pair.slice(0, eq);
+      const combo = hkNormalize(pair.slice(eq + 1));
+      const known = HOTKEY_ACTIONS.some(function (a) { return a.id === id; });
+      if (!known || !combo || used[combo]) return;
+      map[id] = combo;
+      used[combo] = true;
+      any = true;
+    });
+    return any ? map : null;
+  }
+
+  // MD 导入恢复：只改本机，不置脏（避免导入后立即产生一次无意义推送）。
+  function restoreHotkeys(map) {
+    hotkeyMap = map || {};
+    persistHotkeys();
+  }
+
+  // 冲突返回占用方名称，供本栏目与花笺 / 翻译录制共用。
+  function hotkeyConflict(combo, exceptId) {
+    for (let i = 0; i < HOTKEY_ACTIONS.length; i += 1) {
+      const a = HOTKEY_ACTIONS[i];
+      if (a.id !== exceptId && hotkeyMap[a.id] === combo) return '快捷键「' + a.label + '」';
+    }
+    if (window.LifeNotepaper && LifeNotepaper.getHotkey && LifeNotepaper.getHotkey() === combo) return '花笺悬浮卡片快捷键';
+    if (window.LifeTranslate && LifeTranslate.getHotkey && LifeTranslate.getHotkey() === combo) return '翻译悬浮卡片快捷键';
+    return '';
+  }
+  window.__lifeHotkeyOwner = function (combo) { return hotkeyConflict(combo, null); };
+
+  function setHotkeyBinding(id, combo) {
+    if (combo) {
+      if (HK_RESERVED[combo]) return '该组合已用于' + HK_RESERVED[combo] + '，请换一个。';
+      const owner = hotkeyConflict(combo, id);
+      if (owner) return '与' + owner + '冲突，请换一个组合。';
+      hotkeyMap[id] = combo;
+    } else {
+      delete hotkeyMap[id];
+    }
+    persistHotkeys();
+    markDirty();
+    return '';
+  }
+
+  function hotkeyBaseDay() {
+    const route = parseRoute();
+    if (route.level === 'day') return { y: route.y, m: route.m, d: route.d };
+    const t = new Date();
+    return { y: t.getFullYear(), m: t.getMonth() + 1, d: t.getDate() };
+  }
+
+  function runHotkeyAction(id) {
+    if (id === 'back') { window.__lifeBack(); return; }
+    if (id === 'settings') {
+      const sm = document.querySelector('.settings-modal');
+      if (sm) { const c = sm.querySelector('.expense-close'); if (c) c.click(); }
+      else openSettings();
+      return;
+    }
+    if (id === 'prevDay' || id === 'nextDay') {
+      const base = hotkeyBaseDay();
+      const next = shiftDay(base.y, base.m, base.d, id === 'prevDay' ? -1 : 1);
+      if (next) location.hash = '#/' + next.y + '/' + next.m + '/' + next.d;
+      return;
+    }
+    // 优先点当前页面的入口按钮：日 / 月 / 年各自的入口语义（清单范围等）保持一致。
+    const sel = HOTKEY_ENTRY_SELECTORS[id];
+    const btn = sel ? app.querySelector(sel) : null;
+    if (btn) { btn.click(); return; }
+    const base = hotkeyBaseDay();
+    if (id === 'movie') openMovieModal(base.y, base.m, base.d, '');
+    else if (id === 'music') openMusicModal(base.y, base.m, base.d, '');
+    else if (id === 'meal') openRecipeModal(base.y, base.m, base.d, '');
+    else if (id === 'expense') openExpenseModal(base.y, base.m, base.d);
+    else if (id === 'book') openBookModal('');
+    else if (id === 'plan') openPlanModal();
+    else if (id === 'world' && window.WorldMap) WorldMap.open();
+    else if (id === 'cast' && window.Cast) Cast.open();
+    else if (id === 'translate' && window.LifeTranslate) LifeTranslate.open();
+    else if (id === 'lang' && window.LangStudy) LangStudy.open();
+    else if (id === 'notepaper' && window.LifeNotepaper) LifeNotepaper.open();
+    else if (id === 'fushi') {
+      ensureFushiLoaded().then(function () {
+        window.LifeFushi.open();
+      }).catch(function (err) { setNotice(err.message || 'Fushi 模块加载失败', true); });
+    }
+  }
+
+  function onGlobalHotkey(event) {
+    if (event.isComposing || event.repeat || event.defaultPrevented) return;
+    // 录制中（本栏目 / 花笺 / 翻译 / 互联）：按键归录制方，不触发动作。
+    if (document.querySelector('.is-recording')) return;
+    const act = document.activeElement;
+    if (act && act.classList && act.classList.contains('cast-custom-rec')) return;
+    for (let i = 0; i < HOTKEY_ACTIONS.length; i += 1) {
+      const combo = hotkeyMap[HOTKEY_ACTIONS[i].id];
+      if (!combo) continue;
+      const hk = hkParse(combo);
+      if (hk && hkMatch(event, hk)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        runHotkeyAction(HOTKEY_ACTIONS[i].id);
+        return;
+      }
+    }
+  }
+
+  function renderHotkeySettings(box) {
+    box.innerHTML = ['导航', '模块'].map(function (group) {
+      return '<section class="settings-section">' +
+        '<h3>' + (group === '导航' ? '导航与页面' : '模块入口') + '</h3>' +
+        HOTKEY_ACTIONS.filter(function (a) { return a.group === group; }).map(function (a) {
+          return '<div class="np-set-row"><span><b>' + a.label + '</b><small>' + a.hint + '</small></span>' +
+            '<span class="hk-row"><kbd class="hk-label" data-hk-label="' + a.id + '"></kbd>' +
+            '<button type="button" class="btn btn-sm np-hotkey" data-hk-record="' + a.id + '">录制</button>' +
+            '<button type="button" class="btn btn-sm" data-hk-clear="' + a.id + '" hidden>清除</button></span></div>';
+        }).join('') + '</section>';
+    }).join('') +
+      '<p class="settings-status" id="hk-set-status" role="status" aria-live="polite"></p>' +
+      '<p class="settings-hint">点「录制」后按下新组合键（Esc 取消）：须带 Ctrl / Alt / ⌘，或用 F1–F12，' +
+      '支持字母、数字、方向键与 Space / Home / End / PageUp / PageDown；与花笺 / 翻译快捷键自动查重。' +
+      'Ctrl+S 保留给保存文件；浏览器自身保留的组合（如 Ctrl+W / Ctrl+T）无法被网页接管。' +
+      '绑定随日历 MD 文件保存并同步，换设备导入即恢复。</p>';
+    const status = box.querySelector('#hk-set-status');
+    let recordingId = null;
+    let recordBtn = null;
+    function refresh() {
+      HOTKEY_ACTIONS.forEach(function (a) {
+        const combo = hotkeyMap[a.id] || '';
+        box.querySelector('[data-hk-label="' + a.id + '"]').textContent = combo ? hkLabel(combo) : '未设置';
+        box.querySelector('[data-hk-clear="' + a.id + '"]').hidden = !combo;
+      });
+    }
+    function stopRecord() {
+      if (recordBtn) { recordBtn.classList.remove('is-recording'); recordBtn.textContent = '录制'; }
+      recordingId = null;
+      recordBtn = null;
+      document.removeEventListener('keydown', onRecordKey, true);
+    }
+    function onRecordKey(event) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (event.key === 'Escape') { stopRecord(); status.textContent = '已取消录制。'; return; }
+      if (/^(Control|Alt|Shift|Meta)$/.test(event.key)) return;
+      const parts = [];
+      if (event.ctrlKey) parts.push('Ctrl');
+      if (event.altKey) parts.push('Alt');
+      if (event.shiftKey) parts.push('Shift');
+      if (event.metaKey) parts.push('Meta');
+      let key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
+      if (key === ' ') key = 'Space';
+      parts.push(key);
+      const combo = hkNormalize(parts.join('+'));
+      if (!combo) {
+        status.textContent = '请用 Ctrl / Alt / ⌘ 组合键，或 F1–F12 功能键，避免打断正常输入。';
+        return;
+      }
+      const err = setHotkeyBinding(recordingId, combo);
+      if (err) { status.textContent = err; return; }
+      stopRecord();
+      refresh();
+      status.textContent = '已绑定 ' + hkLabel(combo) + '。';
+    }
+    Array.prototype.forEach.call(box.querySelectorAll('[data-hk-record]'), function (btn) {
+      btn.addEventListener('click', function () {
+        if (recordingId === btn.dataset.hkRecord) { stopRecord(); status.textContent = ''; return; }
+        stopRecord();
+        recordingId = btn.dataset.hkRecord;
+        recordBtn = btn;
+        btn.classList.add('is-recording');
+        btn.textContent = '按下新快捷键…';
+        status.textContent = '按下新的组合键（Esc 取消）。';
+        document.addEventListener('keydown', onRecordKey, true);
+      });
+    });
+    Array.prototype.forEach.call(box.querySelectorAll('[data-hk-clear]'), function (btn) {
+      btn.addEventListener('click', function () {
+        stopRecord();
+        setHotkeyBinding(btn.dataset.hkClear, '');
+        refresh();
+        status.textContent = '已清除。';
+      });
+    });
+    refresh();
+    return stopRecord;
+  }
+
+  /* ---------------- 编辑框偏好（设置 →「编辑」） ----------------
+   * 打字机模式：光标所在块滚动到编辑框垂直中部（Typora 语义）；
+   * 专注模式：当前段落以外的块淡化，失焦恢复。作用于全站 Vditor IR 编辑框
+   * （日 / 月 / 年记录、全屏记录、计划、花笺）与兜底 textarea。
+   * 底色 / 字色 / 透明度随 MD「编辑偏好」行同步；背景图只存本机。 */
+
+  const EDITOR_BG_KEY = 'life.editor.bg';
+  let editorBgImage = '';
+
+  function loadEditorBg() {
+    try { editorBgImage = localStorage.getItem(EDITOR_BG_KEY) || ''; } catch (err) { /* 隐私模式 */ }
+  }
+
+  function editorPrefsSig() {
+    const p = state.editorPrefs;
+    const parts = [];
+    if (p.typewriter) parts.push('typewriter=1');
+    if (p.focus) parts.push('focus=1');
+    if (p.bg) parts.push('bg=' + p.bg);
+    if (p.text) parts.push('text=' + p.text);
+    if (p.opacity !== 30) parts.push('opacity=' + p.opacity);
+    return parts.join(',');
+  }
+
+  function parseEditorPrefsLine(line) {
+    const prefs = { typewriter: false, focus: false, bg: '', text: '', opacity: 30 };
+    let any = false;
+    String(line || '').split(',').forEach(function (pair) {
+      const eq = pair.indexOf('=');
+      if (eq <= 0) return;
+      const k = pair.slice(0, eq);
+      const v = pair.slice(eq + 1);
+      if (k === 'typewriter' && v === '1') { prefs.typewriter = true; any = true; }
+      else if (k === 'focus' && v === '1') { prefs.focus = true; any = true; }
+      else if ((k === 'bg' || k === 'text') && /^#[0-9a-f]{6}$/.test(v)) { prefs[k] = v; any = true; }
+      else if (k === 'opacity' && /^\d{1,3}$/.test(v) && Number(v) <= 100) { prefs.opacity = Number(v); any = true; }
+    });
+    return any ? prefs : null;
+  }
+
+  function initEditorModes(host) {
+    const pre = host.querySelector('.vditor-ir pre.vditor-reset');
+    if (!pre) return;
+    if (state.editorPrefs.typewriter) {
+      // 底部补半个视口的滚动余量：最后一行也能停在中部。
+      pre.style.setProperty('padding-bottom', Math.max(0, Math.round(pre.clientHeight / 2)) + 'px', 'important');
+    } else {
+      pre.style.removeProperty('padding-bottom');
+    }
+  }
+
+  function editorCaretBlock(pre) {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    let n = sel.getRangeAt(0).startContainer;
+    if (!pre.contains(n)) return null;
+    while (n && n.parentElement !== pre) n = n.parentElement;
+    return n && n.nodeType === 1 ? n : null;
+  }
+
+  function clearEditorFocus(host) {
+    const pre = host.querySelector('.vditor-ir pre.vditor-reset');
+    if (!pre) return;
+    pre.classList.remove('ed-focus');
+    const cur = pre.querySelector('.ed-focus-cur');
+    if (cur) cur.classList.remove('ed-focus-cur');
+  }
+
+  function updateEditorModes(host) {
+    const pre = host.querySelector('.vditor-ir pre.vditor-reset');
+    if (!pre) return;
+    const p = state.editorPrefs;
+    const block = editorCaretBlock(pre);
+    if (p.focus && block) {
+      pre.classList.add('ed-focus');
+      Array.prototype.forEach.call(pre.children, function (child) {
+        child.classList.toggle('ed-focus-cur', child === block);
+      });
+    } else {
+      clearEditorFocus(host);
+    }
+    if (p.typewriter && block && pre.scrollHeight > pre.clientHeight + 4) {
+      const top = block.getBoundingClientRect().top - pre.getBoundingClientRect().top + pre.scrollTop;
+      const target = Math.max(0, top - (pre.clientHeight - block.offsetHeight) / 2);
+      if (Math.abs(pre.scrollTop - target) > 2) pre.scrollTop = target;
+    }
+  }
+
+  function applyEditorPrefs() {
+    const p = state.editorPrefs;
+    const root = document.documentElement;
+    root.classList.toggle('ed-custom', !!(p.bg || editorBgImage));
+    root.classList.toggle('ed-custom-text', !!p.text);
+    root.style.setProperty('--ed-bg', p.bg || 'transparent');
+    root.style.setProperty('--ed-text', p.text || 'inherit');
+    root.style.setProperty('--ed-bg-image', editorBgImage ? 'url("' + editorBgImage + '")' : 'none');
+    root.style.setProperty('--ed-bg-opacity', String(p.opacity / 100));
+    Array.prototype.forEach.call(document.querySelectorAll('.vditor-host'), function (host) {
+      initEditorModes(host);
+      if (!p.focus) clearEditorFocus(host);
+    });
+  }
+
+  function renderEditorSettings(box) {
+    box.innerHTML =
+      '<section class="settings-section">' +
+      '<h3>编辑模式</h3>' +
+      '<div class="settings-auto">' +
+      '<label class="settings-toggle"><input type="checkbox" role="switch" id="ed-set-typewriter"><span>打字机模式（光标行始终滚动到编辑框中部）</span></label>' +
+      '<label class="settings-toggle"><input type="checkbox" role="switch" id="ed-set-focus"><span>专注模式（淡化当前段落以外的内容，失焦恢复）</span></label>' +
+      '</div>' +
+      '<p class="settings-hint">作用于全站 Markdown 编辑框：日 / 月 / 年记录、全屏记录、计划与花笺正文。</p>' +
+      '</section>' +
+      '<section class="settings-section">' +
+      '<h3>编辑框配色</h3>' +
+      '<div class="np-set-row"><span><b>背景颜色</b><small>纯色背景；「跟随主题」恢复默认纸面</small></span>' +
+      '<span class="hk-row"><input type="color" id="ed-set-bg" aria-label="编辑框背景颜色">' +
+      '<button type="button" class="btn btn-sm" id="ed-set-bg-reset">跟随主题</button></span></div>' +
+      '<div class="np-set-row"><span><b>字体颜色</b><small>编辑正文颜色；「跟随主题」恢复默认墨色</small></span>' +
+      '<span class="hk-row"><input type="color" id="ed-set-text" aria-label="编辑框字体颜色">' +
+      '<button type="button" class="btn btn-sm" id="ed-set-text-reset">跟随主题</button></span></div>' +
+      '</section>' +
+      '<section class="settings-section">' +
+      '<h3>自定义背景图</h3>' +
+      '<div class="settings-actions">' +
+      '<button type="button" class="btn btn-sm" id="ed-set-img">选择背景图片</button>' +
+      '<input type="file" id="ed-set-img-file" accept="image/*" hidden>' +
+      '<button type="button" class="btn btn-sm" id="ed-set-img-clear" hidden>移除图片</button>' +
+      '</div>' +
+      '<div class="np-set-row"><span><b>背景图透明度</b><small>越低越淡，文字越清晰</small></span>' +
+      '<span class="np-set-font"><input type="range" min="0" max="100" step="5" id="ed-set-opacity" aria-label="背景图透明度">' +
+      '<output id="ed-set-opacity-out"></output></span></div>' +
+      '<p class="settings-status" id="ed-set-status" role="status" aria-live="polite"></p>' +
+      '<p class="settings-hint">图片自动压缩后只存本机（与自定义字体同策略），不随 MD 同步，换设备需重新选择；' +
+      '模式开关、颜色与透明度随日历 MD 文件保存并同步。背景图衬在文字下方，建议透明度 20–40%。</p>' +
+      '</section>';
+    const tw = box.querySelector('#ed-set-typewriter');
+    const fc = box.querySelector('#ed-set-focus');
+    const bgInput = box.querySelector('#ed-set-bg');
+    const textInput = box.querySelector('#ed-set-text');
+    const opacity = box.querySelector('#ed-set-opacity');
+    const opacityOut = box.querySelector('#ed-set-opacity-out');
+    const imgBtn = box.querySelector('#ed-set-img');
+    const imgFile = box.querySelector('#ed-set-img-file');
+    const imgClear = box.querySelector('#ed-set-img-clear');
+    const status = box.querySelector('#ed-set-status');
+    function refresh() {
+      const p = state.editorPrefs;
+      tw.checked = p.typewriter;
+      fc.checked = p.focus;
+      bgInput.value = p.bg || '#ffffff';
+      textInput.value = p.text || '#333333';
+      opacity.value = String(p.opacity);
+      opacity.disabled = !editorBgImage;
+      opacityOut.textContent = p.opacity + '%';
+      imgClear.hidden = !editorBgImage;
+    }
+    tw.addEventListener('change', function () {
+      state.editorPrefs.typewriter = tw.checked;
+      applyEditorPrefs();
+      markDirty();
+    });
+    fc.addEventListener('change', function () {
+      state.editorPrefs.focus = fc.checked;
+      applyEditorPrefs();
+      markDirty();
+    });
+    // 拖动取色实时预览（不置脏），选定 / 关闭时落盘——与主题色取色器同节奏。
+    bgInput.addEventListener('input', function () {
+      state.editorPrefs.bg = bgInput.value;
+      applyEditorPrefs();
+    });
+    bgInput.addEventListener('change', function () {
+      state.editorPrefs.bg = bgInput.value;
+      applyEditorPrefs();
+      markDirty();
+    });
+    textInput.addEventListener('input', function () {
+      state.editorPrefs.text = textInput.value;
+      applyEditorPrefs();
+    });
+    textInput.addEventListener('change', function () {
+      state.editorPrefs.text = textInput.value;
+      applyEditorPrefs();
+      markDirty();
+    });
+    box.querySelector('#ed-set-bg-reset').addEventListener('click', function () {
+      state.editorPrefs.bg = '';
+      applyEditorPrefs();
+      markDirty();
+      refresh();
+    });
+    box.querySelector('#ed-set-text-reset').addEventListener('click', function () {
+      state.editorPrefs.text = '';
+      applyEditorPrefs();
+      markDirty();
+      refresh();
+    });
+    opacity.addEventListener('input', function () {
+      state.editorPrefs.opacity = Number(opacity.value);
+      opacityOut.textContent = opacity.value + '%';
+      applyEditorPrefs();
+    });
+    opacity.addEventListener('change', function () {
+      state.editorPrefs.opacity = Number(opacity.value);
+      applyEditorPrefs();
+      markDirty();
+    });
+    imgBtn.addEventListener('click', function () { imgFile.click(); });
+    imgFile.addEventListener('change', function () {
+      const file = imgFile.files && imgFile.files[0];
+      imgFile.value = '';
+      if (!file) return;
+      status.textContent = '正在压缩图片…';
+      compressImageBlob(file).then(function (blob) {
+        if (!box.isConnected) return;
+        if (blob.size > 2 * 1024 * 1024) {
+          status.textContent = '图片压缩后仍超过 2MB，请换一张小一点的。';
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = function () {
+          if (!box.isConnected) return;
+          const dataUrl = String(reader.result || '');
+          try {
+            localStorage.setItem(EDITOR_BG_KEY, dataUrl);
+          } catch (err) {
+            status.textContent = '本机存储空间不足，背景图未保存；请换一张更小的图片。';
+            return;
+          }
+          editorBgImage = dataUrl;
+          applyEditorPrefs();
+          refresh();
+          status.textContent = '背景图已设置（只存本机）。';
+        };
+        reader.onerror = function () {
+          if (box.isConnected) status.textContent = '图片读取失败，请重试。';
+        };
+        reader.readAsDataURL(blob);
+      }).catch(function () {
+        if (box.isConnected) status.textContent = '图片处理失败，请换一张试试。';
+      });
+    });
+    imgClear.addEventListener('click', function () {
+      editorBgImage = '';
+      try { localStorage.removeItem(EDITOR_BG_KEY); } catch (err) { /* 隐私模式 */ }
+      applyEditorPrefs();
+      refresh();
+      status.textContent = '已移除背景图。';
+    });
+    refresh();
+    status.textContent = editorBgImage ? '已设置背景图（本机）。' : '未设置背景图。';
+    return null;
+  }
+
   // 行式日志（仿 Velopack 共享日志）：只推慢事件 / 失败，经桥写本机 diag.log（1MB 轮转）。
   function diagLogLine(rec) {
     const d = new Date();
@@ -3651,7 +4205,9 @@
         });
         return function () { cancelled = true; if (cleanup) cleanup(); };
       },
-      diag: renderDiagSettings
+      diag: renderDiagSettings,
+      hotkeys: renderHotkeySettings,
+      editor: renderEditorSettings
     };
     const themePark = document.getElementById('themePark');
     const themeNode = themePark.querySelector('.theme');
@@ -3974,6 +4530,9 @@
     }
     // 翻译快捷键随文件走：文件里有就用文件的；没有则保留本机选择并随下次落盘补写。
     if (parsed.translateHotkey && window.LifeTranslate) LifeTranslate.restoreHotkey(parsed.translateHotkey);
+    // 全局快捷键与编辑框偏好随文件走：文件里有就用文件的；没有则保留本机并随下次落盘补写。
+    if (parsed.hotkeys) restoreHotkeys(parsed.hotkeys);
+    if (parsed.editorPrefs) state.editorPrefs = parsed.editorPrefs;
     // 生日随文件走：文件里有就用文件的；没有则保留本机设置并补写进文件。
     if (parsed.birthday) {
       const type = parsed.birthdayType || 'solar';
@@ -3994,6 +4553,7 @@
     if (parsed.tian && window.MealSource) MealSource.restoreTian(parsed.tian);
     applyTheme(state.color);
     applyFont(state.font);
+    applyEditorPrefs();
     maybeAskBirthday();
   }
 
@@ -7050,12 +7610,14 @@
           setValue(escapeSetextUnderlines(normalizeTaskLists(folding.expand(value))));
           markDirty();
           scheduleImageUpgrade();
+          updateEditorModes(host);
         },
         after: function () {
           ready = true;
           attachImgObserver();
           applySeed();
           scheduleImageUpgrade();
+          initEditorModes(host);
         }
       });
       if (seedAsync) {
@@ -7836,6 +8398,14 @@
         observer.observe(host, { childList: true, subtree: true });
         editor.__imgObserver = observer;
       }
+      // 打字机 / 专注模式：光标移动（键盘 / 点击）后刷新当前块；失焦恢复全部段落。
+      // spin 重建 DOM 后由 input 回调补刷（见上方 input 选项）。
+      host.addEventListener('keyup', function () { updateEditorModes(host); });
+      host.addEventListener('click', function () { updateEditorModes(host); });
+      host.addEventListener('focusout', function (event) {
+        if (event.relatedTarget && host.contains(event.relatedTarget)) return;
+        clearEditorFocus(host);
+      });
       const field = {
         editor: editor,
         setValue: setValue,
@@ -17600,6 +18170,8 @@
     const tianKey = tianCfg && /^[a-f0-9]{16,64}$/i.test(tianCfg.key) ? tianCfg.key : '';
     const ghValid = syncCfg && LifeGithubSync.valid(syncCfg) &&
       /^[A-Za-z0-9_.-]{10,200}$/.test(syncCfg.token) ? syncCfg : null;
+    const hkSig = serializeHotkeys();
+    const edSig = editorPrefsSig();
     const fields = [
       state.color,
       state.birthday ? state.birthday.y + '-' + state.birthday.m + '-' + state.birthday.d : '',
@@ -17614,7 +18186,9 @@
       window.LifeTranslate ? LifeTranslate.getHotkey() : '',
       window.LifeNotepaper ? LifeNotepaper.getHotkey() : '',
       state.expenseCats.join(','),
-      state.expenseCatsRemoved.join(',')
+      state.expenseCatsRemoved.join(','),
+      hkSig,
+      edSig
     ];
     // 导出时间戳分钟级变化：命中缓存但分钟翻了时只替换该行，不重建整片。
     if (sliceHit(mdSlices.header, fields)) {
@@ -17658,6 +18232,8 @@
     if (state.expenseCatsRemoved.length) {
       parts.push('- 记账分类删除：' + state.expenseCatsRemoved.join(','));
     }
+    if (hkSig) parts.push('- 快捷键：' + hkSig);
+    if (edSig) parts.push('- 编辑偏好：' + edSig);
     if (state.birthday) {
       parts.push('- 生日：' + state.birthday.y + '-' + pad2(state.birthday.m) + '-' + pad2(state.birthday.d));
       parts.push('- 生日历法：' + (state.birthdayType === 'lunar' ? '阴历' : '阳历'));
@@ -18085,6 +18661,8 @@
     let font = null;
     let fontName = null;
     let translateHotkey = null;
+    let hotkeys = null;
+    let editorPrefs = null;
     let birthday = null;
     let birthdayType = null;
     let tmdbKey = null;
@@ -18434,6 +19012,10 @@
           if (match && window.LifeTranslate && LifeTranslate.normalizeHotkey(match[1])) translateHotkey = match[1];
           match = /^-\s*花笺快捷键：\s*([A-Za-z0-9+]{2,40})\s*$/.exec(line);
           if (match && window.LifeNotepaper && LifeNotepaper.normalizeHotkey(match[1])) notepaperHotkey = match[1];
+          match = /^-\s*快捷键：\s*([A-Za-z0-9+=,]{3,600})\s*$/.exec(line);
+          if (match) hotkeys = parseHotkeysLine(match[1]);
+          match = /^-\s*编辑偏好：\s*([a-z0-9=#,]{3,120})\s*$/.exec(line);
+          if (match) editorPrefs = parseEditorPrefsLine(match[1]);
           match = /^-\s*记账分类：\s*(.+?)\s*$/.exec(line);
           if (match) {
             // 自定义分类随文件走：先于支出行注册进临时表；旧「记账快捷键」行不再识别。
@@ -18937,6 +19519,8 @@
         font: font,
         fontName: fontName,
         translateHotkey: translateHotkey,
+        hotkeys: hotkeys,
+        editorPrefs: editorPrefs,
         expenseCats: parsedExpenseCats,
         expenseCatsRemoved: parsedExpenseCatsRemoved,
         birthday: birthday,
@@ -19500,6 +20084,13 @@
   // 旧版「分类快选快捷键」已整体移除：清掉可能遗留的本地键，无残留。
   try { localStorage.removeItem('life.expense.hotkey'); } catch (err) { /* 隐私模式 */ }
   applyFont(state.font);
+  loadEditorBg();
+  applyEditorPrefs();
+  document.addEventListener('keydown', onGlobalHotkey, true);
+  // 打字机模式的底部余量随编辑框高度变化：窗口尺寸变化后重算。
+  window.addEventListener('resize', function () {
+    if (state.editorPrefs.typewriter) applyEditorPrefs();
+  });
 
   const initialDate = new Date();
   todayHint.textContent = '今天 ' + initialDate.getFullYear() + ' 年 ' +

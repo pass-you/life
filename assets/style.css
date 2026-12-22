@@ -16166,3 +16166,91 @@ button.fushi-row-main:hover b { color: var(--accent-ink); }
   .fushi-side-panel { top: 48px; bottom: 42px; }
   .fushi-lookup-side { grid-template-columns: 1fr; }
 }
+
+/* ---------- 设置 ·「快捷键」栏目 ---------- */
+
+.hk-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.hk-label {
+  padding: 4px 10px;
+  border: 1px solid var(--accent-line);
+  border-bottom-width: 2px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.hk-row input[type="color"] {
+  width: 42px;
+  height: 30px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+/* ---------- 设置 ·「编辑」栏目：编辑框自定义配色 ----------
+ * .ed-custom / .ed-custom-text 挂在 <html> 上（applyEditorPrefs）。
+ * 实际 DOM：宿主 .vditor-host 直接持有 toolbar/content（Vditor 把类加在宿主上），
+ * 底色与背景图都挂在宿主；::before 半透明层只作用于图，不随正文滚动；
+ * .vditor-content 自带 position:relative 且在伪元素之后，文字天然盖在图上。
+ * 正文 pre 背景保持透明（站点样式已是 transparent）。 */
+
+.ed-custom .vditor-host {
+  position: relative;
+  background: var(--ed-bg, transparent);
+}
+
+.ed-custom .vditor-host::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: var(--ed-bg-image, none);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  opacity: var(--ed-bg-opacity, 0.3);
+  pointer-events: none;
+}
+
+.ed-custom .vditor-host textarea.plan-input {
+  background: var(--ed-bg, transparent);
+}
+
+.ed-custom-text .vditor-host .vditor-ir pre.vditor-reset,
+.ed-custom-text .vditor-host .vditor-ir pre.vditor-reset p,
+.ed-custom-text .vditor-host .vditor-ir pre.vditor-reset li,
+.ed-custom-text .vditor-host .vditor-ir pre.vditor-reset h1,
+.ed-custom-text .vditor-host .vditor-ir pre.vditor-reset h2,
+.ed-custom-text .vditor-host .vditor-ir pre.vditor-reset h3,
+.ed-custom-text .vditor-host .vditor-ir pre.vditor-reset h4,
+.ed-custom-text .vditor-host .vditor-ir pre.vditor-reset h5,
+.ed-custom-text .vditor-host .vditor-ir pre.vditor-reset h6,
+.ed-custom-text .vditor-host .vditor-ir pre.vditor-reset td,
+.ed-custom-text .vditor-host .vditor-ir pre.vditor-reset th,
+.ed-custom-text .vditor-host textarea.plan-input {
+  color: var(--ed-text, inherit);
+}
+
+/* 专注模式：当前块以外的直接子块淡化；失焦（去掉 .ed-focus）全部恢复。 */
+.vditor-host .vditor-ir pre.vditor-reset.ed-focus > * {
+  opacity: 0.32;
+  transition: opacity 0.18s ease;
+}
+
+.vditor-host .vditor-ir pre.vditor-reset.ed-focus > .ed-focus-cur {
+  opacity: 1;
+}
+
+/* 打字机模式的底部滚动余量由 JS 按编辑框实际高度内联设置（padding-bottom）。 */

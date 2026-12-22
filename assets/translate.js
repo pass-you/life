@@ -821,6 +821,10 @@ window.LifeTranslate = (function () {
         hint.textContent = '与花笺快捷键冲突，请换一个组合。';
         return;
       }
+      if (window.__lifeHotkeyOwner && window.__lifeHotkeyOwner(normalizeHotkey(parts.join('+')))) {
+        hint.textContent = '与' + window.__lifeHotkeyOwner(normalizeHotkey(parts.join('+'))) + '冲突，请换一个组合。';
+        return;
+      }
       if (setHotkey(parts.join('+'))) {
         stopRecord();
         refreshHotkey();
