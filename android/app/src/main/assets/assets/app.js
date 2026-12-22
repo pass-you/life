@@ -3537,6 +3537,29 @@
   // 应用自身固定占用的组合：录制时直接拒绝，避免静默覆盖既有功能。
   const HK_RESERVED = { 'Ctrl+S': '保存文件', 'Meta+S': '保存文件' };
 
+  // 标点键存语义名（Comma 等）：避开 MD「快捷键」行的 , 与 + 分隔符。
+  const HK_PUNCT_KEYS = {
+    Comma: ',', Period: '.', Slash: '/', Backslash: '\\', Semicolon: ';', Quote: "'",
+    BracketLeft: '[', BracketRight: ']', Backquote: '`', Minus: '-', Equal: '='
+  };
+  const HK_NAMED_CODE = /^(F([1-9]|1[0-2])|Arrow(Left|Right|Up|Down)|Space|Home|End|PageUp|PageDown|Comma|Period|Slash|Backslash|Semicolon|Quote|BracketLeft|BracketRight|Backquote|Minus|Equal)$/;
+
+  // 事件 → 规范键名：key 优先（布局语义），标点映射语义名；
+  // 输入法吞键（key=Process/Dead）或 Alt 改写成组合字符时回退物理键位 code。
+  function hkEventKey(event) {
+    let key = event.key === ' ' ? 'Space' : (event.key || '');
+    if (key.length === 1) key = key.toUpperCase();
+    const code = event.code || '';
+    if (/^[A-Z0-9]$/.test(key)) return key;
+    if (key.length === 1) {
+      for (const name in HK_PUNCT_KEYS) if (HK_PUNCT_KEYS[name] === key) return name;
+    } else if (HK_NAMED_CODE.test(key)) return key;
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+    if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+    if (HK_NAMED_CODE.test(code)) return code;
+    return key;
+  }
+
   function hkParse(str) {
     const parts = String(str || '').split('+');
     const key = parts[parts.length - 1];
@@ -3555,7 +3578,7 @@
     if (!hk) return '';
     const isF = /^F([1-9]|1[0-2])$/.test(hk.key);
     if (!hk.ctrl && !hk.alt && !hk.meta && !isF) return '';
-    if (!/^([A-Z0-9]|F([1-9]|1[0-2])|Arrow(Left|Right|Up|Down)|Space|Home|End|PageUp|PageDown)$/.test(hk.key)) return '';
+    if (!/^([A-Z0-9]|F([1-9]|1[0-2])|Arrow(Left|Right|Up|Down)|Space|Home|End|PageUp|PageDown|Comma|Period|Slash|Backslash|Semicolon|Quote|BracketLeft|BracketRight|Backquote|Minus|Equal)$/.test(hk.key)) return '';
     const parts = [];
     if (hk.ctrl) parts.push('Ctrl');
     if (hk.alt) parts.push('Alt');
@@ -3567,19 +3590,13 @@
 
   function hkLabel(str) {
     return String(str || '').split('+').map(function (part) {
-      return part === 'Meta' ? '⌘' : part;
+      if (part === 'Meta') return '⌘';
+      return HK_PUNCT_KEYS[part] || part;
     }).join(' + ');
   }
 
   function hkMatch(event, hk) {
-    let key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
-    if (key !== hk.key && event.code) {
-      // Alt+字母在部分键盘布局下 event.key 会被改写成组合字符：回退物理键位。
-      if (/^Key[A-Z]$/.test(event.code)) key = event.code.slice(3);
-      else if (/^Digit[0-9]$/.test(event.code)) key = event.code.slice(5);
-      else if (/^(F([1-9]|1[0-2])|Arrow(Left|Right|Up|Down)|Space|Home|End|PageUp|PageDown)$/.test(event.code)) key = event.code;
-    }
-    return key === hk.key && !!event.ctrlKey === hk.ctrl && !!event.altKey === hk.alt &&
+    return hkEventKey(event) === hk.key && !!event.ctrlKey === hk.ctrl && !!event.altKey === hk.alt &&
       !!event.shiftKey === hk.shift && !!event.metaKey === hk.meta;
   }
 
@@ -3717,7 +3734,8 @@
   }
 
   function renderHotkeySettings(box) {
-    box.innerHTML = ['导航', '模块'].map(function (group) {
+    box.innerHTML = '<p class="settings-status" id="hk-set-status" role="status" aria-live="polite"></p>' +
+      ['导航', '模块'].map(function (group) {
       return '<section class="settings-section">' +
         '<h3>' + (group === '导航' ? '导航与页面' : '模块入口') + '</h3>' +
         HOTKEY_ACTIONS.filter(function (a) { return a.group === group; }).map(function (a) {
@@ -3727,12 +3745,15 @@
             '<button type="button" class="btn btn-sm" data-hk-clear="' + a.id + '" hidden>清除</button></span></div>';
         }).join('') + '</section>';
     }).join('') +
-      '<p class="settings-status" id="hk-set-status" role="status" aria-live="polite"></p>' +
       '<p class="settings-hint">点「录制」后按下新组合键（Esc 取消）：须带 Ctrl / Alt / ⌘，或用 F1–F12，' +
-      '支持字母、数字、方向键与 Space / Home / End / PageUp / PageDown；与花笺 / 翻译快捷键自动查重。' +
+      '支持字母、数字、标点（, . / ; - = [ ] 等）、方向键与 Space / Home / End / PageUp / PageDown；与花笺 / 翻译快捷键自动查重。' +
       'Ctrl+S 保留给保存文件；浏览器自身保留的组合（如 Ctrl+W / Ctrl+T）无法被网页接管。' +
       '绑定随日历 MD 文件保存并同步，换设备导入即恢复。</p>';
     const status = box.querySelector('#hk-set-status');
+    function setStatus(msg, isError) {
+      status.textContent = msg;
+      status.classList.toggle('is-error', !!isError);
+    }
     let recordingId = null;
     let recordBtn = null;
     function refresh() {
@@ -3751,36 +3772,35 @@
     function onRecordKey(event) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (event.key === 'Escape') { stopRecord(); status.textContent = '已取消录制。'; return; }
+      if (event.key === 'Escape') { stopRecord(); setStatus('已取消录制。'); return; }
       if (/^(Control|Alt|Shift|Meta)$/.test(event.key)) return;
+      if (/^(Control|Alt|Shift|Meta)(Left|Right)?$/.test(event.code || '')) return;
       const parts = [];
       if (event.ctrlKey) parts.push('Ctrl');
       if (event.altKey) parts.push('Alt');
       if (event.shiftKey) parts.push('Shift');
       if (event.metaKey) parts.push('Meta');
-      let key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
-      if (key === ' ') key = 'Space';
-      parts.push(key);
+      parts.push(hkEventKey(event));
       const combo = hkNormalize(parts.join('+'));
       if (!combo) {
-        status.textContent = '请用 Ctrl / Alt / ⌘ 组合键，或 F1–F12 功能键，避免打断正常输入。';
+        setStatus('请用 Ctrl / Alt / ⌘ 组合键，或 F1–F12 功能键，避免打断正常输入。', true);
         return;
       }
       const err = setHotkeyBinding(recordingId, combo);
-      if (err) { status.textContent = err; return; }
+      if (err) { setStatus(err, true); return; }
       stopRecord();
       refresh();
-      status.textContent = '已绑定 ' + hkLabel(combo) + '。';
+      setStatus('已绑定 ' + hkLabel(combo) + '。');
     }
     Array.prototype.forEach.call(box.querySelectorAll('[data-hk-record]'), function (btn) {
       btn.addEventListener('click', function () {
-        if (recordingId === btn.dataset.hkRecord) { stopRecord(); status.textContent = ''; return; }
+        if (recordingId === btn.dataset.hkRecord) { stopRecord(); setStatus(''); return; }
         stopRecord();
         recordingId = btn.dataset.hkRecord;
         recordBtn = btn;
         btn.classList.add('is-recording');
         btn.textContent = '按下新快捷键…';
-        status.textContent = '按下新的组合键（Esc 取消）。';
+        setStatus('按下新的组合键（Esc 取消）。');
         document.addEventListener('keydown', onRecordKey, true);
       });
     });
@@ -3789,7 +3809,7 @@
         stopRecord();
         setHotkeyBinding(btn.dataset.hkClear, '');
         refresh();
-        status.textContent = '已清除。';
+        setStatus('已清除。');
       });
     });
     refresh();

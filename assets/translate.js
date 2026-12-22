@@ -185,6 +185,34 @@ window.LifeTranslate = (function () {
     };
   }
 
+  // 与 app.js 快捷键栏目同口径：标点存语义名，输入法 / 组合字符回退物理键位。
+  const HK_PUNCT_KEYS = {
+    Comma: ',', Period: '.', Slash: '/', Backslash: '\\', Semicolon: ';', Quote: "'",
+    BracketLeft: '[', BracketRight: ']', Backquote: '`', Minus: '-', Equal: '='
+  };
+  const HK_NAMED_CODE = /^(F([1-9]|1[0-2])|Arrow(Left|Right|Up|Down)|Space|Home|End|PageUp|PageDown|Comma|Period|Slash|Backslash|Semicolon|Quote|BracketLeft|BracketRight|Backquote|Minus|Equal)$/;
+
+  function hkPunctName(key) {
+    for (const name in HK_PUNCT_KEYS) if (HK_PUNCT_KEYS[name] === key) return name;
+    return key;
+  }
+
+  // key 优先（布局语义）；code 为空（如安卓虚拟按键注入）时不猜测，避免误触发。
+  function canonicalEventKey(event) {
+    let key = event.key === ' ' ? 'Space' : (event.key || '');
+    if (key.length === 1) key = key.toUpperCase();
+    const code = event.code || '';
+    if (/^[A-Z0-9]$/.test(key)) return key;
+    if (key.length === 1) {
+      const punct = hkPunctName(key);
+      if (punct !== key) return punct;
+    } else if (HK_NAMED_CODE.test(key)) return key;
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+    if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+    if (HK_NAMED_CODE.test(code)) return code;
+    return key;
+  }
+
   // 规范化并校验：必须带 Ctrl / Alt / Meta 修饰键，或是 F1–F12；避免裸键打断正常输入。
   function normalizeHotkey(str) {
     const hk = parseHotkey(str);
@@ -197,13 +225,14 @@ window.LifeTranslate = (function () {
     if (hk.alt) parts.push('Alt');
     if (hk.shift) parts.push('Shift');
     if (hk.meta) parts.push('Meta');
-    parts.push(hk.key);
+    parts.push(hkPunctName(hk.key));
     return parts.join('+');
   }
 
   function hotkeyLabel(str) {
     return String(str || '').split('+').map(function (part) {
-      return part === 'Meta' ? '⌘' : part;
+      if (part === 'Meta') return '⌘';
+      return HK_PUNCT_KEYS[part] || part;
     }).join(' + ');
   }
 
@@ -236,8 +265,7 @@ window.LifeTranslate = (function () {
   }
 
   function eventMatch(event, hk) {
-    const key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
-    return key === hk.key && !!event.ctrlKey === hk.ctrl && !!event.altKey === hk.alt &&
+    return canonicalEventKey(event) === hk.key && !!event.ctrlKey === hk.ctrl && !!event.altKey === hk.alt &&
       !!event.shiftKey === hk.shift && !!event.metaKey === hk.meta;
   }
 
@@ -811,12 +839,13 @@ window.LifeTranslate = (function () {
       event.stopImmediatePropagation();
       if (event.key === 'Escape') { stopRecord(); hint.textContent = hintText; return; }
       if (event.key === 'Control' || event.key === 'Alt' || event.key === 'Shift' || event.key === 'Meta') return;
+      if (/^(Control|Alt|Shift|Meta)(Left|Right)?$/.test(event.code || '')) return;
       const parts = [];
       if (event.ctrlKey) parts.push('Ctrl');
       if (event.altKey) parts.push('Alt');
       if (event.shiftKey) parts.push('Shift');
       if (event.metaKey) parts.push('Meta');
-      parts.push(event.key.length === 1 ? event.key.toUpperCase() : event.key);
+      parts.push(canonicalEventKey(event));
       if (window.LifeNotepaper && LifeNotepaper.getHotkey && LifeNotepaper.getHotkey() === normalizeHotkey(parts.join('+'))) {
         hint.textContent = '与花笺快捷键冲突，请换一个组合。';
         return;

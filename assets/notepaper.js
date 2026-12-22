@@ -102,6 +102,34 @@ window.LifeNotepaper = (function () {
     };
   }
 
+  // 与 app.js 快捷键栏目同口径：标点存语义名，输入法 / 组合字符回退物理键位。
+  var HK_PUNCT = {
+    Comma: ',', Period: '.', Slash: '/', Backslash: '\\', Semicolon: ';', Quote: "'",
+    BracketLeft: '[', BracketRight: ']', Backquote: '`', Minus: '-', Equal: '='
+  };
+  var HK_NAMED_CODE = /^(F([1-9]|1[0-2])|Arrow(Left|Right|Up|Down)|Space|Home|End|PageUp|PageDown|Comma|Period|Slash|Backslash|Semicolon|Quote|BracketLeft|BracketRight|Backquote|Minus|Equal)$/;
+
+  function hkPunctName(key) {
+    for (var name in HK_PUNCT) if (HK_PUNCT[name] === key) return name;
+    return key;
+  }
+
+  // key 优先（布局语义）；code 为空（如安卓虚拟按键注入）时不猜测，避免误触发。
+  function canonicalEventKey(event) {
+    var key = event.key === ' ' ? 'Space' : (event.key || '');
+    if (key.length === 1) key = key.toUpperCase();
+    var code = event.code || '';
+    if (/^[A-Z0-9]$/.test(key)) return key;
+    if (key.length === 1) {
+      var punct = hkPunctName(key);
+      if (punct !== key) return punct;
+    } else if (HK_NAMED_CODE.test(key)) return key;
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+    if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+    if (HK_NAMED_CODE.test(code)) return code;
+    return key;
+  }
+
   // 与翻译模块同口径：必须带 Ctrl / Alt / Meta，或是 F1–F12，避免裸键打断输入。
   function normalizeHotkey(str) {
     var hk = parseHotkey(str);
@@ -114,13 +142,14 @@ window.LifeNotepaper = (function () {
     if (hk.alt) parts.push('Alt');
     if (hk.shift) parts.push('Shift');
     if (hk.meta) parts.push('Meta');
-    parts.push(hk.key);
+    parts.push(hkPunctName(hk.key));
     return parts.join('+');
   }
 
   function hotkeyLabel(str) {
     return String(str || '').split('+').map(function (part) {
-      return part === 'Meta' ? '⌘' : part;
+      if (part === 'Meta') return '⌘';
+      return HK_PUNCT[part] || part;
     }).join(' + ');
   }
 
@@ -159,16 +188,7 @@ window.LifeNotepaper = (function () {
   }
 
   function eventMatch(event, hk) {
-    var key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
-    if (key !== hk.key && event.code) {
-      // 真实硬件键盘上 Alt+字母可能被系统字符表改写成死键 / 组合字符（event.key 不再是字母），
-      // 回退按物理键位 code 匹配。code 为空（如安卓虚拟按键注入）时不猜测，避免误触发。
-      var m = /^Key([A-Z])$/.exec(event.code);
-      if (m) key = m[1];
-      else if (/^Digit[0-9]$/.test(event.code)) key = event.code.slice(5);
-      else if (/^F([1-9]|1[0-2])$/.test(event.code)) key = event.code;
-    }
-    return key === hk.key && !!event.ctrlKey === hk.ctrl && !!event.altKey === hk.alt &&
+    return canonicalEventKey(event) === hk.key && !!event.ctrlKey === hk.ctrl && !!event.altKey === hk.alt &&
       !!event.shiftKey === hk.shift && !!event.metaKey === hk.meta;
   }
 
@@ -1738,12 +1758,13 @@ window.LifeNotepaper = (function () {
         event.stopImmediatePropagation();
         if (event.key === 'Escape') { finish(); return; }
         if (event.key === 'Control' || event.key === 'Alt' || event.key === 'Shift' || event.key === 'Meta') return;
+        if (/^(Control|Alt|Shift|Meta)(Left|Right)?$/.test(event.code || '')) return;
         var parts = [];
         if (event.ctrlKey) parts.push('Ctrl');
         if (event.altKey) parts.push('Alt');
         if (event.shiftKey) parts.push('Shift');
         if (event.metaKey) parts.push('Meta');
-        parts.push(event.key.length === 1 ? event.key.toUpperCase() : event.key);
+        parts.push(canonicalEventKey(event));
         var combo = normalizeHotkey(parts.join('+'));
         if (!combo) { notice('需要 Ctrl / Alt / ⌘ 修饰键，或 F1–F12', true); return; }
         if (setHotkey(combo)) finish();

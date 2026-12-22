@@ -16254,3 +16254,26 @@ button.fushi-row-main:hover b { color: var(--accent-ink); }
 }
 
 /* 打字机模式的底部滚动余量由 JS 按编辑框实际高度内联设置（padding-bottom）。 */
+
+/* 快捷键录制反馈：吸附栏目顶部，上半屏录制时错误提示也可见 */
+#hk-set-status {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--surface);
+}
+
+#hk-set-status:empty {
+  display: none;
+}
+
+#hk-set-status:not(:empty) {
+  margin: 6px 0 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+#hk-set-status.is-error:not(:empty) {
+  border-color: #a8473f;
+}
