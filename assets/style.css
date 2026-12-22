@@ -1770,9 +1770,9 @@ textarea:focus {
   overflow: auto;
 }
 
-/* 全屏记录浮层：与「找电影」同款整页布局，编辑器占满剩余高度 */
+/* 全屏记录浮层：铺满整个视口，只留窄边距，编辑器占满剩余高度 */
 .expense-modal.note-modal {
-  --note-gutter: max(24px, calc((100% - 980px) / 2));
+  --note-gutter: 16px;
   padding: 0;
   background: var(--bg);
 }
@@ -1792,7 +1792,7 @@ textarea:focus {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
-  padding: 20px var(--note-gutter) 14px;
+  padding: 10px var(--note-gutter) 6px;
 }
 
 .note-head h2 {
@@ -1805,7 +1805,7 @@ textarea:focus {
 .note-body {
   flex: 1;
   min-height: 0;
-  padding: 0 var(--note-gutter) 20px;
+  padding: 0 var(--note-gutter) 12px;
 }
 
 .note-body .md-field,
@@ -1832,6 +1832,7 @@ textarea:focus {
 .note-body .vditor-ir pre.vditor-reset {
   height: 100% !important;
   overflow: auto;
+  padding: 18px 22px !important;
 }
 
 @media (max-width: 720px) {

@@ -3513,6 +3513,7 @@
   const HOTKEY_ACTIONS = [
     { id: 'back', label: '返回 / 退出当前页面', hint: '与 Esc / 安卓返回键一致，逐层退出', group: '导航' },
     { id: 'settings', label: '打开 / 关闭设置', hint: '全站设置页（日 / 月 / 年顶栏齿轮）', group: '导航' },
+    { id: 'fullscreen', label: '全屏编辑模式', hint: '光标所在编辑框全屏打开，再按退出；光标不在编辑框时无反应', group: '导航' },
     { id: 'prevDay', label: '昨天', hint: '跳到前一天；不在日页面时从今天起算', group: '导航' },
     { id: 'nextDay', label: '明天', hint: '跳到后一天；不在日页面时从今天起算', group: '导航' },
     { id: 'movie', label: '打开 / 关闭找电影', hint: '找电影面板', group: '模块' },
@@ -3744,6 +3745,7 @@
       else openSettings();
       return;
     }
+    if (id === 'fullscreen') { toggleFullscreenEdit(); return; }
     if (id === 'prevDay' || id === 'nextDay') {
       const base = hotkeyBaseDay();
       const next = shiftDay(base.y, base.m, base.d, id === 'prevDay' ? -1 : 1);
@@ -8492,6 +8494,8 @@
       });
       const field = {
         editor: editor,
+        host: host,
+        getValue: getValue,
         setValue: setValue,
         lastValue: initial,
         expand: folding.expand,
@@ -8578,7 +8582,7 @@
   }
 
   function openNoteModal(title, getValue, setValue, placeholder, onClosed) {
-    if (document.querySelector('.expense-modal')) return;
+    if (document.querySelector('.note-modal')) return;
     // 内嵌输入回调有延迟：打开浮层前先把最后几个字提交进模型，
     // 同时刷新内嵌 field 的 lastValue，关闭时 flush 不会用旧值覆盖浮层新值。
     flushVditorEditors();
@@ -8599,7 +8603,7 @@
     document.body.appendChild(overlay);
     document.body.classList.add('modal-open');
     const modalField = bindVditorField(overlay.querySelector('#note-md-editor'), getValue, setValue,
-      Math.max(320, window.innerHeight - 170), placeholder);
+      Math.max(320, window.innerHeight - 110), placeholder);
     setTimeout(function () {
       const pre = overlay.querySelector('.vditor-ir pre.vditor-reset');
       if (pre) pre.focus();
@@ -8610,7 +8614,7 @@
       // 内嵌编辑器 DOM 未变（value === lastValue），不会覆盖浮层的新值。
       flushVditorEditors();
       overlay.remove();
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('hashchange', close);
       // 只销毁浮层编辑器，页面上的内嵌编辑器保留继续使用。
       if (modalField) releaseVditorEditor(modalField.editor);
@@ -8623,11 +8627,56 @@
       if (event.key !== 'Escape') return;
       // 灯箱开着时 Esc 只关灯箱，不连带关掉记录浮层。
       if (document.querySelector('.img-lightbox')) return;
+      // 捕获阶段拦截：浮层可能叠在计划 / 花笺等面板上，Esc 只关本层，
+      // 不触发下层面板自己的 document 级 Esc 处理。
+      event.stopImmediatePropagation();
       close();
     }
     overlay.querySelector('.note-close').addEventListener('click', close);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
     window.addEventListener('hashchange', close);
+  }
+
+  // 全屏编辑快捷键：光标在哪个编辑框就全屏打开哪个（同一数据节点，关闭回刷
+  // 源编辑框）；全屏记录浮层已开则退出；光标不在任何编辑框时无反应。
+  function toggleFullscreenEdit() {
+    const opened = document.querySelector('.note-modal');
+    if (opened) {
+      const btn = opened.querySelector('.note-close');
+      if (btn) btn.click();
+      return;
+    }
+    const act = document.activeElement;
+    if (!act || act === document.body) return;
+    for (let i = 0; i < vditorFields.length; i += 1) {
+      const f = vditorFields[i];
+      if (!f.host || !f.host.contains(act)) continue;
+      const entry = f.host.closest('.note-entry');
+      const npEditor = f.host.closest('.np-editor');
+      let title = '';
+      if (entry) title = entry.dataset.noteTitle || '';
+      else if (npEditor) {
+        const t = npEditor.querySelector('[data-np-title]');
+        title = (t && t.value.trim()) || '花笺';
+      } else if (f.host.closest('.plan-edit')) title = '计划内容';
+      openNoteModal(title || '全屏编辑', f.getValue, f.setValue,
+        (entry && entry.dataset.notePlaceholder) || '', function () {
+          flushVditorEditors();
+          if (f.host.isConnected && f.refresh) f.refresh(f.getValue() || '');
+        });
+      return;
+    }
+    // Vditor 不可用时的兜底 textarea：同一全屏语义，input 事件写回源框。
+    if (act.tagName === 'TEXTAREA' && act.classList.contains('plan-input')) {
+      const entry = act.closest('.note-entry');
+      openNoteModal((entry && entry.dataset.noteTitle) || '全屏编辑',
+        function () { return act.value; },
+        function (value) {
+          act.value = value;
+          act.dispatchEvent(new Event('input', { bubbles: true }));
+        },
+        (entry && entry.dataset.notePlaceholder) || '', null);
+    }
   }
 
   async function reviewMarkup(kind, year, month, day) {
